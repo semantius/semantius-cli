@@ -374,6 +374,16 @@ Every entity exposes a read-only **`_label`** — its composed, human-readable l
 
 ---
 
+## Reading the audit logs
+
+`audit_record_logs` holds one row for each insert, update and delete of a record of an entity whose `audit_log` is `true`, with the whole row before (`old_record`) and after (`record`). It has no typed tool: read it with `postgrestRequest`.
+
+- **One record's history:** filter on `table_name` and `record_pk`, the record's key as text, and order by `id`: `/audit_record_logs?table_name=eq.orders&record_pk=eq.5&order=id.asc`. `record_id` is a UUID the log derives from the table and the key, never the record's own id, so a filter on it with the record's id finds nothing.
+- **An empty answer is not "no changes"** until two other causes are ruled out: only a holder of `admin` reads the log (anyone else gets `[]`, no error), and an entity whose `audit_log` is `false` has no rows.
+- **Rows keep the names of their time.** Rows written before an entity was renamed carry its old `table_name`: filter on `table_oid` to read across the rename. An `is_a` / `has_a` entity logs its own fields under `<table_name>_ext` and its base's fields under the base's table: read both, `table_name=in.(parties,organizations_ext)`.
+
+---
+
 ---
 
 ## Tool parameters

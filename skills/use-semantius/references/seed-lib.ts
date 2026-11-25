@@ -562,7 +562,7 @@ export async function reportSeed(path: string): Promise<string> {
     "",
     notOnHost
       ? `Not finished: ${notOnHost} record(s) of the file are not on the host. Run the seed command again; send it as your next tool call.`
-      : "This was the last step. Your next response is the final response itself: write it now. " +
+      : "This was the last step. Your next response is the response after the seed itself (build-module.md → \"After the seed\"): write it now. " +
         `Its sample-data line is: "Generated ${total} sample record${total === 1 ? "" : "s"}." with no count per table` +
         `${look.length ? ", followed by each line under Look at" : ""}. ` +
         "Any other message sent first (that the records are in, that the handover comes next) ends the turn before the user has the result.",
@@ -648,8 +648,8 @@ export function countSeedRun(path: string): string | null {
   const done = Number(runs[key]) || 0;
   if (done >= SEED_RUN_LIMIT) {
     return `SEED STOPPED: the seed command has run ${done} times for ${key} without a finished report, so it runs no more. ` +
-      `Do not run it again, and write nothing to the tables by hand. Finish the build, and say in the final response which tables hold records and what stopped the rest ` +
-      `(build-module.md → "Final response"). Only the user can allow more runs: they delete ${runsFileOf(path)}.`;
+      `Do not run it again, and write nothing to the tables by hand. Say in the response after the seed which tables hold records and what stopped the rest ` +
+      `(build-module.md → "After the seed"). Only the user can allow more runs: they delete ${runsFileOf(path)}.`;
   }
   runs[key] = done + 1;
   try { writeFileSync(runsFileOf(path), JSON.stringify(runs, null, 2)); } catch { /* a count that cannot be kept never blocks a seed */ }

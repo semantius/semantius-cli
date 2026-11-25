@@ -191,7 +191,7 @@ The record of a purchase order that an employee prepares and a Buyer issues. The
     "purchase_orders": {
       "states": {
         "draft": "employee",
-        "issued": { "by": "buyer", "after": ["received", "closed"], "notAfter": ["canceled"] },
+        "issued": { "by": "buyer", "after": ["received", "closed"], "notAfter": { "canceled": "draft" } },
         "received": "employee",
         "closed": "employee",
         "canceled": "employee"
@@ -208,7 +208,7 @@ The record of a purchase order that an employee prepares and a Buyer issues. The
 | `by` | The person, or a list of people, who move a record into the state; `"admin"` when only an admin does |
 | `verb` | Names the gate `<slug>:<verb>_<noun>` (step 1 below); derived from the state when it says the step (`approved` → `approve`, `hired` → `hire`), asked for otherwise |
 | `after` | The states a record reaches only after this one (step 5 below) |
-| `notAfter` | The states after this one in the `workflow_state` order that a record can also reach without it (step 5 below); no rule is written from them |
+| `notAfter` | The states after this one in the `workflow_state` order that a record can also reach without it, each with the state it is reached from (`{ "canceled": "draft" }`): a state before this one, an approval's own `rejected`, or another state of `notAfter` (step 5 below); no rule is written from them |
 | `waiting` | An approval gate's waiting state ("Controls on a gate"); the state before the gated one when left out |
 | `namedPerson` | The step's named person (control 6): `true` puts `<role_key>_user_id`, of the first person in `by`, on the record; `{ "via": "<relationship field>" }`, or a list of them, reads it from a parent; either form takes `"field"` to use an existing user field |
 | `filledLater` | Fields a later step fills, which the locks leave out (control 3) |
@@ -218,7 +218,7 @@ The record of a purchase order that an employee prepares and a Buyer issues. The
 The script refuses a record that leaves a decision open:
 
 - **A state where the role usually changes** (`approved`, `signed`, `issued`, `released`, `posted`, `committed`, `hired`, `void` and `terminated`, `paid`, `reimbursed`, `disbursed`, `verified`) given to the everyday person needs `{ "by": "<everyday>", "because": "<who takes this step in the leading products, and why it is the everyday work here>" }`. These states are examples, not the test; the `because` is where the test is run.
-- **Every state after a gate** in the `workflow_state` order is in that gate's `after` or `notAfter`, except an approval gate's own `rejected`, which its controls already decide. The order alone cannot tell the two apart, so each is a decision (step 5 below), and the refusal names each state left out.
+- **Every state after a gate** in the `workflow_state` order is in that gate's `after` or `notAfter`, except an approval gate's own `rejected`, which its controls already decide. The order alone cannot tell the two apart, so each is a decision (step 5 below), and the refusal names each state left out. A state of `notAfter` names the state a record reaches it from without the gate, and the script refuses one reached from the gated state, from a state of `after`, or from a state reached only through them: a record that comes from there has passed the gate, so the state belongs in `after`.
 - **Every user field that names a person** (a `reference` to `users`) is accounted for: a gate's `namedPerson`, a role's `limitedTo` field, a stamp the gates write, the field that records who opened a record (`data-modeling.md` → "Computed defaults"), or an entry of `"userFields"`, `{ "<table>.<field>": "<person>" }`, saying whom the field names, not who fills it in. A field named for a kind of person (`interviewer_user_id`, `hiring_manager_user_id`) names that person, so it goes to that person's role; a role that does part of the work is limited by it (`limitedTo`). A field that says what someone holds (`assigned_user_id`, `owner_user_id`) may name the everyday person, with `{ "by": "<everyday>", "because": "…" }`.
 - **Who else uses the module** is always answered: `"roles"` names each other kind of person, or is empty with `"onlyEveryday": "<why nobody else uses it in the leading products>"`. When no role does part of the work, `"nobodyDoesPart": "<why>"` says why nobody uses the module only to write their own records (a requester, a technician, an employee, an interviewer).
 - **A field named for a kind of person** goes to the role of that name: `interviewer_user_id` to `"interviewer"`, never to another role.
@@ -261,7 +261,7 @@ For each gate of the record it writes:
      true]}
    ```
 
-   The `has_permission` branch is the gate's check, here for a gate without controls; an approval gate puts its whole check there ("Controls on a gate"), so a requester cannot skip past their own approval. A state the record can also reach without the gate (`rejected` beside `approved`, `canceled` before signing) is not in `after`, even when it can be reached after the gate too; when it comes after the gate in the `workflow_state` order, it goes in `notAfter`. Every state after the gate in that order is in one of the two lists, and the script refuses a record that leaves one out, because a state missing from `after` loses the gate's sequence rule and, on an approval gate, its locks and stamps, and the move into it then counts as moving an approved record back. For an offer whose gate is `approved`, with `draft`, `submitted`, `approved`, `rejected`, `sent`, `accepted` and `declined`: an offer is sent only once approved, and accepted or declined only once sent, so `after` is `sent`, `accepted`, `declined`; `rejected` is reached instead of `approved`, so it is not, and as the approval's own rejection it needs no `notAfter` either. For a purchase order whose gate is `issued`, with `draft`, `issued`, `received`, `closed` and `canceled`: `after` is `received` and `closed`, and `notAfter` is `canceled`, which a draft can reach too. A state after the gate stays in `after` when it has a gate of its own (`terminated` after `signed`, `ordered` after `approved`): its own gate rule still decides who takes it.
+   The `has_permission` branch is the gate's check, here for a gate without controls; an approval gate puts its whole check there ("Controls on a gate"), so a requester cannot skip past their own approval. A state the record can also reach without the gate (`rejected` beside `approved`, `canceled` before signing) is not in `after`, even when it can be reached after the gate too; when it comes after the gate in the `workflow_state` order, it goes in `notAfter`, with the state it is reached from. Every state after the gate in that order is in one of the two lists, and the script refuses a record that leaves one out, because a state missing from `after` loses the gate's sequence rule and, on an approval gate, its locks and stamps, and the move into it then counts as moving an approved record back. For an offer whose gate is `approved`, with `draft`, `submitted`, `approved`, `rejected`, `sent`, `accepted` and `declined`: an offer is sent only once approved, and accepted or declined only once sent, so `after` is `sent`, `accepted`, `declined`; `rejected` is reached instead of `approved`, so it is not, and as the approval's own rejection it needs no `notAfter` either. For a purchase order whose gate is `issued`, with `draft`, `issued`, `received`, `closed` and `canceled`: `after` is `received` and `closed`, and `notAfter` is `{ "canceled": "draft" }`, since a draft can be canceled too. A state after the gate stays in `after` when it has a gate of its own (`terminated` after `signed`, `ordered` after `approved`): its own gate rule still decides who takes it.
 6. **The entity's class:** `operational_workflow`. An entity with a lifecycle and no gate is `operational_record`, and a module with no gate is `advanced`.
 
 **Another role for a step, or none.** The access summary names each gated step and the roles that take it. When the user names another role for a step, change the record (give the state to that role's person, adding the role to `roles` when it is new) and run the command again. Naming the module's Manager role means every editor may take the step, so it is not a gate: give the state to the everyday person in the record, with the user's choice as its `because`, then drop the gate in this order: its gate rule, its sequence rule and its controls (below) first, then its permission and its hierarchy rows. When a role takes no other gate, move its users to the Manager role after the user agrees, then delete its grant, the role, its bundle and the bundle's hierarchy rows, and take it out of the record. Running the command then sets the entity's class and the module's access level. A role cannot be deleted while a module names it as a default role or RACI events name it (`23001` on PostgreSQL 18, `23503` before).
@@ -401,7 +401,7 @@ On a delete `value_changed` is `false` for every field, so the rule passes, and 
 1. **The access level**, in bold ("**Access: gated.** Some steps are restricted to a role." or "**Access: advanced.** No step is restricted to a role."), and that the module's role names start with the module's name, so the table names roles by their title alone.
 2. **A table, Role | Does | Sees,** one row per role: viewer, manager and admin, then each role that takes gates, with each step it takes ("marks applications Hired") or the records it alone creates, and each role that does part of the work, with what it writes. Sees names the records the role is limited to and those below them, what is hidden from it, and "all other records" when the rest stay visible to it, as the records above the ones that name it do ("Roles that do part of the work").
 3. **"Only an admin can change \<plural labels\>."**, when any entity's write tier is the admin tier.
-4. **Restricted steps:** one bullet per gate, "\<Plural label\> → \<State\>: \<roles that take it\>.", then the named person, an approval gate's controls and a payout gate's requester check; and one bullet per restricted create, "\<Plural label\>: created only by \<roles\>."
+4. **Restricted steps:** one bullet per gate, "\<Plural label\> → \<State\>: \<roles that take it\>.", then, when states come only after it, the message of its sequence rule ("Restricted steps (gates)", step 5: "A purchase request must be approved before it is ordered."), the named person, an approval gate's controls and a payout gate's requester check; and one bullet per restricted create, "\<Plural label\>: created only by \<roles\>."
 5. **No restricted step** on each entity with a `workflow_state` and no gate: "anyone who can edit one can move it through every state."
 
 The summary of the purchase request's record ("The access record"):
@@ -418,7 +418,7 @@ The summary of the purchase request's record ("The access record"):
 | Buyer | the everyday work; marks purchase requests Ordered | everything |
 
 **Restricted steps**
-- Purchase Requests → Approved: Approver. When the purchase request names an approver, only that person or an admin. The requester may not approve it; only a submitted one is approved; what it covers is locked from submitted on; only the requester recalls it; only the approver rejects it or moves it back; who approved it and when is recorded.
+- Purchase Requests → Approved: Approver. A purchase request must be approved before it is ordered. When the purchase request names an approver, only that person or an admin. The requester may not approve it; only a submitted one is approved; what it covers is locked from submitted on; only the requester recalls it; only the approver rejects it or moves it back; who approved it and when is recorded.
 - Purchase Requests → Ordered: Buyer.
 ```
 
@@ -626,7 +626,7 @@ The `validation_rules` of `purchase_request_lines`:
 ]
 ```
 
-**A step whose named person sits on the parent** (not an approval, so no requester part). In a Recruiting module (`recruiting`) whose recruiters do the everyday work (`"everyday": "recruiter"`) and whose rules reach code `99008`, the record gives `applications` the state `"hired": { "by": "hiring_manager", "namedPerson": { "via": "job_opening_id" }, "notAfter": ["rejected"] }` (an application can be rejected without being hired), and the Hiring Manager role `"seesOnlyNamed": true`, which writes the two `select_rule`s of control 7 above:
+**A step whose named person sits on the parent** (not an approval, so no requester part). In a Recruiting module (`recruiting`) whose recruiters do the everyday work (`"everyday": "recruiter"`) and whose rules reach code `99008`, the record gives `applications` the state `"hired": { "by": "hiring_manager", "namedPerson": { "via": "job_opening_id" }, "notAfter": { "rejected": "interview" } }` (an application can be rejected after its interview, without being hired), and the Hiring Manager role `"seesOnlyNamed": true`, which writes the two `select_rule`s of control 7 above:
 
 ```json
 {"code": "99009", "name": "hire_application",
@@ -655,6 +655,12 @@ The matrix is platform data: `processes`, `raci_assignments` and `process_gates`
 5. **Write the rule for the mode.** `living`: the same rule as above with the permission check widened to `{"or": [{"is_raci_actor": ["<entity>", "<to_state>", "accountable"]}, {"has_permission": "<gate>"}]}`. `documentation`: `{"has_permission": "<gate>"}` as in step 4 above.
 
 The Accountable role still needs the entity's write tier (`<slug>:manage`, which includes the entity's view permission `<slug>:read`) to change the record at all; the gate only decides who may take the step.
+
+**Consulted roles.** These hold true of every `raci_assignments` row with `raci: consulted`:
+
+- **A blocking consultation holds the record's next state change, with no error.** With `consult_mode: block`, a record that entered a gate's `to_state` keeps the stored value of every state column the entity's gates name until that role's event is `acted`: an update that changes the state answers with the old state, and the other changes of the same update are saved. Nothing replays the held change.
+- **Only a gate with `emits_events: true` raises a consultation**, and its default is `false`: without events, `block` holds nothing.
+- **The database writes each event as `pending` and never moves it.** Whoever handles it updates the `raci_events` row: `status` `sent`, or `acted` with `acted_at`, which releases the hold.
 
 ---
 
@@ -803,6 +809,9 @@ semantius call crud read_role_permission '{"filters": "role_id=eq.<id>"}'
 # What roles does a user have?
 semantius call crud read_user_role '{"filters": "user_id=eq.<id>"}'
 
+# What does a user hold directly, outside any role? (direct grants have no typed tool)
+semantius call crud postgrestRequest '{"method":"GET","path":"/user_permissions?user_id=eq.<id>"}'
+
 # Current user's full profile + effective permissions
 semantius call crud getCurrentUser '{}'
 ```
@@ -828,9 +837,12 @@ When a user gets "permission denied", or an update or delete that should change 
 3. **Trace the chain:**
    ```
    user → user_roles → roles → role_permissions → permissions
+   user → user_permissions (direct grants) ─────→ permissions
                                                 ↓
                                     permission_hierarchy (inherited)
    ```
+
+   A user who keeps access after losing a role may hold the permission as a direct grant in `user_permissions`.
 
 4. **Fix:** Grant the missing permission to one of the user's roles, or assign a role that already has it. A missing view permission next to an edit permission is fixed in the hierarchy: the write permission includes the read permission.
 

@@ -8,9 +8,9 @@ A build request means: create the module, its entities, fields, relationships, p
 
 1. The module with its entities, fields and relationships, modeled like the leading products when the domain is well known, and created in the order below.
 2. The module's permissions, permission hierarchy, roles and default roles, created by `module-rbac-setup.ts`. They are part of every module, never an extra.
-3. Sample data, only after the user says yes (next section).
-4. Verification (see "Verify, then stop").
-5. The final response (see "Final response").
+3. Verification (see "Verify, then stop").
+4. The final response, which ends with the sample-data question (see "Final response").
+5. Sample data, only after the user says yes ("The sample-data question"), and the response after the seed (see "After the seed").
 
 ## Model it like the leading products
 
@@ -20,7 +20,7 @@ When the request is similar to a well-known domain, the module follows how that 
 2. **Keep what the products agree on, plus the mechanism the user's goal turns on.** To find what they agree on, work out, without showing it, each product's own list of records under that product's names for them, then match the lists: a record two or more of them keep is one they agree on, whatever each calls it (one CRM's Deals are another's Opportunities). Each such record is an entity of the outline or, when the user's goal does not need it, a next step in the final response with its reason. The mechanism is the one or two details that make the module better than a spreadsheet, even when only one product has it (a request to never miss a renewal needs a notice deadline computed from the auto-renew flag and the notice period). Skip what only one product has otherwise.
 3. **Name things by our rules,** not the products' (`data-modeling.md` → "Entity Naming Rules" and "Field Naming Rules"). A product's own names are used only when the user asks to follow them.
 4. **Build only what the user's goal needs.** The products are the benchmark for structure, not a feature checklist. Leave out modules of theirs the request does not touch.
-5. **Tell the user what the module is based on.** Two or three lines that open the message confirming the entity list ("Confirm the entity list"), with no question of their own: whether its shape comes from your knowledge of the category or from a search, and the mechanism from step 2. Call a product verified only when a search in this session returned it; otherwise say the module follows common practice in the category. The final response repeats the mechanism and names the products used as the reference and any deliberate difference.
+5. **Tell the user what the module is based on, once.** Two or three lines that open the message confirming the entity list ("Confirm the entity list"), with no question of their own: the products it follows, where their shape comes from, the mechanism from step 2, and any deliberate difference from the products. The source is one of two, and only the one used is named: "from my knowledge of the category", or "checked with a search" when a search in this session returned the products. The final response does not repeat these lines.
 
 Each field, entity and permission is then created under the rules that already govern it (`SKILL.md` → Quick Decision Guide); this file adds no second set of rules for them.
 
@@ -31,7 +31,7 @@ Each field, entity and permission is then created under the rules that already g
 1. Outline the entities, after taking the shape of the leading products when the domain is well known, and compare the outline with the instance (`SKILL.md` → "Before any new entity: compare it with the instance"). Also take the key prefix of every new entity that takes `typeid` or `is_a`, its singular (`data-modeling.md` → "Choosing the key type"), and read the prefixes in use with one `read_entity` (`id_prefix=in.(<the chosen prefixes>)`); an entity with an `auto_increment` key has no prefix.
 2. Settle what the comparison found, including a key prefix that is already taken (asked like a name clash), then any choice locked at creation (next section).
 3. Confirm the entity list (after that), in a message that opens with what the module is based on (above).
-4. Ask the sample-data question once the scope is settled, with the exact total for the confirmed scope ("The sample-data question"). Every question is asked on its own, one at a time, and the build waits for each answer.
+4. Ask nothing more before the first write. Every question of steps 1 to 3 is asked on its own, one at a time, and the build waits for each answer. The sample-data question comes only with the final response (step 6).
 5. Create the module, then what goes in it, in exactly this order:
    1. **Find the icons of the module and of every new entity on the confirmed list, in one call,** never from memory. Each label maps to an array of up to five queries of one or two words each, most specific first. Take the first hit that fits; when none fits, a module uses `box` and an entity has no icon.
       ```bash
@@ -66,10 +66,10 @@ Each field, entity and permission is then created under the rules that already g
    7. **Create the entities, fields and `label_parent`** in the order of `data-modeling.md` → "Mandatory Creation Order", steps 6 to 8. `entity-match-checker.ts` must exit 0 for the confirmed list before the first `create_entity`, and every `has_permission` and `require_permission` name in the entity payloads comes back from one `read_permission` with `permission_name=in.(…)` (`rbac.md` → "Restricted steps (gates)"): the platform saves a misspelled name and closes the step to everyone. Every `view_permission` and `edit_permission` comes back from that read too, and is one of the module's tier permissions (`<slug>:read`, and `<slug>:manage` or `<slug>:admin`): step 8 creates `<slug>:write_<entity>` for an entity a role that does part of the work writes and switches the entity to it (`rbac.md` → "Choosing an entity's permissions"). A reused entity gets no `create_entity`: its view access is written with the permission hierarchy (`rbac.md` → "Viewing an entity of another module"), an approved field goes in a `create_field` call on that entity, and the relationship to it is a field of the new entity. Every `create_entity` and `create_field` goes through a file, and a payload with rules, or a model with a `workflow_state`, is written by one builder script on `jsonlogic-kit.ts` that holds the entities, their fields, the access record and the relationship record and writes them with `writeModel`, as `data-modeling.md` → "Mandatory Creation Order" says. The rules that the pass of step 5.4 found go in the `create_entity` payload; `writeModel` refuses a field required in some states with no validation rule that reads it, and a `workflow_state` the access record does not cover. Each entity's key type and label column follow `data-modeling.md` → "Choosing the key type" and "Choosing the label"; they are modeled, never asked.
    8. **Write the access** from the record: `bun "<skill-folder>/references/module-rbac-setup.ts" --slug <module-slug> --access .tmp_deploy/access.json` (`data-modeling.md` → "Mandatory Creation Order", step 9). It writes the gates, the roles, their fields, rules and `select_rule`s, and each lifecycle's class, and prints the access summary. On exit 2, fix the record as its lines say and run it again; nothing was written. On exit 4, do what each `warning:` says and run it again.
    9. **Verify the module**, before any sample row: run the command of step 8 once more, or `bun "<skill-folder>/references/module-rbac-setup.ts" --slug <module-slug>` when the build has no access record (no lifecycle and no role beyond viewer, manager and admin). This run is the module's verification ("Verify, then stop") and must end `Nothing created or changed.`; a run of step 8 that already ended so is this verification.
-6. Seed the sample data, when the user said yes, as `seed-data.md` says.
-7. Read the seed's report (below), then answer.
+6. Send the final response ("Final response"). It ends with the sample-data question ("The sample-data question") and ends the turn.
+7. When the user says yes, seed the sample data as `seed-data.md` says, read the seed's report ("Verify, then stop"), then send the response after the seed ("After the seed").
 
-No write happens before step 5. From the first write of step 5 to the final response, every response carries the next tool call, unless a problem only the user can resolve stops the build: a line of text sent alone ends the turn and leaves the build half done (`SKILL.md` → Golden Rule 12).
+No write happens before step 5. From the first write of step 5 to the final response, every response carries the next tool call, unless a problem only the user can resolve stops the build: a line of text sent alone ends the turn and leaves the build half done (`SKILL.md` → Golden Rule 12). The same holds for the seed, from the user's yes to the response after the seed.
 
 ## Settle matches and choices locked at creation
 
@@ -106,25 +106,30 @@ The list and its choice go in one message with no tool call, which ends the turn
   >
   > Reply with A or B, or tell me what to add, drop or rename.
 - A reply that changes the list gets the changed list and its choice again, in the same kind of message.
+- A reply that confirms the list (A, B or yes) is followed straight by the first tool call of step 5, with no text before it: no line that confirms the choice and none that announces the next step. The reply is the record of the choice, on every host, also where a question format opens the next message with the chosen answer.
 - The confirmed list is the build scope. Entities left out go under next steps in the final response.
 - With no answer (a non-interactive run, or no reply), the list is still shown before the first write. Build the four most central entities, or all of them when there are fewer, and list the rest as next steps. An entity left out by an unanswered similar-name match stays out. The gates and roles worked out for the entities built go in the access record; a left-out entity's gate is listed with it among the next steps.
 
 ## The sample-data question
 
-Ask it on its own once the entity list is confirmed ("Confirm the entity list"), in the question format the preflight sets (`SKILL.md` → "Environment Setup"), with the exact total and the tables of the confirmed scope, so it needs nothing shown before it. It comes before the first write, and the consent rules below hold in every format. The total is the sum of the rows you plan for each table, counting each record of a family once.
+Ask it once the module is verified (step 5.9), as the last part of the final response ("Final response"), so the user decides with the module's UI link and the rest of the final response in front of them. Ask it as plain text in this form, never with `AskUserQuestion` or a picker, on any host: a question dialog covers the text sent before it, and the final response stands before the question. Give the exact total and the tables this build created. The total is the sum of the rows you plan for each table, counting each record of a family once. The consent rules below hold on every host.
 
 > Should I add a small demo dataset so you can review the module, or leave the tables empty for your real data?
 >
-> - **Sample data (recommended)**: \<M\> records across \<N\> tables (\<Plural Labels\>)
-> - **Empty tables**: nothing is seeded
+> A. Sample data (recommended): \<M\> records across \<N\> tables (\<Plural Labels\>).
+>
+> B. Empty tables: nothing is seeded.
+>
+> Reply with A or B.
 
 Consent rules. Sample data is never written without an explicit yes to this question:
 
 - **Ask, then stop.** Do not build the seed rows, run anything, or prepare to seed in the turn that asks.
 - **A request that already asks for demo data** ("with a small demo", "with realistic data") does not skip the question: it is still asked, with the exact total, so the cap and the total are shown.
-- **A clear yes is consent.** "yes", "sample data", "go ahead and create the sample data", and a plain "ok" or "sure" in answer to this question are consent. A reply that names counts ("10 each", "20 vendors") is consent and sets those counts.
+- **A clear yes is consent.** "A", "yes", "sample data", "go ahead and create the sample data", and a plain "ok" or "sure" in answer to this question are consent. A reply that names counts ("10 each", "20 vendors") is consent and sets those counts.
 - **Not consent:** `continue`, `proceed`, `next`, a thumbs-up, silence, or a yes that arrives bundled with an unrelated instruction. A count in the same reply beats a continuation word ("ok, but 30 vendors" seeds).
 - **Default is no.** An ambiguous reply, a topic change or a non-interactive run seeds nothing. Re-ask the single question when in doubt.
+- **A yes goes straight to the seed.** The response to a yes starts with the seed's first tool call (`seed-data.md` → "Set up"), with no text before it: no line that confirms the choice and none that announces the seed.
 
 ## Sample-data size
 
@@ -162,7 +167,7 @@ Verify once: the module with the run of step 5.9, before any sample record, and 
 
 - **The module's setup and access:** the run of step 5.9, `bun "<skill-folder>/references/module-rbac-setup.ts" --slug <module-slug> --access .tmp_deploy/access.json`, must end `Nothing created or changed.` (without `--access` when the build has no access record: no lifecycle and no role beyond viewer, manager and admin). It compares the module with the record itself: if it filled anything, the build had missed it, it is repaired now, and the final response names it. A run that ends `Not verified` is not a verification: do what each `warning:` says and run it again. This one run is the whole read of the verification: send no other `read_entity`, `read_permission_hierarchy`, `read_role` or `read_role_permission` for it.
 - **The module's entities:** the `report` lines of that same run: the module's `access_scope`, one per entity (its class, key type and prefix, view and edit permission, the names of its validation rules and computed fields, and whether it has a `select_rule`), one per hierarchy row whose including permission is `<slug>:*`, and one per role of the module with its grants. No entity is `unclassified`, and each class fits its write tier (`rbac.md` → "Choosing an entity's permissions"). Fix what it shows and run the same command again.
-- **Only when sample data was seeded:** the output of the seed command, run through to its last step. It prints `Report finished: <n> record(s) in <k> table(s) on the host.`, and shows a `✓ <table>: <n> records` line for each table, a line for each computed or rollup column with its number of distinct values, and, for each parent table and child table that both carry `workflow_state`, each parent state with the states of its child records. Read those state lines: a parent state its children contradict is fixed in the file and imported again. A command that stopped before the report is not verified: fix what it named and run it again, or, when the same problem keeps coming back, end the seed (`seed-data.md` → "Run"). A `✗` line or a line under `Look at` goes in the final response. An empty module has no records to check.
+- **Only when sample data was seeded:** the output of the seed command, run through to its last step. It prints `Report finished: <n> record(s) in <k> table(s) on the host.`, and shows a `✓ <table>: <n> records` line for each table, a line for each computed or rollup column with its number of distinct values, and, for each parent table and child table that both carry `workflow_state`, each parent state with the states of its child records. Read those state lines: a parent state its children contradict is fixed in the file and imported again. A command that stopped before the report is not verified: fix what it named and run it again, or, when the same problem keeps coming back, end the seed (`seed-data.md` → "Run"). A `✗` line or a line under `Look at` goes in the response after the seed. An empty module has no records to check.
 
 Then stop adding value.
 
@@ -180,14 +185,28 @@ When the user did ask for one, produce exactly that, with the built-in tool (`SK
 
 ## Final response
 
-- One line: what was built, the mechanism the user's goal turned on, and, when the module follows leading products, which ones (with any deliberate difference), saying a search verified them only when one did.
+The build's last message, sent once step 5.9 has verified the module and before any sample record. When the user says no to its question, or does not answer, nothing follows it.
+
+It says what exists, each thing once. An item below that starts with "When" appears only when its condition holds; otherwise it is left out, with no line saying so. Nothing is said about what the build did not do or what the module does not have, beyond what an item below asks for; the access summary stays as the verification run prints it.
+
+- One line: what was built. The products, their source, the mechanism and any deliberate difference were said in the message confirming the entity list and are not repeated.
 - The module's UI link (`{ui_baseurl}/{module_slug}`), and no link to an entity list or a record. Take `ui_baseurl` from `getCurrentUser`, never hardcode the host (`SKILL.md` → "Linking to the web UI").
 - When the build reused entities from other modules: one line naming them, any view permission added to one (`rbac.md` → "Viewing an entity of another module"), and anything left out because a match or a field question went unanswered.
 - When the build set `include_hidden_rows` on a rollup (the `access rollups:` line of step 5.8, a reused entity's rollups, or a rollup created with it): one line naming each, saying that every reader of its entity sees its total, also over records they cannot open (`rollup-fields.md` → "Hidden child rows").
-- The access summary, always: the lines the verification run prints between `access summary:` and `end of access summary`, unchanged, which say what was built, never what was planned. A build without an access record writes it in the form of `rbac.md` → "The access summary": the access level, the table of what each role does and sees, the entities only an admin can change, each restricted step with who takes it, any named person, an approval gate's controls and a payout gate's requester check, and the entities with a `workflow_state` and no restricted step. When sample data was seeded and the module has an approval gate, say that the user who seeded is the requester of every sample record and cannot approve one, and, when no sample record could be seeded past the approval (the instance has only that one user, or that user is not the module's admin), that none was and why. The user can name another role for a step (`rbac.md` → "Restricted steps (gates)" → "Another role for a step, or none").
+- The access summary, always: the lines the verification run prints between `access summary:` and `end of access summary`, unchanged, which say what was built, never what was planned. A build without an access record writes it in the form of `rbac.md` → "The access summary": the access level, the table of what each role does and sees, the entities only an admin can change, each restricted step with who takes it, any named person, an approval gate's controls and a payout gate's requester check, and the entities with a `workflow_state` and no restricted step. The user can name another role for a step (`rbac.md` → "Restricted steps (gates)" → "Another role for a step, or none").
 - When the module has a role that takes gates or does part of the work: one line listing those roles by their `role_name`, to assign to people.
 - When the verification run filled anything, or the setup was finished by hand after exit 3: one line naming it.
-- When sample data was seeded: the sample-data line the report's last line gives, `Generated <n> sample records.`, as it is written there and with no count per table; then every line the report put under `Look at`.
-- When the seed ended before its report: one line saying the module is built but its sample data is incomplete, which step stopped and what it named (or that the seed command stopped itself after ten runs, `SEED STOPPED`), in plain words, and which tables hold records, or that none was written; the user can ask to try again.
 - Two or three next steps, including any entities left out of the confirmed scope and each record the products agree on that the outline left out, with its reason, such as "Add your first record", "Import a CSV", "Assign roles", "Ask me for a reminder when you want one".
+- Last, the sample-data question, as plain text in the form "The sample-data question" gives.
+- No "what the data says" section, unless the user asked for analytics.
+
+## After the seed
+
+The response to the user's yes, sent once the seed command has run through to its report, or once the seed has ended before it (`seed-data.md` → "Run"). As in the final response, an item that starts with "When" appears only when its condition holds, and nothing is said about what does not exist beyond what an item asks for:
+
+- The module's UI link again, the same `{ui_baseurl}/{module_slug}` the final response gave.
+- When sample data was seeded: the sample-data line the report's last line gives, `Generated <n> sample records.`, as it is written there and with no count per table; then every line the report put under `Look at`.
+- When the module has an approval gate: that the user who seeded is the requester of every sample record and cannot approve one, and, when no sample record could be seeded past the approval (the instance has only that one user, or that user is not the module's admin), that none was and why.
+- When the seed moved a state from a gate's `notAfter` to its `after` (`seed-data.md` → "Approval stamps"): the problem, in plain words, because the access summary of the final response listed the step without that state. The step did not cover the state, so a record could reach it without passing the step and, on an approval, without its locks and stamps; the import showed this by refusing the approval stamp of a sample record in that state. Say which step and which state, and that the step now covers the state.
+- When the seed ended before its report: one line saying the module is built but its sample data is incomplete, which step stopped and what it named (or that the seed command stopped itself after ten runs, `SEED STOPPED`), in plain words, and which tables hold records, or that none was written; the user can ask to try again.
 - No "what the data says" section, unless the user asked for analytics.

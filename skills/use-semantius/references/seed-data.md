@@ -7,12 +7,10 @@ Sample data is one file of records. You write the records; the CLI checks the fi
 ## Set up
 
 ```bash
-semantius tools utils import_entities
 # <skill-folder> = the directory this skill's SKILL.md was read from (absolute path)
 bun "<skill-folder>/references/seed-lib.ts" --describe <table>,<table>
 ```
 
-- `import_entities` must list a `check` parameter. When it does not, the CLI is too old to load sample data: finish the build without it, and say in the final response that sample data needs a newer CLI (`cli-usage.md` → "Installation").
 - `--describe` prints the file's skeleton and, for each table:
   - how a record names itself;
   - every column with its format, whether it is required and its default;
@@ -81,7 +79,7 @@ If `semantius` is not found, put its folder on PATH in the same command (`cli-us
 - After the import stopped at a record, the next run skips the records that are already there and goes on from it.
 - Fix the record, never the rule. The one exception is an approval stamp on a state the gate leaves out ("Approval stamps").
 - **The command stops itself.** The first step counts each run of the command for the file in `.tmp_deploy/seed-runs.json`, and a finished report ends the count. Ten runs go on; the eleventh, with no finished report between, prints `SEED STOPPED` and exits 5, and so does every later one. Then run nothing more, write nothing to the tables by hand, and do what the next point says. Run the command as one chain: every `--emails` run counts, also one sent alone. Only the user can allow more runs, by deleting `seed-runs.json`.
-- **The same problem on five runs in a row ends the seed.** When five runs in a row name the same problem, although you changed the file for it between them, do not run a sixth time (Golden Rule 13). Finish the build, and say in the final response which tables hold records and what stopped the rest (`build-module.md` → "Final response").
+- **The same problem on five runs in a row ends the seed.** When five runs in a row name the same problem, although you changed the file for it between them, do not run a sixth time (Golden Rule 13). Say in the response after the seed which tables hold records and what stopped the rest (`build-module.md` → "After the seed").
 
 No other write path: no hand-run `postgrestRequest` inserts, no probe or test records.
 
@@ -111,8 +109,8 @@ A record written straight into a state at or past an approval (`approved`, `orde
 - **The date** falls after the record's own earlier dates.
 - **The approver** is the user the record names as its approver when it names one. Otherwise it is a user from the `--describe` list other than the user who seeds: that user is the requester of every record it writes, and a requester never approves their own record.
 - **A record before the step** writes `null` in both.
-- **The user who seeds must hold `<slug>:admin`**: only an admin may create a record at or past an approval (`rbac.md` → "Restricted steps (gates)", step 5). When that user is no admin, or is the only user, write no record at or past an approval, and say in the final response why no sample record is past it.
-- **When the import refuses a stamp on a record,** there are two readings, and only one is right. When the record's state comes before the step, the record is wrong: write `null`. When the state is reached only after the gated one (an offer is sent only once approved), the record is right and the gate's `after` in `.tmp_deploy/access.json` leaves the state out: add it there, run `module-rbac-setup.ts --slug <module-slug> --access .tmp_deploy/access.json`, then run the seed command again. Never null a stamp that a record past the step carries.
+- **The user who seeds must hold `<slug>:admin`**: only an admin may create a record at or past an approval (`rbac.md` → "Restricted steps (gates)", step 5). When that user is no admin, or is the only user, write no record at or past an approval, and say in the response after the seed why no sample record is past it.
+- **When the import refuses a stamp on a record,** there are two readings, and only one is right. When the record's state comes before the step, the record is wrong: write `null`. When the state is reached only after the gated one (an offer is sent only once approved), the record is right and the access record is wrong: the gate's `notAfter` in `.tmp_deploy/access.json` names the state. Move it to the gate's `after`, run `module-rbac-setup.ts --slug <module-slug> --access .tmp_deploy/access.json`, then run the seed command again. Never null a stamp that a record past the step carries.
 
 ## Changing or removing what was seeded
 
@@ -129,7 +127,7 @@ A record written straight into a state at or past an approval (`approved`, `orde
 
 ## Report
 
-Report sample data only from a command that ran through to the report, which prints `Report finished: <n> record(s) in <k> table(s) on the host.` Its last line says what comes next: after a complete seed, the final response itself, with no other message before it, and gives the sample-data line of that response.
+Report sample data only from a command that ran through to the report, which prints `Report finished: <n> record(s) in <k> table(s) on the host.` Its last line says what comes next: after a complete seed, the response after the seed itself (`build-module.md` → "After the seed"), with no other message before it, and gives the sample-data line of that response.
 
 - State the total in the sentence the report's last line gives, `Generated <n> sample records.`, as it is written there. No count per table.
 - Name every line under `Look at`: a column that holds one value on every record, or records of the file that are not on the host.

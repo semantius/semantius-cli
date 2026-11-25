@@ -36,7 +36,7 @@
  *   - a rollup over rows that readers of its entity may not see, without `include_hidden_rows`,
  *     is refused (90269): the child's `select_rule` and both `view_permission`s are read from the host;
  *   - a rollup whose `link_field` is not a `reference` or `parent` field of the child that points at the
- *     rollup's own entity is refused (90262), and so is one whose field does not exist (90264): the field is
+ *     rollup's own entity is refused (90262), and so is one whose field does not exist: the field is
  *     taken from the payload, and from the host when the payload does not carry it;
  *   - an `icon_name` or an enum entry's `icon` that is not a Lucide icon is refused, checked
  *     against `lucide-icon-tags.json` next to this file;
@@ -430,7 +430,7 @@ export function rollupRelationshipOf(f: any): [string, string] | null {
 
 /**
  * A rollup's `link_field` names a `reference` or `parent` field of the child that points straight at the rollup's own
- * entity (the platform's 90262; 90264 when the field does not exist). `fields` are the items being written: a field
+ * entity (the platform's 90262, also when the field does not exist). `fields` are the items being written: a field
  * among them that carries its `format` is the relationship field. `host` holds the relationship fields read from the host
  * for the rest. `modelTables`, when given, are the entities of a new model: a field absent from the model is then named
  * only when its table is one of them, because a table of the host cannot be looked into without the host.
@@ -448,7 +448,7 @@ export function rollupRelationshipProblems(fields: ReadonlyArray<any>, host: Rea
     const target = find(child, name);
     if (!target) {
       if (modelTables && !modelTables.has(child)) continue;
-      out.push(`${where}: the rollup's link_field ${child}.${name} is no field of ${child}${modelTables ? " in this model" : " in this payload or on the host"}, so the platform refuses it (90264). Create the relationship field first: a rollup goes after the field it reads, last in the create_field array (rollup-fields.md, "Creating one").`);
+      out.push(`${where}: the rollup's link_field ${child}.${name} is no field of ${child}${modelTables ? " in this model" : " in this payload or on the host"}, so the platform refuses it (90262). Create the relationship field first: a rollup goes after the field it reads, last in the create_field array (rollup-fields.md, "Creating one").`);
       continue;
     }
     if (target.format !== "reference" && target.format !== "parent") {

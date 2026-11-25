@@ -1,6 +1,6 @@
 # Semantius Row-Level Security (`select_rule`) Reference
 
-`select_rule` is declared on `create_entity` / `update_entity` (see `data-modeling.md`) and compiled into a per-row `FOR SELECT` RLS policy. Its central operator is `{"has_permission": "<permission_code>"}` — returns `true` when the caller holds the permission, `false` otherwise, never throws; the full operator vocabulary lives in `jsonlogic.md` § Platform-extension operators.
+`select_rule` is declared on `create_entity` / `update_entity` (see `data-modeling.md`) and compiled into a per-row `FOR SELECT` RLS policy. Its central operator is `{"has_permission": "<permission_code>"}` — returns `true` when the caller holds the permission, `false` otherwise, and never throws for a missing permission (a read without a valid session is refused with `42501` before any rule runs); the full operator vocabulary lives in `jsonlogic.md` § Platform-extension operators.
 
 ---
 

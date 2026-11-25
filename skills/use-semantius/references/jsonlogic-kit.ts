@@ -92,7 +92,7 @@ function permission(name: string, op: string): string {
   }
   return name;
 }
-/** True when the caller holds the permission (never throws): the shape for select rules and for a rule's own message. */
+/** True when the caller holds the permission, false when not (no throw for a missing permission): the shape for select rules and for a rule's own message. */
 export const hasPerm = (name: string): Logic => ({ has_permission: permission(name, "hasPerm") });
 /** True when the caller holds the permission; the write fails with the platform's permission error otherwise. */
 export const requirePerm = (name: string): Logic => ({ require_permission: permission(name, "requirePerm") });

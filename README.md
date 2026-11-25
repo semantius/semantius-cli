@@ -133,9 +133,12 @@ work; without a usable credential it exits `5`.
 
 ### Setting up through an AI agent
 
-Notes for an agent that follows the steps above for its user:
+An agent that sets Semantius up for its user follows steps 1 to 5 of the
+[Quick Start](#quick-start) above, with these notes:
 
-- **Step 1.** On Windows, use `install.ps1` from any shell:
+- **Step 1.** On Linux or macOS, run
+  `curl -fsSL https://raw.githubusercontent.com/semantius/semantius-cli/main/install.sh | bash`.
+  On Windows, use `install.ps1` from any shell, Git Bash included:
   `powershell -NoProfile -Command "irm https://raw.githubusercontent.com/semantius/semantius-cli/main/install.ps1 | iex"`.
   Your shell does not see the new PATH (and on Linux/macOS there is none), so
   call the binary by its full path: PowerShell
@@ -145,9 +148,11 @@ Notes for an agent that follows the steps above for its user:
   (Windows) or to add the PATH line the installer printed (Linux/macOS);
   otherwise the skills will not find `semantius` in the next session.
 - **Step 2.** Use the unattended command,
-  `npx -y skills add semantius/semantius-cli -g --all`, or the Meta's Muse one
-  if that is your agent. Without Node.js or git, copy the folders as step 2
-  describes.
+  `npx -y skills add semantius/semantius-cli -g --all`. Meta's Muse has no
+  global install, so on Muse use
+  `npx -y skills add semantius/semantius-cli --all --subagent root` instead.
+  The installer needs Node.js 22.20 or later and git; without them, copy the
+  folders as step 2 describes.
 - **Step 3.** Whenever you ask the user for their instance address, give them
   **https://app.semantius.com** in the same message: they sign up there, or
   sign in to find the address on the dashboard's Get Started card. Never ask

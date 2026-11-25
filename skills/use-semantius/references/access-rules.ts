@@ -17,8 +17,11 @@ export type NamedPerson = true | { via: string | string[]; field?: string; on?: 
 export type GateSpec = {
   takenBy: string[]; verb: string; after: string[]; waiting?: string; namedPerson?: NamedPerson;
   filledLater?: string[]; covers?: string[];
-  /** States later in the order that a record can also reach without the gate; with `after`, every later state is decided. */
-  notAfter?: string[];
+  /**
+   * States later in the order that a record can also reach without the gate, each with the state it is reached from
+   * (`{ "canceled": "draft" }`); with `after`, every later state is decided.
+   */
+  notAfter?: Record<string, string>;
 };
 /** A state as the record writes it: the person who moves a record into it, or that person with the gate's details. */
 export type StateSpec = string | (Partial<GateSpec> & { by?: string | string[]; because?: string });
@@ -236,7 +239,10 @@ export function shapeProblems(record: unknown): string[] {
       if (!(typeof by === "string" && by) && !(Array.isArray(by) && by.length)) out.push(`${where}: "by" names the person who moves a record into it`);
       if (value.verb !== undefined && (typeof value.verb !== "string" || !ROLE_KEY.test(value.verb))) out.push(`${where}: "verb" names the step in snake_case ("approve", "hire"); the gate is <slug>:<verb>_<singular>`);
       if (value.after !== undefined && !Array.isArray(value.after)) out.push(`${where}: "after" lists the states a record reaches only after this one`);
-      if (value.notAfter !== undefined && !Array.isArray(value.notAfter)) out.push(`${where}: "notAfter" lists the states after this one that a record can also reach without it`);
+      const notAfter: unknown = value.notAfter;
+      if (notAfter !== undefined && (!notAfter || typeof notAfter !== "object" || Array.isArray(notAfter) || Object.values(notAfter).some((v) => typeof v !== "string"))) {
+        out.push(`${where}: "notAfter" gives each state after this one that a record can also reach without it the state it is reached from: { "canceled": "draft" }`);
+      }
     }
   }
   return out;
@@ -401,6 +407,9 @@ const stateLabel = (c: Ctx, table: string, state: string) => {
   const e = (fieldOf(c, table, WS)?.enum_values ?? []).find((x: any) => (typeof x === "string" ? x : x?.value) === state);
   return String((e && typeof e === "object" && e.label) || state.replace(/_/g, " ")).toLowerCase();
 };
+/** The message of a gate's sequence rule, which the access summary repeats: the states a record reaches only after the gate. */
+const sequenceSentence = (c: Ctx, table: string, state: string, after: string[]) =>
+  `${cap(a(singularOf(c, table)))} must be ${stateLabel(c, table, state)} before it is ${listOf(after.map((s) => stateLabel(c, table, s)))}.`;
 const roleTitle = (c: Ctx, key: string) => (key === "admin" ? "admin" : c.record.roles?.[key]?.title ?? key);
 const takerPhrase = (c: Ctx, keys: string[]) => listOf(keys.map((k) => a(roleTitle(c, k))));
 
@@ -450,19 +459,36 @@ function resolveGates(c: Ctx): Gate[] {
       // Every state after the gate in the order is decided: reached only through it ("after"), or also without it ("notAfter").
       // An approval's own rejection is reached from the waiting state, and its controls already decide it.
       const later = values.slice(values.indexOf(state) + 1);
-      const after = spec.after ?? [], notAfter = spec.notAfter ?? [];
+      const after = spec.after ?? [], reachedFrom = spec.notAfter ?? {}, notAfter = Object.keys(reachedFrom);
+      const exempt = (s: string) => kind === "approval" && s === "rejected";
+      const undecided = later.filter((s) => !after.includes(s) && !notAfter.includes(s) && !exempt(s));
+      // A state a record reaches without the gate is reached from a state before it, from an approval's own rejection,
+      // or from another state of "notAfter" that is; a state reached only from the gate or from "after" is in "after".
+      const reachedWithout = (s: string, seen: string[] = []): boolean =>
+        (values.includes(s) && values.indexOf(s) < values.indexOf(state)) || exempt(s) ||
+        (Object.hasOwn(reachedFrom, s) && !seen.includes(s) && reachedWithout(reachedFrom[s], [...seen, s]));
+      const sing = a(singularOf(c, table));
       for (const s of notAfter) {
         if (!values.includes(s) || s === state) c.problems.push(`${where}: "notAfter" names ${s}, which is not another state of ${table}`);
         else if (!later.includes(s)) c.problems.push(`${where}: "notAfter" names ${s}, which comes before ${state} in the workflow_state order; only a later state is decided there`);
         if (after.includes(s)) c.problems.push(`${where}: ${s} is in both "after" and "notAfter"; it belongs in one of them`);
+        if (!later.includes(s) || after.includes(s)) continue;
+        const from = reachedFrom[s];
+        if (!values.includes(from)) c.problems.push(`${where}: "notAfter" gives ${s} the state ${sing} reaches it from without being ${state}; ${JSON.stringify(from)} is not a state of ${table}`);
+        else if (!undecided.includes(from) && !reachedWithout(s)) {
+          c.problems.push(
+            `${where}: "notAfter" says ${sing} reaches ${s} from ${from}, ` +
+            `${from === state ? "the gated state itself" : `but the record has no way to ${from} without being ${state}`}, so ${s} is reached only after ${state}. ` +
+            `Move ${s} to "after", or name a state before ${state} that ${s} is reached from (rbac.md, "Restricted steps (gates)", step 5)`,
+          );
+        }
       }
-      const undecided = later.filter((s) => !after.includes(s) && !notAfter.includes(s) && !(kind === "approval" && s === "rejected"));
       if (undecided.length) {
         const by = spec.takenBy.length === 1 ? JSON.stringify(spec.takenBy[0]) : JSON.stringify(spec.takenBy);
         c.problems.push(
-          `${where}: ${listOf(undecided.map((s) => `"${s}"`), "and")} ${undecided.length === 1 ? "comes" : "come"} after "${state}" in the workflow_state order, and the record does not say whether ${a(singularOf(c, table))} reaches ${undecided.length === 1 ? "it" : "them"} only once it was ${state}. ` +
-          `Put each state reached only after "${state}" in "after", and each a record can also reach without it in "notAfter", keeping the state's other keys: ` +
-          `{ "by": ${by}, "after": ${JSON.stringify(after)}, "notAfter": ${JSON.stringify(notAfter)} } with ${listOf(undecided.map((s) => `"${s}"`), "and")} added to one of them (rbac.md, "Restricted steps (gates)", step 5)`,
+          `${where}: ${listOf(undecided.map((s) => `"${s}"`), "and")} ${undecided.length === 1 ? "comes" : "come"} after "${state}" in the workflow_state order, and the record does not say whether ${sing} reaches ${undecided.length === 1 ? "it" : "them"} only once it was ${state}. ` +
+          `Put each state reached only after "${state}" in "after", and each a record can also reach without it in "notAfter", with the state before "${state}" it is reached from, keeping the state's other keys: ` +
+          `{ "by": ${by}, "after": ${JSON.stringify(after)}, "notAfter": ${JSON.stringify(reachedFrom)} } with ${listOf(undecided.map((s) => `"${s}"`), "and")} added to one of them (rbac.md, "Restricted steps (gates)", step 5)`,
         );
       }
       if (kind === "approval") {
@@ -733,7 +759,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     for (const g of gatesOn(table)) {
       if (!g.spec.after.length) continue;
       add(table, `${g.spec.verb}_${singSnake}_first`,
-        `${cap(a(sing))} must be ${stateLabel(c, table, g.state)} before it is ${listOf(g.spec.after.map((s) => stateLabel(c, table, s)))}.`,
+        sequenceSentence(c, table, g.state, g.spec.after),
         IF(AND(CHANGED(WS), isOneOf(V(WS), g.spec.after)), OR(IN(OLD_WS, [g.state, ...g.spec.after]), check(g)), true));
     }
     for (const g of gatesOn(table).filter((x) => x.kind === "approval")) {
@@ -1037,7 +1063,8 @@ function accessSummary(c: Ctx, gates: Gate[], plan: AccessPlan): string {
     const controls = g.kind === "approval"
       ? ` The requester may not approve it; only ${a(waiting)} one is approved; what it covers is locked from ${waiting} on; only the requester recalls it; only the approver rejects it or moves it back; who approved it and when is recorded.`
       : g.kind === "payout" ? " The requester may not take it." : "";
-    restricted.push(`- ${plural(g.table)} → ${cap(stateLabel(c, g.table, g.state))}: ${listOf(g.spec.takenBy.map(title), "or")}.${named}${controls}`);
+    const sequence = g.spec.after.length ? ` ${sequenceSentence(c, g.table, g.state, g.spec.after)}` : "";
+    restricted.push(`- ${plural(g.table)} → ${cap(stateLabel(c, g.table, g.state))}: ${listOf(g.spec.takenBy.map(title), "or")}.${sequence}${named}${controls}`);
   }
   for (const [t, e] of Object.entries(c.record.entities)) if (e.create?.length) restricted.push(`- ${plural(t)}: created only by ${listOf(e.create.map(title), "or")}.`);
   if (restricted.length) out.push("", "**Restricted steps**", ...restricted);

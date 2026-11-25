@@ -95,7 +95,7 @@ Understanding which layer you're working with determines which tools to use:
 |------|-------------|
 | `references/cli-usage.md` | CLI commands and their tiers, credentials and hosts, options, shell patterns, chaining, installation; § "Moving Entities and Modules Between Hosts" |
 | `references/data-modeling.md` | Layer 1, entities, fields, modules, relationships, safe evolution; § "Enum values and labels" |
-| `references/build-module.md` | A request to build or set up something new that needs its own records: the default deliverable, the sample-data question and size, what not to produce unasked, verification, the final response |
+| `references/build-module.md` | A request to build or set up something new that needs its own records: the default deliverable, the sample-data question and size, what not to produce unasked, verification, the final response, the response after the seed |
 | `references/review-module.md` | A request to review, audit or check an existing module, or to say what it is missing: what to read, what to verify, the optional additions, the report, applying what the user picks |
 | `references/seed-data.md` | Writing generated records (the sample data of a build, or any request for made-up records): the records file, sample ids and relationships by id, the one command that checks, imports and reports, records that read as records, approval stamps, clearing what was seeded |
 | `references/seed-lib.ts` | Run it, don't read it; `seed-data.md` shows how. `--describe <tables>` prints the records file's skeleton and what a record of each table carries; `--emails <file>` refuses a file that is not valid JSON, naming the line of the mistake, and an email address that is not at a subdomain of example.com, and counts the runs of the seed command: the eleventh without a finished report prints `SEED STOPPED` and exits 5; `--report <file>` reads the imported records back (counts, computed and rollup columns, parent and child states); `--clear <file>` deletes them again, counting what each delete removed. The records themselves are checked and written by the CLI's `utils/import_entities` |
@@ -104,7 +104,7 @@ Understanding which layer you're working with determines which tools to use:
 | `references/rollup-fields.md` | Layer 1, rollup fields: a `sum`, `count`, `min`, `max` or `avg` over child records that the database keeps current; definition keys, filter subset, format fit, hidden child rows, change and removal |
 | `references/select-rule.md` | Layer 1, row-level security: `select_rule`, who sees which rows, REPLACE-vs-AND semantics, admin-lockout risk |
 | `references/rbac.md` | Layer 1, permissions, roles, user assignments, hierarchy |
-| `references/crud-tools.md` | Quick reference for the Layer 1 typed tools (required fields, keys, order, errors), Layer 2 postgrestRequest/sqlToRest reference; § "Bulk operations" (array `data` / `id`, one call per set of records) |
+| `references/crud-tools.md` | Quick reference for the Layer 1 typed tools (required fields, keys, order, errors), Layer 2 postgrestRequest/sqlToRest reference; § "Bulk operations" (array `data` / `id`, one call per set of records); § "Reading the audit logs" |
 | `references/cube-queries.md` | Layer 3, CubeJS query DSL, date filtering, analysis modes |
 | `references/cube-tools.md` | Layer 3, discover/validate/load/chart tool signatures |
 | `references/webhooks.md` | Receiving records from external systems through signed webhook receivers: setup, signing, logs |
@@ -133,7 +133,7 @@ Understanding which layer you're working with determines which tools to use:
 → Compare it with every entity on the instance first, see "Before any new entity: compare it with the instance" below. Nothing is created until each match is settled
 
 **Asked to build or set up something new that needs its own records, however it is phrased (a module, app, platform, system, tracker, tool, "a way to see and manage X"; adding a field, entity or permission to an existing module is not a build)?**
-→ Read `references/build-module.md`. Follow the leading products when the domain is well known, in the order of a build. Default: module, entities, fields, relationships, permissions, roles and the module's UI link. Compare the outline with the instance, confirm the entity list, then ask about sample data (5 to 10 rows per parent entity, never seeded without a yes; seeded as `references/seed-data.md` says). No spec, diagram, report, export or analytics unless asked
+→ Read `references/build-module.md`. Follow the leading products when the domain is well known, in the order of a build. Default: module, entities, fields, relationships, permissions, roles and the module's UI link. Compare the outline with the instance, confirm the entity list, build and verify the module, then send the final response with its UI link, which ends with the sample-data question (5 to 10 rows per parent entity, never seeded without a yes; seeded as `references/seed-data.md` says, then the link again with the seed's result). No spec, diagram, report, export or analytics unless asked
 
 **Asked to review, audit or check an existing module, or what it is missing or how to improve it?**
 → Read `references/review-module.md`. Read the whole live module, verify it against this skill's rules, suggest optional entities and other additions from the leading products, and report. Nothing is written until the user picks what to apply
@@ -161,6 +161,9 @@ Understanding which layer you're working with determines which tools to use:
 
 **Inserting, reading, updating, or deleting records in a single table?**
 → Layer 2, use `postgrestRequest`, see `references/crud-tools.md`
+
+**Who changed a record, when, or what it held before (its history)?**
+→ Layer 2, read `audit_record_logs` with `postgrestRequest`, see `references/crud-tools.md` § "Reading the audit logs". Only a holder of `admin` reads it; anyone else gets `[]`
 
 **Creating, updating, or deleting several records of the same kind (many fields, many permissions, many rows)?**
 → One call, never a loop: an array in `data` for `create_*`, an array in `id` / `table_name` for `update_*` / `delete_*`, an array `body` (uniform keys) for `postgrestRequest` POST. Golden Rule 7 and `references/crud-tools.md` § "Bulk operations"
