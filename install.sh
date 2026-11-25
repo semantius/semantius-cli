@@ -76,7 +76,9 @@ echo -e "${BOLD}Installing semantius${NC}"
 echo ""
 echo -e "  ${BOLD}Platform${NC}:  $OS/$ARCH"
 echo -e "  ${BOLD}Binary${NC}:    $BINARY"
-echo -e "  ${BOLD}Location${NC}:  $INSTALL_DIR/semantius"
+# "Location:" stays one plain string, color codes outside it: the README and the
+# site tell agents to read the path from this line by searching for "Location:".
+echo -e "  ${BOLD}Location:${NC}  $INSTALL_DIR/semantius"
 echo ""
 
 INSTALLED="$INSTALL_DIR/semantius"

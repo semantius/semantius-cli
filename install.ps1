@@ -35,7 +35,9 @@ Write-Host "Installing semantius" -ForegroundColor White -BackgroundColor DarkBl
 Write-Host ""
 Write-Host "  Platform  : Windows/$arch"
 Write-Host "  Binary    : $binary"
-Write-Host "  Location  : $destExe"
+# Exactly "Location:": the README and the site tell agents to read the path
+# from this line by searching for "Location:".
+Write-Host "  Location: $destExe"
 Write-Host ""
 
 # Check for existing installation
