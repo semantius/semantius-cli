@@ -10,7 +10,7 @@
  * records too, each under its own subtype's prefix.
  */
 
-import type { Row } from './format.js';
+import { type Row, namedReference } from './format.js';
 import type { PostgrestClient } from './postgrest.js';
 import { TYPEID_KEYS } from './sample-id.js';
 
@@ -217,6 +217,7 @@ export async function loadCatalog(
   }
 
   // The keys references point at: the tables above, their bases, and beyond.
+  // A reference to a user, a role or a module names it, and needs no key.
   const keys = new Map<string, KeyInfo>();
   const keyOf = (name: string, entity: Row): void => {
     keys.set(name, {
@@ -232,7 +233,7 @@ export async function loadCatalog(
       if (
         (field.format === 'reference' || field.format === 'parent') &&
         typeof field.reference_table === 'string' &&
-        field.reference_table !== 'users' &&
+        !namedReference(field.reference_table) &&
         !keys.has(field.reference_table)
       ) {
         referenced.add(field.reference_table);

@@ -3,9 +3,10 @@
  * or of a whole module, into one transfer file (see format.ts).
  *
  * All the metadata is read up front; then the file is written, the records
- * of each table streamed page by page in id order. User references are
- * written as {"external_id": …}, since a user's numeric id differs from host
- * to host.
+ * of each table streamed page by page in id order. References to users, roles
+ * and modules are written as {"external_id": …}, {"slug": …} and
+ * {"module_name": …} (NAMED_REFERENCES), since their ids differ from host to
+ * host.
  */
 
 import { resolve } from 'node:path';
@@ -15,6 +16,7 @@ import {
   HIERARCHY_COLUMNS,
   MODULE_COLUMNS,
   MODULE_ROLE_COLUMNS,
+  NAMED_REFERENCES,
   PERMISSION_COLUMNS,
   ROLE_COLUMNS,
   type Row,
@@ -22,7 +24,9 @@ import {
   type TransferContext,
   TransferWriter,
   byKeys,
+  namedReference,
   pick,
+  readNamed,
 } from './format.js';
 import { eq } from './postgrest.js';
 
@@ -233,22 +237,30 @@ async function writeExport(
     }
   }
 
-  const userColumns = new Map<string, string[]>(
+  // Per table, its references to users, roles and modules: column → table.
+  const namedColumns = new Map<string, NamedColumn[]>(
     tables.map((t) => [
       t,
       (fieldsOf.get(t) ?? [])
-        .filter((f) => f.reference_table === 'users')
-        .map((f) => f.field_name as string),
+        .filter((f) => namedReference(f.reference_table))
+        .map((f) => ({
+          column: f.field_name as string,
+          target: f.reference_table as string,
+        })),
     ]),
   );
-  let externalIds: Map<unknown, string> | undefined;
-  if (include.data && [...userColumns.values()].some((c) => c.length)) {
-    externalIds = new Map();
-    for (const user of await pg.readAll('users', {
-      select: ['id', 'external_id'],
-      key: 'id',
-    })) {
-      externalIds.set(user.id, user.external_id as string);
+  // Per referenced table, id → key: each table read once.
+  const names: Names = new Map();
+  if (include.data) {
+    const targets = new Set(
+      [...namedColumns.values()].flat().map((c) => c.target),
+    );
+    for (const target of targets) {
+      const { key } = NAMED_REFERENCES[target];
+      names.set(
+        target,
+        new Map((await readNamed(pg, target)).map((r) => [r.id, r[key]])),
+      );
     }
   }
 
@@ -273,8 +285,8 @@ async function writeExport(
           writer,
           entity,
           fields,
-          userColumns.get(table) ?? [],
-          externalIds,
+          namedColumns.get(table) ?? [],
+          names,
         );
       }
       writer.endEntity();
@@ -311,14 +323,23 @@ function entityDoc(
   return doc;
 }
 
+/** A column that references a table of NAMED_REFERENCES. */
+interface NamedColumn {
+  column: string;
+  target: string;
+}
+
+/** Per table of NAMED_REFERENCES, the key of each row by its id. */
+type Names = Map<string, Map<unknown, unknown>>;
+
 /** Stream one table's records into the file; returns how many. */
 async function writeRecords(
   ctx: TransferContext,
   writer: TransferWriter,
   entity: Row,
   fields: Row[],
-  userColumns: string[],
-  externalIds: Map<unknown, string> | undefined,
+  namedColumns: NamedColumn[],
+  names: Names,
 ): Promise<number> {
   const table = entity.table_name as string;
   const idColumn = (entity.id_column as string) || 'id';
@@ -332,18 +353,19 @@ async function writeRecords(
     key: idColumn,
     pageSize: RECORD_PAGE_SIZE,
   })) {
-    if (userColumns.length) {
+    if (namedColumns.length) {
       for (const row of page) {
-        for (const column of userColumns) {
+        for (const { column, target } of namedColumns) {
           const id = row[column];
           if (id === null || id === undefined) continue;
-          const externalId = externalIds?.get(id);
-          if (externalId === undefined || externalId === null) {
+          const { key, noun } = NAMED_REFERENCES[target];
+          const name = names.get(target)?.get(id);
+          if (name === undefined || name === null) {
             throw new Error(
-              `${table}.${column}: user ${id} is not among the users this user can read`,
+              `${table}.${column}: ${noun} ${id} is not among the ${target} this user can read`,
             );
           }
-          row[column] = { external_id: externalId };
+          row[column] = { [key]: name };
         }
       }
     }

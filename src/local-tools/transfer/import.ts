@@ -17,7 +17,9 @@
  *
  * Metadata is matched by name, never by host id, and never written with
  * ON CONFLICT: an upsert would put create-only columns (origin, slug,
- * catalog_*) into its SET list and fire their triggers.
+ * catalog_*) into its SET list and fire their triggers. A record's
+ * references to users, roles and modules are matched by name too
+ * (NAMED_REFERENCES); every other reference keeps its id.
  */
 
 import { resolve } from 'node:path';
@@ -40,6 +42,7 @@ import {
   MODULE_DEFERRED,
   MODULE_PERMISSION_COLUMNS,
   MODULE_ROLE_COLUMNS,
+  NAMED_REFERENCES,
   PERMISSION_COLUMNS,
   ROLE_COLUMNS,
   ROLE_CREATE_ONLY,
@@ -48,8 +51,11 @@ import {
   type TransferDoc,
   type TransferFile,
   isCoreCtype,
+  nameIn,
+  namedReference,
   omit,
   pick,
+  readNamed,
   readTransferFile,
 } from './format.js';
 import {
@@ -778,7 +784,8 @@ interface TableState {
   aggregated: boolean;
   /** Columns written, from the first record. */
   columns?: string[];
-  userColumns: string[];
+  /** The written columns that reference a user, a role or a module. */
+  namedColumns: string[];
   /**
    * The key and the references that hold a TypeID: a sample id in one of
    * them (`cand_sr1`) is padded to its TypeID (sample-id.ts).
@@ -903,7 +910,7 @@ async function importRecords(
       own: info.own,
       subtypes: info.subtypes,
       aggregated: aggregated.has(table),
-      userColumns: [],
+      namedColumns: [],
       typeidColumns: [],
       result,
     });
@@ -991,7 +998,8 @@ async function importRecords(
 }
 
 class RecordWriter {
-  private users?: Promise<Map<string, unknown>>;
+  /** Per table of NAMED_REFERENCES, the target's ids by key. */
+  private readonly ids = new Map<string, Promise<Map<string, unknown>>>();
   private probe?: Promise<unknown>;
 
   constructor(
@@ -1112,7 +1120,10 @@ class RecordWriter {
     return self?.relink ?? false;
   }
 
-  /** Check the record against the target's columns; map user references. */
+  /**
+   * Check the record against the target's columns; map the references to
+   * users, roles and modules to the target's ids.
+   */
   private async prepare(state: TableState, row: Row): Promise<Row> {
     if (!state.columns) {
       const keys = Object.keys(row);
@@ -1134,8 +1145,8 @@ class RecordWriter {
           k === state.idColumn ||
           (!state.skip.has(k) && (state.based !== 'has_a' || state.own.has(k))),
       );
-      state.userColumns = state.columns.filter(
-        (c) => state.catalog.get(c)?.reference_table === 'users',
+      state.namedColumns = state.columns.filter((c) =>
+        namedReference(state.catalog.get(c)?.reference_table),
       );
       const written = state.columns;
       state.typeidColumns = state.typeidColumns.filter((c) =>
@@ -1149,31 +1160,28 @@ class RecordWriter {
         );
       }
     }
-    if (!state.userColumns.length && !state.typeidColumns.length) return row;
+    if (!state.namedColumns.length && !state.typeidColumns.length) return row;
 
     const mapped = { ...row };
     for (const column of state.typeidColumns) {
       mapped[column] = padSampleId(row[column]);
     }
-    if (!state.userColumns.length) return mapped;
 
-    const users = await this.userIds();
-    for (const column of state.userColumns) {
+    for (const column of state.namedColumns) {
       const value = row[column];
       if (value === null) continue;
-      const externalId =
-        value && typeof value === 'object'
-          ? (value as Row).external_id
-          : undefined;
-      if (typeof externalId !== 'string') {
+      const table = state.catalog.get(column)?.reference_table as string;
+      const named = NAMED_REFERENCES[table];
+      const name = nameIn(named, value);
+      if (name === undefined) {
         throw new Error(
-          `${column}: expected {"external_id": …} for a user, got ${JSON.stringify(value)}`,
+          `${column}: expected {"${named.key}": …} for a ${named.noun}, got ${JSON.stringify(value)}`,
         );
       }
-      const id = users.get(externalId);
+      const id = (await this.idsOf(table)).get(name);
       if (id === undefined) {
         throw new Error(
-          `${column}: no user with external_id ${JSON.stringify(externalId)} on the target`,
+          `${column}: no ${named.noun} with ${named.key} ${JSON.stringify(name)} on the target`,
         );
       }
       mapped[column] = id;
@@ -1181,14 +1189,26 @@ class RecordWriter {
     return mapped;
   }
 
-  /** The target's users by external_id, read once. */
-  private userIds(): Promise<Map<string, unknown>> {
-    this.users ??= this.ctx.pg
-      .readAll('users', { select: ['id', 'external_id'], key: 'id' })
-      .then(
-        (users) => new Map(users.map((u) => [u.external_id as string, u.id])),
+  /**
+   * The target's ids of a NAMED_REFERENCES table by key, read once: after
+   * import_module has written the file's module and roles, so a record may
+   * name them.
+   */
+  private idsOf(table: string): Promise<Map<string, unknown>> {
+    let ids = this.ids.get(table);
+    if (!ids) {
+      const { key } = NAMED_REFERENCES[table];
+      ids = readNamed(this.ctx.pg, table).then(
+        (rows) =>
+          new Map(
+            rows
+              .filter((r) => typeof r[key] === 'string')
+              .map((r) => [r[key] as string, r.id]),
+          ),
       );
-    return this.users;
+      this.ids.set(table, ids);
+    }
+    return ids;
   }
 
   /**

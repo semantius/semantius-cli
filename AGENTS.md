@@ -92,8 +92,12 @@ one JSON file. Its rules:
   The column lists derive from the vendored schemas (`format.ts`); never edit
   those to suit the transfer.
 - **Records keep their ids**, and the import upserts by the entity's id column.
-  References to `users` travel as `{"external_id": …}`, found through the
-  fields with `reference_table = 'users'` — never by the shape of a value.
+  A reference to a table whose ids differ from host to host travels by name:
+  to `users` as `{"external_id": …}`, to `roles` as `{"slug": …}`, to `modules`
+  as `{"module_name": …}` (`NAMED_REFERENCES`, `format.ts`), found through the
+  fields' `reference_table`, never by the shape of a value. The export, the
+  import and the check all read that one table: a system table a record may
+  reference is added there, never handled in one of them alone.
 - **A sample id is the one id a file may carry that is not the stored one.** A
   record written by hand names itself `<prefix>_sr<n>` (`cand_sr1`), because
   nobody types the 26 characters of a TypeID. The import pads it to

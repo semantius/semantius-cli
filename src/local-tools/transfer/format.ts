@@ -57,6 +57,58 @@ export const SYSTEM_TABLES: ReadonlySet<string> = new Set([
   'webhook_receiver_logs',
 ]);
 
+// ------------------------------------------------- references in records
+
+export interface NamedReference {
+  /** The column the target finds the row by. */
+  key: string;
+  /** What one row is called in an error. */
+  noun: string;
+}
+
+/**
+ * The tables whose ids differ from host to host and that a record may
+ * reference: such a reference travels as {<key>: value}, and the import finds
+ * the target's row by that column. Every other reference keeps its id, as the
+ * records do. module_name, as the entities of the file name their module.
+ */
+export const NAMED_REFERENCES: Readonly<Record<string, NamedReference>> = {
+  users: { key: 'external_id', noun: 'user' },
+  roles: { key: 'slug', noun: 'role' },
+  modules: { key: 'module_name', noun: 'module' },
+};
+
+/** How a reference to `table` travels, when it travels by name. */
+export function namedReference(table: unknown): NamedReference | undefined {
+  return typeof table === 'string' && Object.hasOwn(NAMED_REFERENCES, table)
+    ? NAMED_REFERENCES[table]
+    : undefined;
+}
+
+/**
+ * The name a record writes for a reference to such a table: the string
+ * under the key of {<key>: value}, or undefined when the value is not one.
+ */
+export function nameIn(
+  named: NamedReference,
+  value: unknown,
+): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const name = (value as Row)[named.key];
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** Every row of a named-reference table: its id and its key. */
+export async function readNamed(
+  pg: PostgrestClient,
+  table: string,
+): Promise<Row[]> {
+  const { key } = NAMED_REFERENCES[table];
+  return pg.readAll(table, { select: ['id', key], key: 'id' });
+}
+
 const keysOf = (schema: { shape: object }) => Object.keys(schema.shape);
 const without = (columns: string[], ...drop: string[]) =>
   columns.filter((c) => !drop.includes(c));

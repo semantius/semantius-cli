@@ -24,7 +24,15 @@ import {
   type TableCatalog,
   loadCatalog,
 } from './catalog.js';
-import type { Row, TransferContext, TransferFile } from './format.js';
+import {
+  NAMED_REFERENCES,
+  type Row,
+  type TransferContext,
+  type TransferFile,
+  nameIn,
+  namedReference,
+  readNamed,
+} from './format.js';
 import {
   TYPEID_KEYS,
   isTypeId,
@@ -403,7 +411,18 @@ export async function checkTransfer(
     list.push(at);
     values.set(String(id), list);
   };
-  const userRefs = new Map<string, Lookup[]>();
+  /** Per table of NAMED_REFERENCES, the names the records give. */
+  const named = new Map<string, Map<string, Lookup[]>>();
+  const lookUpName = (table: string, name: string, at: Lookup): void => {
+    let names = named.get(table);
+    if (!names) {
+      names = new Map();
+      named.set(table, names);
+    }
+    const list = names.get(name) ?? [];
+    list.push(at);
+    names.set(name, list);
+  };
 
   for (const { info, index } of entries) {
     // An extension writes its own fields; its base's belong to the base record.
@@ -506,21 +525,17 @@ export async function checkTransfer(
           continue;
         }
         const target = String(field.reference_table ?? '');
-        if (target === 'users') {
-          const externalId =
-            value && typeof value === 'object'
-              ? (value as Row).external_id
-              : undefined;
-          if (typeof externalId !== 'string') {
+        const reference = namedReference(target);
+        if (reference) {
+          const name = nameIn(reference, value);
+          if (name === undefined) {
             problems.add(
               where,
-              `${JSON.stringify(value)} is not {"external_id": …}, which a reference to a user takes`,
+              `${JSON.stringify(value)} is not {"${reference.key}": …}, which a reference to a ${reference.noun} takes`,
               record,
             );
           } else {
-            const list = userRefs.get(externalId) ?? [];
-            list.push({ where, record, written: externalId });
-            userRefs.set(externalId, list);
+            lookUpName(target, name, { where, record, written: name });
           }
           continue;
         }
@@ -574,19 +589,20 @@ export async function checkTransfer(
       }
     }
   }
-  if (userRefs.size) {
-    const users = new Set(
-      (
-        await pg.readAll('users', { select: ['id', 'external_id'], key: 'id' })
-      ).map((u) => String(u.external_id)),
+  for (const [table, names] of named) {
+    const { key, noun } = NAMED_REFERENCES[table];
+    const known = new Set(
+      (await readNamed(pg, table))
+        .filter((r) => typeof r[key] === 'string')
+        .map((r) => r[key] as string),
     );
-    for (const [externalId, named] of userRefs) {
-      if (users.has(externalId)) continue;
-      for (const at of named) {
+    for (const [name, at] of names) {
+      if (known.has(name)) continue;
+      for (const { where, record } of at) {
         problems.add(
-          at.where,
-          `no user with external_id ${JSON.stringify(externalId)} on the target`,
-          at.record,
+          where,
+          `no ${noun} with ${key} ${JSON.stringify(name)} on the target`,
+          record,
         );
       }
     }

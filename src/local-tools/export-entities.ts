@@ -5,7 +5,7 @@ export default defineLocalTool({
   name: 'export_entities',
   description:
     'Export entities of the host (--host) into one JSON transfer file: their schema (entity and fields, keyed by name) and all their records, for import_entities on another host. ' +
-    'Records keep their ids; references to users are written as {"external_id": …}, references to other tables keep their ids. ' +
+    'Records keep their ids; references to users, roles and modules are written by name, as {"external_id": …}, {"slug": …} and {"module_name": …}; references to other tables keep their ids. ' +
     'Metadata and system tables (modules, entities, fields, permissions, roles, users, …) are refused. ' +
     'The export contains only the rows this user can see, and is not a snapshot: writes during the export can make it inconsistent. ' +
     'Returns the path and, per entity, the number of fields and records written.',

@@ -1203,6 +1203,245 @@ describe('import', () => {
   });
 });
 
+/**
+ * territories, in the CRM module: a reference to a role, to a module and to a
+ * user, as a record of any entity may hold them. The admin role belongs to no
+ * module, and the Sales module holds no entity, so neither travels in a CRM
+ * file: the target must have them already.
+ */
+function seedTerritories(f: FakePostgrest) {
+  const crm = f.rows('modules').find((m) => m.module_name === 'CRM') as Row;
+  const [sales] = f.insert('modules', [
+    { module_name: 'Sales', module_slug: 'sales' },
+  ]);
+  const [admin] = f.insert('roles', [
+    { role_name: 'Administrator', slug: 'admin', origin: 'system' },
+  ]);
+  const role = (slug: string) =>
+    (f.rows('roles').find((r) => r.slug === slug) as Row).id;
+  f.insert('entities', [
+    {
+      table_name: 'territories',
+      singular_label: 'Territory',
+      plural_label: 'Territories',
+      module_id: crm.id,
+      view_permission: 'crm:read',
+      edit_permission: 'crm:manage',
+      label_column: 'territory_name',
+    },
+  ]);
+  f.insert('fields', [
+    {
+      table_name: 'territories',
+      field_name: 'default_role_id',
+      title: 'Default role',
+      format: 'reference',
+      reference_table: 'roles',
+      field_order: 2,
+    },
+    {
+      table_name: 'territories',
+      field_name: 'home_module_id',
+      title: 'Home module',
+      format: 'reference',
+      reference_table: 'modules',
+      field_order: 3,
+    },
+    {
+      table_name: 'territories',
+      field_name: 'owner_id',
+      title: 'Owner',
+      format: 'reference',
+      reference_table: 'users',
+      field_order: 4,
+    },
+  ]);
+  f.insert('territories', [
+    {
+      id: 1,
+      territory_name: 'North',
+      default_role_id: role('crm_viewer'),
+      home_module_id: crm.id,
+      owner_id: 1,
+    },
+    {
+      id: 2,
+      territory_name: 'South',
+      default_role_id: role('crm_manager'),
+      home_module_id: sales.id,
+      owner_id: null,
+    },
+    {
+      id: 3,
+      territory_name: 'East',
+      default_role_id: admin.id,
+      home_module_id: null,
+      owner_id: 2,
+    },
+  ]);
+}
+
+/** The territories of a transfer file, without their audit columns. */
+async function territoriesIn(path: string): Promise<Row[]> {
+  const doc = JSON.parse(await readFile(path, 'utf8'));
+  const entry = doc.entities.find(
+    (e: any) => e.entity.table_name === 'territories',
+  );
+  return entry.records.map(({ created_at, updated_at, ...rest }: Row) => rest);
+}
+
+describe('references to roles and modules', () => {
+  test('travel by slug and module_name, and land on the ids the target gives them', async () => {
+    // Source: CRM 1, Sales 2; crm_viewer 1, crm_manager 2, admin 3.
+    const source = fake('source.example.test');
+    seedCrm(source);
+    seedTerritories(source);
+    // Target: Sales 1, admin 1 and spare 2 before the import, which creates
+    // CRM 2, crm_manager 3 and crm_viewer 4. Every source id names another
+    // row there, so a reference that kept its id would land on the wrong one.
+    const target = emptyTarget();
+    target.insert('modules', [{ module_name: 'Sales', module_slug: 'sales' }]);
+    target.insert('roles', [
+      { role_name: 'Administrator', slug: 'admin', origin: 'system' },
+      { role_name: 'Spare', slug: 'spare' },
+    ]);
+
+    const path = join(dir, 'crm.json');
+    await call(source, 'export_module', { name: 'CRM', path });
+    expect(await territoriesIn(path)).toEqual([
+      {
+        id: 1,
+        territory_name: 'North',
+        default_role_id: { slug: 'crm_viewer' },
+        home_module_id: { module_name: 'CRM' },
+        owner_id: { external_id: 'auth0|alice' },
+      },
+      {
+        id: 2,
+        territory_name: 'South',
+        default_role_id: { slug: 'crm_manager' },
+        home_module_id: { module_name: 'Sales' },
+        owner_id: null,
+      },
+      {
+        id: 3,
+        territory_name: 'East',
+        default_role_id: { slug: 'admin' },
+        home_module_id: null,
+        owner_id: { external_id: 'auth0|bob' },
+      },
+    ]);
+
+    await call(target, 'import_module', { path });
+    expect(records(target, 'territories')).toEqual([
+      {
+        id: 1,
+        territory_name: 'North',
+        default_role_id: 4,
+        home_module_id: 2,
+        owner_id: 11,
+      },
+      {
+        id: 2,
+        territory_name: 'South',
+        default_role_id: 3,
+        home_module_id: 1,
+        owner_id: null,
+      },
+      {
+        id: 3,
+        territory_name: 'East',
+        default_role_id: 1,
+        home_module_id: null,
+        owner_id: 10,
+      },
+    ]);
+
+    // The target's ids are what the re-run compares: nothing to write.
+    const mark = target.requests.length;
+    const again = await call(target, 'import_module', { path });
+    expect(target.writesSince(mark)).toEqual([]);
+    expect(
+      again.entities.find((e: Row) => e.table_name === 'territories').records,
+    ).toEqual({ written: 0, unchanged: 3 });
+
+    // And the target's export names them as the source's did.
+    const back = join(dir, 'crm-back.json');
+    await call(target, 'export_module', { name: 'CRM', path: back });
+    expect(await territoriesIn(back)).toEqual(await territoriesIn(path));
+  });
+
+  test('the check lists every role and module the target lacks, and a reference written as an id', async () => {
+    const source = fake('source.example.test');
+    seedCrm(source);
+    seedTerritories(source);
+    const path = join(dir, 'territories.json');
+    await call(source, 'export_entities', { names: 'territories', path });
+    // Ids written by hand, where the names belong.
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    doc.entities[0].records.push({
+      ...doc.entities[0].records[0],
+      id: 4,
+      territory_name: 'West',
+      default_role_id: 7,
+      home_module_id: { module_slug: 'crm' },
+      owner_id: null,
+    });
+    const edited = join(dir, 'territories-edited.json');
+    await writeFile(edited, JSON.stringify(doc, null, 2));
+
+    // CRM and the users are there; no role, and no Sales module.
+    const target = targetWithModule();
+    const mark = target.requests.length;
+    const text = await callError(target, 'import_entities', {
+      path: edited,
+      check: true,
+    });
+    for (const line of [
+      'territories.default_role_id: no role with slug "crm_viewer" on the target (1 record: 1)',
+      'territories.default_role_id: no role with slug "crm_manager" on the target (1 record: 2)',
+      'territories.default_role_id: no role with slug "admin" on the target (1 record: 3)',
+      'territories.default_role_id: 7 is not {"slug": …}, which a reference to a role takes (1 record: 4)',
+      'territories.home_module_id: no module with module_name "Sales" on the target (1 record: 2)',
+      'territories.home_module_id: {"module_slug":"crm"} is not {"module_name": …}, which a reference to a module takes (1 record: 4)',
+    ]) {
+      expect(text).toContain(line);
+    }
+    expect(text).toMatch(/the check found 6 problems/);
+    expect(target.writesSince(mark)).toEqual([]);
+  });
+
+  test('an unknown slug is an error naming the column, before any record is written', async () => {
+    const source = fake('source.example.test');
+    seedCrm(source);
+    seedTerritories(source);
+    const path = join(dir, 'territories.json');
+    await call(source, 'export_entities', { names: 'territories', path });
+
+    const target = targetWithModule();
+    const error = await callError(target, 'import_entities', { path });
+    expect(error).toContain(
+      'records of territories: default_role_id: no role with slug "crm_viewer" on the target',
+    );
+    expect(upserts(target, 'territories')).toEqual([]);
+  });
+
+  test('an export refuses a role this user cannot read', async () => {
+    const source = fake('source.example.test');
+    seedCrm(source);
+    seedTerritories(source);
+    source.intercept = (r) =>
+      r.method === 'GET' && r.target === 'roles' ? Response.json([]) : undefined;
+    const path = join(dir, 'territories.json');
+    expect(
+      await callError(source, 'export_entities', { names: 'territories', path }),
+    ).toContain(
+      'territories.default_role_id: role 1 is not among the roles this user can read',
+    );
+    expect(await exists(path)).toBe(false);
+  });
+});
+
 describe('import: tables that reference themselves', () => {
   async function exportTable(source: FakePostgrest, names: string) {
     const path = join(dir, `${names}.json`);
