@@ -29,8 +29,8 @@ export const deleteFieldTool: Tool<typeof inputSchema, undefined> = {
     description: `Permanently deletes a field by ID (<table_name>.<field_name>) and drops its database column with all stored values. ` +
       `This operation cannot be undone. ` +
       `Returns the deleted record for confirmation (always an array; "id" may be an array to delete several records in one request). ` +
-      `WARNING: Be extremely careful to avoid deleting unintended records. ` +
-      `Core fields (id, label and audit columns) cannot be deleted (90217). Refused with 90266 while a rollup field names it as its link_field or as its value_field, and with 90256 while an object of another author is built on the views of an is_a or has_a entity.`,
+      `WARNING: Be extremely careful to avoid deleting unintended records. ` +
+      `Core fields (id, label and audit columns) cannot be deleted (90217). Refused with 90266 while a rollup field names it as its link_field or as its value_field, with 91102 while a reference field filters by it (reference_table <table>:<this field>), with 90925 while a filter field reads it, and with 90256 while an object of another author is built on the views of an is_a or has_a entity. Deleting a file field also deletes the files stored in it.`,
     inputSchema,
   },
   handler: async ({ id, accept }, { authInfo, request }) => {

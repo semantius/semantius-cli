@@ -5,6 +5,7 @@
 
 import type { Tool } from '../../types.ts'
 import { z } from 'zod/v4'
+import { SELECT_NOTE } from './schemas/shared.ts'
 import { makePostgrestRequest } from '../utils/postgrest.ts'
 import { handleToolError } from '../utils/errorHandler.ts'
 import { formatSuccessResponse } from '../utils/formatResponse.ts'
@@ -29,7 +30,7 @@ const inputSchema = {
     .describe(
       `Comma-separated list of columns to include in the response. ` +
       `Examples: "id,including_permission_name,included_permission_name" (specific columns), "*" (all columns - default if omitted). ` +
-      `Supports nested resources and related data using PostgREST embedded resource syntax. Composed labels _label and <fk>_label (one per reference or parent field) are read-only, not part of * and must be selected by name. ` +
+      `${SELECT_NOTE} ` +
       `Leave empty to select all columns.`
     ),
   limit: z

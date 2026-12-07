@@ -26,10 +26,10 @@ export const instructions = `   ---
    - **UI hints:** \`icon_name\`, \`name_sort\`, \`width\`, \`field_order\` control *how concepts appear*
 
    ### 2. Relationships
-   Fields reference other entities via \`reference_table\`. There are two relationship formats:
+   Fields reference other entities via \`reference_table\`. There are three relationship formats: \`reference\` and \`parent\` below, and \`multi-reference\`, which holds the keys of several records through a junction (see *Reference Filters and Multi-Reference Fields*). The entity in \`reference_table\` is fixed when the field is created (\`90289\`): to point a field at another entity, delete it and create a new one.
 
    - **\`reference\`** — Cross-entity relationship. The referenced record has an independent lifecycle. The column allows NULL.
-   - Delete mode default: \`restrict\` (deleting the referenced record is refused while records reference it)
+   - Delete mode default: \`restrict\` (deleting the referenced record is refused while records reference it); an omitted mode is stored as \`''\`, which acts as \`restrict\`
    - Use when: child can exist or be meaningful without the parent (e.g., Order → Customer)
 
    - **\`parent\`** — Ownership/composition. The child's lifecycle is bound to the parent. The column is NOT NULL, and the parent lists the child among its children.
@@ -72,7 +72,7 @@ export const instructions = `   ---
    | **permission_hierarchy** | Permission inclusion | Each row says \`including_permission_name\` *includes* \`included_permission_name\` (the broader implies the narrower); carries immutable \`origin\` |
    | **roles** | Permission bundles | Granted permissions; assigned to users; carries \`slug\` and \`origin\` |
    | **role_permissions** | Role ↔ Permission mapping | M:N with audit fields |
-   | **users** | Actor identities | Assigned roles via user_roles |
+   | **users** | Actor identities | Assigned roles via user_roles; referenced by the \`created_by\` and \`updated_by\` of every table |
    | **user_roles** | User ↔ Role mapping | M:N with audit fields |
 
    ---
@@ -84,16 +84,17 @@ export const instructions = `   ---
    3. **Security by default** – Set \`view_permission\` and \`edit_permission\` deliberately on new entities (the defaults are \`public:read\` and \`admin\`, and the seeded hierarchy has \`admin\` include \`public:read\`). A role that edits an entity needs its view permission too, or its updates and deletes change nothing
    4. **Additive changes first** – Prefer adding over deleting/renaming unless impact is understood
    5. **Validate before runtime** – Ensure one PK field (\`is_pk=true\`; a second one is refused with \`90215\`) and one label field (\`ctype\` \`label\`, or \`computed_label\` when a rule writes it) per entity
-   6. **Never create auto-generated fields** – When creating an entity, the system automatically creates \`id\`, the field named in \`label_column\` (the entity's label field), \`created_at\` and \`updated_at\`. Do **not** call \`create_field\` for any of these.
+   6. **Never create auto-generated fields** – When creating an entity, the system automatically creates \`id\`, the field named in \`label_column\` (the entity's label field) and the four audit fields \`updated_at\`, \`updated_by\`, \`created_at\` and \`created_by\`. Do **not** call \`create_field\` for any of these, and treat the audit fields as read-only in POST and PATCH bodies: the database records them.
    7. **Every entity needs a module** – Always assign a \`module_id\`. If no suitable module exists, create one first (see Module Workflow below).
    8. **Modules need baseline permissions** – By convention every new module has at least \`<module>:read\` and \`<module>:manage\` permissions.
    9. **CRUD tools have priority** – Always use the typed CRUD tools (\`create_*\`, \`read_*\`, \`update_*\`, \`delete_*\`) for standard operations. Only use \`postgrestRequest\` or \`sqlToRest\` for complex queries, filter-based bulk mutations, or updates where each row needs different values.
    10. **🚀 Always batch: one call per set of records, never a loop of single calls** – Whenever more than one record of the same kind is pending (several fields for an entity, several permissions for a module, several role_permission rows, several ids to update or delete), send them **in one call**: pass an array in \`data\` to \`create_*\`, or an array in \`id\` (\`table_name\` for entities) to \`update_*\` / \`delete_*\`. Array items do **not** need the same keys. Issuing N single-record calls where one array call would do is a mistake. See *Bulk Operations* under Tool Reference.
    11. **Permission naming convention** – Use \`<module>:<action>\` (e.g., \`crm:read\`, \`crm:manage\`); the platform accepts any valid permission name
-   12. **\`reference_table\` mandates relational format** — Any field with a \`reference_table\` MUST use \`format: "reference"\` or \`format: "parent"\`.
+   12. **\`reference_table\` mandates relational format** — Any field with a \`reference_table\` MUST use \`format: "reference"\`, \`"parent"\` or \`"multi-reference"\`.
    13. **\`number\` is the default for amounts and currencies** — Any field representing money, prices, totals, rates, or similar measured quantities must use \`format: "number"\`. Use \`float\` or \`double\` only when the user explicitly requests it or the field stores inherently imprecise values (e.g., scientific measurements, ML scores, GPS coordinates). Never default to \`float\` or \`double\` for financial data. Set \`precision\` to control decimal places (default 2); omit it unless a different scale is needed.
       Setting any scalar format (\`integer\`, \`string\`, \`uuid\`, etc.) alongside \`reference_table\` is always wrong and will always fail. No exceptions.
    14. **Aggregates over child records are rollups** — A value summed, counted or otherwise aggregated from child records is a field with a \`rollup\` definition, never a \`computed_fields\` rule or a value the client maintains. See *Rollup Fields*.
+   15. **Computed columns are named, never \`*\`** — \`_label\`, \`<fk>_label\`, \`attached_to_label\`, \`<field>_url\`, filter fields and multi-reference reads are not part of \`select=*\`; name them. A multi-reference is read as \`<field>_get\` and written as \`<field>_set\`, which replaces the whole set. A filter field is queried only as \`<field>=eq.true\`.
 
    ---
 
@@ -165,22 +166,25 @@ export const instructions = `   ---
       - Optional: \`id_type\` — the key type of the table. **Chosen once on create and locked afterwards** (an update that changes it fails with \`90233\`), so decide before creating:
         - \`auto_increment\` (default, leave it unset): a 64-bit number the database assigns. Right for almost every entity.
         - \`uuid\`: a time-ordered UUIDv7 the database assigns. Use when ids must be unguessable or created by several systems without coordination.
-        - \`typeid\`: a prefixed, sortable id such as \`acct_01h455vb4pex5vsknk084sn02q\`, assigned by the database. Use when ids appear in URLs, logs or support tickets and should say what they are. **Requires \`id_prefix\`.**
+        - \`typeid\`: a prefixed, sortable Typed Id such as \`acct_01h455vb4pex5vsknk084sn02q\`, assigned by the database. Use when ids appear in URLs, logs or support tickets and should say what they are. **Requires \`type_prefix\`.**
+        - \`typenumber\`: a prefixed number a person can read and type, such as \`TASK-125\` (or \`INC-0000042\` with \`type_digits: 7\`), assigned by the database from a counter of the entity. Use for tickets, cases and orders that people quote. **Requires \`type_prefix\`.**
         - \`bigint\` / \`text\`: the caller supplies the key on every insert (e.g. an external system's numeric id, or a natural code like an ISO country code). Only when the user has such a key.
-        - \`is_a\` / \`has_a\`: a subtype or an optional extension of another entity, sharing its key. **Requires \`id_refentity\`** (and \`id_prefix\` for \`is_a\`). See **Inheritance and Extensions** below before choosing either.
+        - \`is_a\` / \`has_a\`: a subtype or an optional extension of another entity, sharing its key. **Requires \`id_refentity\`** (and \`type_prefix\` for \`is_a\`). See **Inheritance and Extensions** below before choosing either.
         - \`computed\` is for system tables only; never use it.
-      - \`id_prefix\` — only with \`id_type: "typeid"\` or \`"is_a"\`, and then required: a short lowercase name for the records (e.g. \`acct\`, \`inv\`, \`cust\`), up to 63 lowercase letters and underscores, starting and ending with a letter, unique among entities. A \`typeid\` prefix can be changed later: new ids take the new prefix and ids already issued keep theirs. An \`is_a\` prefix never changes (\`90245\`), and a new \`is_a\` entity cannot take a prefix that records of its root still carry, such as one the root used before (\`90254\`).
+      - \`type_prefix\` — only with \`id_type: "typeid"\`, \`"typenumber"\` or \`"is_a"\`, and then required, unique among entities. For \`typeid\` a short lowercase name (e.g. \`acct\`, \`inv\`, \`cust\`), up to 63 lowercase letters and underscores, starting and ending with a letter; for \`typenumber\` a letter and up to 9 more letters or digits, case kept (\`TASK\`, \`INC\`). An \`is_a\` entity takes the kind of its root (\`90288\`). A \`typeid\` or \`typenumber\` prefix can be changed later: new ids take the new prefix and ids already issued keep theirs. An \`is_a\` prefix never changes (\`90245\`), and a new \`is_a\` entity cannot take a prefix that records of its root still carry, such as one the root used before (\`90254\`). \`type_digits\` (0–18, \`typenumber\` only) pads the number with zeros.
       - \`id_refentity\` — only with \`id_type: "is_a"\` or \`"has_a"\`, and then required: the entity this one is based on. Set once on create; never send it on update (\`90241\`).
       - \`id_column\` — leave it unset: the key field is \`id\`. Like \`id_type\`, it is fixed on create; an update that changes it fails with \`90253\`.
 
       **The system automatically creates these fields — do NOT create them manually:**
-      - \`id\` — primary key field (\`ctype: "id"\`, \`is_pk: true\`), typed from \`id_type\`: format \`int64\` for \`auto_increment\` and \`bigint\`, \`text\`, \`uuid\`, or \`string\` for \`typeid\`, \`is_a\` and \`has_a\`
+      - \`id\` — primary key field (\`ctype: "id"\`, \`is_pk: true\`), typed from \`id_type\`: format \`int64\` for \`auto_increment\` and \`bigint\`, \`text\`, \`uuid\`, or \`string\` for \`typeid\`, \`typenumber\`, \`is_a\` and \`has_a\`
       - The field named in \`label_column\` (e.g., \`service_name\`), titled with \`label_column_label\`
-      - \`created_at\` and \`updated_at\` timestamp fields
+      - The four audit fields, last in field order: \`updated_at\` (999990), \`updated_by\` (999994), \`created_at\` (999996) and \`created_by\` (999998), all \`ctype: "audit"\` and \`input_type: "disabled"\`. \`created_by\` and \`updated_by\` are \`reference\` fields to \`users\` with \`reference_delete_mode: "restrict"\` and the relationship labels "created" and "last updated"; their composed labels \`created_by_label\` and \`updated_by_label\` (the user's display name) are selected by name like any \`<fk>_label\`. The core tables (\`users\`, \`roles\`, \`permissions\`, \`modules\`, \`entities\`, \`fields\`) have the same four.
 
-      > ⚠️ **Never call \`create_field\` for \`id\`, \`created_at\`, \`updated_at\`, or the field named in \`label_column\`. They already exist.**
+      > ⚠️ **Never call \`create_field\` for \`id\`, the field named in \`label_column\`, or any of the four audit fields. They already exist.**
 
-      > ℹ️ An \`is_a\` or \`has_a\` entity gets only \`id\`, \`created_at\` and \`updated_at\`: its label field, and every other field of its base, is its base's. Its \`label_column\` and \`label_column_label\` are set from the base.
+      > ℹ️ **The database records the audit fields** (trigger \`a_stamp_audit\`), so treat them as read-only in POST and PATCH bodies. An INSERT sets \`created_by\` and \`updated_by\` to the caller (the signed-in user, or the user behind the API key); an UPDATE keeps \`created_at\` and \`created_by\` and sets \`updated_by\` to the caller; a write that changes nothing keeps \`updated_at\` and \`updated_by\` where the table skips unchanged writes. A \`created_by\` or \`updated_by\` a client sends is silently replaced. \`created_at\` may be sent on INSERT (an import keeps its source dates) and is kept on UPDATE; \`updated_at\` is always set by the database. Only a BYPASSRLS database session (migration, seed) keeps the values it sends, and a session without a user records NULL. A change of only these columns writes no row to \`audit_record_logs\`: the log row's \`user_id\` already says who wrote.
+
+      > ℹ️ An \`is_a\` or \`has_a\` entity gets only \`id\` and the four audit fields: its label field, and every other field of its base, is its base's. Its \`label_column\` and \`label_column_label\` are set from the base.
 
       > ℹ️ \`searchable\` and \`is_child\` on the entity are **read-only** and computed automatically (\`searchable\` when any field has \`searchable: true\`; \`is_child\` when any field uses \`format: "parent"\` — for an \`is_a\` or \`has_a\` entity, a field of its base's levels counts too). Never set these manually.
 
@@ -198,13 +202,13 @@ export const instructions = `   ---
    - \`read_module\` → find or create \`service_catalog\` module
    - \`read_permission\` → find or create \`service_catalog:read\` and \`service_catalog:manage\`
    - \`create_entity\` with \`table_name: "services"\`, \`singular_label: "Service"\`, \`label_column: "service_name"\`, \`module_id: <id>\`, \`audit_log: false\`, etc.
-   - System auto-creates: \`id\`, \`service_name\`, \`created_at\`, \`updated_at\`
+   - System auto-creates: \`id\`, \`service_name\`, \`updated_at\`, \`updated_by\`, \`created_at\`, \`created_by\`
    - \`create_field\` once with \`data: [ { table_name: "services", field_name: "description", title: "Description", format: "text", searchable: true }, { table_name: "services", field_name: "cost", title: "Cost", format: "number" } ]\` (both fields in one bulk call)
 
    **What NOT to do:**
    - ❌ Don't call \`create_field\` for \`id\` — auto-generated
    - ❌ Don't call \`create_field\` for \`service_name\` (the label_column field) — auto-generated
-   - ❌ Don't call \`create_field\` for \`created_at\` / \`updated_at\` — auto-generated
+   - ❌ Don't call \`create_field\` for \`updated_at\` / \`updated_by\` / \`created_at\` / \`created_by\` — auto-generated
    - ❌ Don't manually set \`searchable\` on the entity — it is computed
 
    ---
@@ -266,14 +270,28 @@ export const instructions = `   ---
 
    ---
 
+   ### Reference Filters and Multi-Reference Fields
+
+   **Reference filter.** \`reference_table: "users:is_active_user"\` narrows a reference's pick list to the records where that boolean or filter field of the target is true; writes are not checked against it. Split the value at \`:\` to get the table (see \`reference_table\` in \`create_field\`).
+
+   **Multi-reference.** A field of format \`multi-reference\` holds the keys of several records of one target, stored only as the rows of a junction entity (two \`parent\` fields, as above), which \`reference_table\` names:
+
+   \`\`\`json
+   { "table_name": "products", "field_name": "tags", "format": "multi-reference", "reference_table": "product_tags" }
+   \`\`\`
+
+   Read it as \`tags_get\` (\`select=id,tags_get\`) and write it as \`tags_set\` in the same request as the record (\`PATCH /products?id=eq.1 {"tags_set": [3, 7]}\`), which replaces the whole set (see \`postgrestRequest\`). To add or remove a single value, write the junction directly (\`POST /product_tags\`). Built in: \`users.roles\`, \`roles.permission_names\`, \`permissions.included_permissions\` and \`entities.attachables\`.
+
+   ---
+
    ### Inheritance and Extensions (\`is_a\`, \`has_a\`)
 
    When user says: *"Emails and tasks are both activities"*, *"Customers and suppliers are business partners"*, or *"A person can also be a customer"*
 
    Two key types let records of one entity share the key of another (its base, named in \`id_refentity\`):
 
-   - **\`is_a\` — a subtype.** \`activities\` > \`emails\` > \`classified_emails\`, and \`tasks\` is_a \`activities\`; \`persons\` and \`organizations\` is_a \`business_partners\`. Every record is exactly one type, fixed when it is created: an email has an \`eml_…\` id, and \`activities\` lists it with every other activity. The base must be a managed \`typeid\` or \`is_a\` entity (\`90240\`); the subtype needs its own \`id_prefix\`.
-   - **\`has_a\` — an optional extension.** \`customers\` and \`suppliers\` has_a \`business_partners\`: a partner has at most one customer record and at most one supplier record, and both use the partner's \`bp_…\` key. The base must be a managed \`typeid\` entity (\`90240\`). One level only.
+   - **\`is_a\` — a subtype.** \`activities\` > \`emails\` > \`classified_emails\`, and \`tasks\` is_a \`activities\`; \`persons\` and \`organizations\` is_a \`business_partners\`. Every record is exactly one type, fixed when it is created: an email has an \`eml_…\` id, and \`activities\` lists it with every other activity. The base must be a managed \`typeid\`, \`typenumber\` or \`is_a\` entity (\`90240\`); the subtype needs its own \`type_prefix\`, and a \`typenumber\` subtype counts its own numbers.
+   - **\`has_a\` — an optional extension.** \`customers\` and \`suppliers\` has_a \`business_partners\`: a partner has at most one customer record and at most one supplier record, and both use the partner's \`bp_…\` key. The base must be a managed \`typeid\` or \`typenumber\` entity (\`90240\`). One level only.
 
    **Choose the right tool — inheritance is not a way to reuse fields:**
 
@@ -286,8 +304,8 @@ export const instructions = `   ---
    | Two entities that merely share some field names | nothing — give each its own fields |
 
    **Creating one:**
-   1. Create the base as a \`typeid\` entity (or use an existing one), with its fields.
-   2. \`create_entity\` with \`id_type: "is_a"\` (plus \`id_prefix\`) or \`"has_a"\`, and \`id_refentity: "<base table_name>"\`. Do not set \`label_column\` or \`label_parent\`: they come from the base (on create the platform overwrites them; changing them later is refused with \`90242\`), and a later change of the root's \`label_column\` reaches every entity based on it. The entity's table is \`<table_name>_ext\`, so that name must be free too (\`90250\`).
+   1. Create the base as a \`typeid\` or \`typenumber\` entity (or use an existing one), with its fields.
+   2. \`create_entity\` with \`id_type: "is_a"\` (plus \`type_prefix\`) or \`"has_a"\`, and \`id_refentity: "<base table_name>"\`. Do not set \`label_column\` or \`label_parent\`: they come from the base (on create the platform overwrites them; changing them later is refused with \`90242\`), and a later change of the root's \`label_column\` reaches every entity based on it. The entity's table is \`<table_name>_ext\`, so that name must be free too (\`90250\`).
    3. Add only the entity's **own** fields with \`create_field\`. A field belongs to the entity that owns it: an inherited field is changed through its owner, and a field name may not repeat one of the base's or of an entity based on this one (\`90243\`); siblings (emails and tasks) may share names.
 
    **Reading and writing:** each entity is read and written at its own \`table_name\`, which shows the whole record — the base's fields and its own. \`get_schema\` lists the inherited properties with \`"inherited_from": "<owner>"\`, and a has_a base lists its \`extensions: [{table, properties, required}]\`. A reader needs the view permission of every level, a writer the edit permission of every level it writes, and an update or delete also the view permission (or the \`select_rule\`) of those levels; a record the caller cannot write whole is skipped, never half-written. The entity's rows in \`entities\` and \`fields\`, and its \`get_schema\`, are visible only to a caller who holds its view or edit permission, or \`admin\`, on every level up to the root.
@@ -316,9 +334,9 @@ export const instructions = `   ---
 
    **Trigger lifecycle.** When both arrays are empty or null, no entity trigger function exists. As soon as one becomes non-empty, the platform generates a BEFORE INSERT/UPDATE/DELETE function on the table. When both arrays go back to empty, or the entity is deleted, the function is dropped.
 
-   **Saving \`computed_fields\` recalculates existing records.** A validation rule added later is not applied retroactively; it checks later writes only. Adding or changing \`computed_fields\` recalculates every record whose value moves. A record that cannot take its new value (a validation rule refuses it, the rule fails on it, or a constraint does) refuses the whole save with \`90908\`, whose \`record_id\` (in the key's own JSON type: a number for a numeric key, a string otherwise) and \`problem\` say why. The pass moves no \`updated_at\` and writes no audit row, queue message or RACI event, and the tables it writes take no other writes until the save commits. A rule that stamps \`\$user_id\` or \`\$now\` unconditionally moves on this pass, as on any update; make such a stamp insert-only: \`{"if": [{"==": [{"var": "\$mode"}, "insert"]}, {"var": "\$user_id"}, {"var": "\$old.created_by"}]}\`. Removing a rule keeps the last values as ordinary data.
+   **Saving \`computed_fields\` recalculates existing records.** A validation rule added later is not applied retroactively; it checks later writes only. Adding or changing \`computed_fields\` recalculates every record whose value moves. A record that cannot take its new value (a validation rule refuses it, the rule fails on it, or a constraint does) refuses the whole save with \`90908\`, whose \`record_id\` (in the key's own JSON type: a number for a numeric key, a string otherwise) and \`problem\` say why. The pass moves no \`updated_at\` or \`updated_by\` and writes no audit row, queue message or RACI event, and the tables it writes take no other writes until the save commits. A rule that stamps \`\$user_id\` or \`\$now\` unconditionally moves on this pass, as on any update; make such a stamp insert-only: \`{"if": [{"==": [{"var": "\$mode"}, "insert"]}, {"var": "\$user_id"}, {"var": "\$old.submitted_by"}]}\`. Removing a rule keeps the last values as ordinary data.
 
-   **Derived marker.** A field a rule names gets \`ctype: "computed"\`; the label column gets \`ctype: "computed_label"\` instead and keeps the label's protection. \`input_type\` stays as you set it: the rule overwrites whatever a form submits, and a client shows a visible \`computed\` or \`computed_label\` field disabled because of its \`ctype\`. The marker goes when no rule names the field. Rules match fields by name and a rename does not rewrite them, so **a field that a rule names cannot be renamed** (\`90275\`, and the error names the rule): change the rule first, then rename. A field renamed onto a name a rule writes gets the marker. A rule cannot name a rollup field (\`90907\`), and a computed field cannot become a rollup (\`90261\`).
+   **Derived marker.** A field a rule names gets \`ctype: "computed"\`; the label column gets \`ctype: "computed_label"\` instead and keeps the label's protection. \`input_type\` stays as you set it: the rule overwrites whatever a form submits, and a client shows a visible \`computed\` or \`computed_label\` field disabled because of its \`ctype\`. The marker goes when no rule names the field. Rules match fields by name and a rename does not rewrite them, so **a field that a rule names cannot be renamed** (\`90275\`, and the error names the rule): change the rule first, then rename. A field renamed onto a name a rule writes gets the marker. A rule cannot name a rollup field (\`90907\`) or one of the four audit fields, which the database records itself (\`90297\`), and a computed field cannot become a rollup (\`90261\`).
 
    #### \`computed_fields\` element shape
 
@@ -400,7 +418,8 @@ export const instructions = `   ---
 
    #### Checks on save and arithmetic
 
-   - **Rules are checked when they are saved.** A \`computed_fields\` entry, validation rule, \`select_rule\` or \`input_type_rule\` that names an operator the evaluator does not implement is refused (\`90909\`, which names the rule and the operator), wherever in the rule it stands. A validation rule or \`select_rule\` must be **one** JsonLogic operation, an object with exactly one key: a literal such as \`true\`, or an object with several keys, is refused (\`90919\`), because the evaluator would read it as a truthy value that passes every record. A computed field may be a literal. The check runs on every save of the entity, so an entity that already stores such a rule cannot be saved again until the rule is put right.
+   - **Rules are checked when they are saved.** A \`computed_fields\` entry, validation rule, \`select_rule\` or \`input_type_rule\` that names an operator the evaluator does not implement is refused (\`90909\`, which names the rule and the operator), wherever in the rule it stands. A validation rule or \`select_rule\` must be **one** JsonLogic operation, an object with exactly one key: a literal such as \`true\`, or an object with several keys, is refused (\`90919\`), because the evaluator would read it as a truthy value that passes every record. A computed field may be a literal. These two checks run on every save of the entity, so an entity that already stores such a rule cannot be saved again until the rule is put right.
+   - **A new or changed rule is checked further**, where a rule stored earlier keeps working: a wrong number of arguments (\`90921\`), a literal of the wrong kind such as an unknown date unit or a \`throw_error\` code outside class 99 (\`90922\`), an object with several keys inside the rule (\`90923\`), a variable with no value where it is read, or an unknown \`\$\` name (\`90924\`), and a computed field's \`name\` or a validation \`message\` that is not text (\`90900\`, \`90903\`). The error hint carries a JSON pointer to the mistake.
    - **Arithmetic has to have a finite result.** \`+\`, \`-\`, \`*\`, \`/\`, \`%\`, \`max\` and \`min\` over text that carries no number, \`/\` or \`%\` with a zero divisor, and any result of Infinity or NaN raise \`90920\`; \`null\` and \`""\` count as 0. Guard a divisor as the \`rice_score\` sample does.
 
    #### Reserved variables
@@ -412,6 +431,7 @@ export const instructions = `   ---
    | \`\$today\`   | date      | Current date in UTC at evaluation time. |
    | \`\$now\`     | date-time | Current timestamp in UTC at evaluation time. |
    | \`\$user_id\` | number    | \`users.id\` of the authenticated user performing the write (null when the write is system-initiated). |
+   | \`\$role_ids\` | array    | The ids of the caller's roles (e.g. \`{"in": [{"var": "assigned_role"}, {"var": "\$role_ids"}]}\`). |
    | \`\$old\`     | object    | Previous row as JSON on UPDATE and DELETE; null on INSERT. |
    | \`\$mode\`    | text      | The operation: \`insert\`, \`update\` or \`delete\`. |
 
@@ -466,24 +486,63 @@ export const instructions = `   ---
    - Each link has one maintenance function, \`common.rollup_<child>_<link>\`, shared by the rollups over that link; when \`rollup_<child>_<link>\` is longer than 59 characters, \`<child>_<link>\` is cut to 42 characters and 8 md5 hex digits are added, so two long links can spell one name. A rollup whose function name a rollup over another link already uses is refused (\`90281\`, naming that rollup), also when a rename changes the name: rename the child entity or the link field.
    - Neither side can be an \`is_a\` or \`has_a\` entity (\`90249\`). On an unmanaged entity the definition is kept as metadata, and takes effect once both sides are managed.
 
-   **The filter** is compiled to SQL, so only this subset is accepted: \`and\`, \`or\`, \`!\`, \`!!\`, \`==\`, \`===\`, \`!=\`, \`!==\`, \`<\`, \`<=\`, \`>\`, \`>=\`, \`in\` with a non-empty list of literals, literals, and \`var\` naming a text, boolean, number, date, time, timestamp, UUID or TypeID column of the child (a bare boolean column or boolean literal also works as a condition, and \`<\` and \`<=\` take three operands). Everything else is refused on save (\`90265\`, and the error names it): other operators such as \`if\`, arithmetic, \`cat\` and \`missing\`, the variables \`\$user_id\`, \`\$now\` and \`\$today\`, dotted paths, and a \`var\` with a default. \`==\` and \`!=\` treat \`null\` as a value; an ordering comparison with a NULL column excludes the record. \`===\` and \`!==\` between a column and a literal of another JSON type (\`{"===": [{"var": "qty"}, "5"]}\`) are refused (\`90265\`). Text is ordered by code point (\`"B" < "a"\`), not by the column's collation, and a literal number is compared with a \`number\` column as written, not rounded to the column's decimals. The date operators (\`date_add\`, \`date_diff\`, \`date_part\`, \`date_trunc\`, \`to_date\`, \`date_format\`) can be used as values: their date is a date or date-time column, an ISO 8601 literal or another date operator, and their unit, part or pattern is a literal. A date literal compared with a date or date-time column must be ISO 8601 and is read in UTC.
+   **The filter** is compiled to SQL, so only this subset is accepted: \`and\`, \`or\`, \`!\`, \`!!\`, \`==\`, \`===\`, \`!=\`, \`!==\`, \`<\`, \`<=\`, \`>\`, \`>=\`, \`in\` with a non-empty list of literals, literals, and \`var\` naming a text, boolean, number, date, time, timestamp, UUID or Typed Id column of the child (a bare boolean column or boolean literal also works as a condition, and \`<\` and \`<=\` take three operands). Everything else is refused on save (\`90265\`, and the error names it): other operators such as \`if\`, arithmetic, \`cat\` and \`missing\`, the variables \`\$user_id\`, \`\$now\` and \`\$today\`, dotted paths, and a \`var\` with a default. \`==\` and \`!=\` treat \`null\` as a value; an ordering comparison with a NULL column excludes the record. \`===\` and \`!==\` between a column and a literal of another JSON type (\`{"===": [{"var": "qty"}, "5"]}\`), and any comparison of a number with text, are refused (\`90265\`); a child write the filter cannot evaluate, such as a date of \`infinity\`, is refused (\`90272\`). Text is ordered by code point (\`"B" < "a"\`), not by the column's collation, and a literal number is compared with a \`number\` column as written, not rounded to the column's decimals. The date operators (\`date_add\`, \`date_diff\`, \`date_part\`, \`date_trunc\`, \`to_date\`, \`date_format\`) can be used as values: their date is a date or date-time column, an ISO 8601 literal or another date operator, and their unit, part or pattern is a literal. A date literal compared with a date or date-time column must be ISO 8601 and is read in UTC.
 
    **How it behaves:**
    - The value cannot be written by hand. On create it starts as the empty aggregate, and on update a changed value is recomputed, with no error. Change the child records instead.
    - With no matching child records the value is \`0\` for numbers, \`''\` for text, and NULL for \`date\` and \`date-time\`.
    - A child write that moves a total runs the parent's own \`computed_fields\`, \`validation_rules\`, queue mappings and RACI triggers, with its rules evaluated as the user who wrote the child. So a parent rule can test a rollup (a total under a credit limit) and refuse the child write, and a parent rule that tests the writer's permission blocks child writes by users who cannot edit the parent. A parent computed field can read a rollup (\`total\` = \`subtotal\` + \`freight\`).
-   - A child write that changes nothing but rollup columns moves no \`updated_at\` and writes no audit row on the parent.
+   - A child write that changes nothing but rollup columns moves no \`updated_at\` or \`updated_by\` and writes no audit row on the parent.
    - Rollups over a tree (a child that is its own parent) climb from parent to parent, and two such writers can deadlock; the database aborts one write with \`40P01\`, so retry it.
 
    **Hidden child rows (\`90269\`):** the aggregate covers every child record, and every reader of the parent sees it. When the child has a \`select_rule\`, or a \`view_permission\` other than the parent's, the rollup is refused unless its definition sets \`include_hidden_rows: true\`. That setting shows those readers a sum, count, minimum or maximum over rows they cannot see, so ask the user before setting it. The refusal also applies later: adding a \`select_rule\` to the child, or changing a \`view_permission\` on either side, fails while it would affect a rollup without the flag.
 
    **Changing and removing:**
-   - Saving a new or changed definition recalculates the records whose value differs. This is not an edit: no \`updated_at\`, audit row, queue message or RACI event, on this entity or any rollup parent above it. Those tables take no other writes until the save commits, so warn the user before doing this on a busy table.
+   - Saving a new or changed definition recalculates the records whose value differs. This is not an edit: no \`updated_at\` or \`updated_by\`, audit row, queue message or RACI event, on this entity or any rollup parent above it. Those tables take no other writes until the save commits, so warn the user before doing this on a busy table.
    - A definition that needs another column type (\`sum(amount)\` to \`max(ship_date)\`) is a format change (\`90223\`): drop and recreate the field.
    - \`rollup: {}\` removes the definition. The field stays with its last values as ordinary data, \`ctype\` clears, and the field becomes editable again with the \`input_type\` it has.
    - Renames of the tables and fields a definition names are followed automatically.
    - The \`link_field\`, the value field and the child entity cannot be deleted while another entity's rollup depends on them (\`90266\`, which names the rollups), unless the same module delete removes both sides. The rollup field itself is deleted like any other field.
    - Find rollups with \`read_field(filters: "ctype=eq.rollup")\`. \`get_schema\` shows \`ctype: "rollup"\`, \`is_core: false\` and the definition under \`rollup\`.
+
+   ---
+
+   ### Filter Fields (named conditions)
+
+   When user says: *"Mark the key accounts"*, *"Show me my open tickets"*, or *"Only offer active users"*
+
+   A filter is a named, reusable condition over the records of an entity: a field of format \`filter\` with no column, named \`is_…\`, \`has_…\` or \`filter_…\` (\`90928\`). Its rule and limits are described under \`filter\` in \`create_field\`.
+
+   \`\`\`json
+   { "table_name": "accounts", "field_name": "is_key", "title": "Key Account", "format": "filter",
+     "description": "Key accounts: tier KEY and active.",
+     "filter": { "filter": { "and": [ { "==": [{ "var": "tier" }, "KEY"] }, { "==": [{ "var": "status" }, "active"] } ] } } }
+   \`\`\`
+
+   Query it as \`GET /accounts?is_key=eq.true&select=id,name,is_key\`, never with \`eq.false\` or \`is.\`: for the opposite, define a second filter with the inverted rule. A reference can offer only the records a filter admits (see *Reference Filters and Multi-Reference Fields*). Built in: \`users.is_active\`, \`users.is_active_user\`, \`users.is_active_agent\` and \`entities.is_attachable\`.
+
+   ---
+
+   ### Attachments: Tasks, Files and Comments
+
+   When user says: *"Let people comment on invoices"*, *"Attach files to orders"*, or *"Create a follow-up task on this ticket"*
+
+   \`tasks\` (keys like \`TASK-1\`), \`files\` and \`comments\` are built-in **attachable** entities. Each record has an optional parent record of another entity, held in \`attached_to\` as a record reference \`<table>:<key>\` (\`orders:42\`), set on insert and never changed. The link entity \`<attachable>_links\` (\`tasks_links\`, ...) lists every record a record is attached to, its parent among them. Every user may create them (\`public:write\`, granted to role 1).
+
+   **Enable an attachable on an entity** (needs \`admin\`): one \`entity_attachables\` row per pair, \`POST /entity_attachables {"target": "orders", "attachable": "tasks"}\`, or the whole list with \`attachables_set\` in \`update_entity\`.
+
+   **Who sees and changes them:** a record with a parent is seen by whoever sees the parent (and passes the entity's \`select_rule\`), and changed by whoever may edit the parent, or sees it and created the record or is assigned it, or holds \`<attachable>:manage_all\`. A record without a parent is seen by its creator, its assignees and holders of \`<attachable>:view_all\`, and changed by its creator, its assignees and holders of \`<attachable>:manage_all\`. Attaching needs view access to the target for tasks and comments, and edit access for files (\`attach_permission\`).
+
+   **Using them:** attaching, listing the records attached to a record, assigning and the caller's open tasks take one \`postgrestRequest\` each, as its description lists. A new attachable entity is \`create_entity\` with \`attachable: true\` (see its description).
+
+   ---
+
+   ### File Fields
+
+   A field of format \`file\` holds one file: its column keeps the metadata, and the bytes are stored apart. The built-in \`files\` entity has one, named \`content\`.
+
+   - **Upload, keep, remove and download** are described in \`postgrestRequest\`. The bytes go in base64 under \`content\` (\`POST /files {"name": "Offer.pdf", "attached_to": "orders:42", "content": {"content": "<base64>", "file_name": "Offer.pdf", "content_type": "application/pdf"}}\`), and a download link is \`files_baseurl\` from \`getCurrentUser\` followed by the path \`get_file_url\` returns.
+   - No rule may compute a file field (\`90293\`). An entity with file fields cannot become unmanaged (\`90296\`), and neither the entity nor a file field can be renamed while files are stored (\`90299\`).
 
    ---
 
@@ -495,7 +554,7 @@ export const instructions = `   ---
 
    - **Result:** the row is visible when the result is truthy: \`false\`, \`0\`, \`null\` and the empty string hide it; non-zero numbers, non-empty strings, non-empty arrays and objects show it. Write the rule to return a boolean. A rule that raises an error hides the row; the query still runs.
    - **Trigger lifecycle:** When \`select_rule\` is non-empty, the platform generates the SELECT, UPDATE and DELETE policies of the table. When the rule is cleared (back to \`{}\`) the default policies replace them: SELECT on \`view_permission\`, UPDATE and DELETE on \`edit_permission\` and \`view_permission\`; when the entity is deleted they are dropped.
-   - **Reserved variables:** only \`\$today\`, \`\$now\` and \`\$user_id\`; there is no \`\$old\` and no \`\$mode\` on a read. \`\$user_id\` is the typical anchor for ownership checks.
+   - **Reserved variables:** only \`\$today\`, \`\$now\`, \`\$user_id\` and \`\$role_ids\`; there is no \`\$old\` and no \`\$mode\` on a read. \`\$user_id\` is the typical anchor for ownership checks.
    - **Use sparingly:** Per-row evaluation runs on every read, so keep the JsonLogic simple — prefer direct comparisons to columns and reserved variables over deep traversals. \`set_record\` (cross-entity lookup) works here but runs an extra SELECT per row of every read.
    - **Checked on save:** a rule that names an unknown operator (\`90909\`) or is not a single operation, such as \`true\` (\`90919\`), is refused when the entity is saved (see *Checks on save and arithmetic*).
    - **Broaden with \`has_permission\`, not \`require_permission\`:** \`has_permission\` returns a boolean and composes with \`or\` (\`{"or": [<own rows>, {"has_permission": "<code>"}]}\`); \`require_permission\` throws on a miss, and a rule that throws hides the row.
@@ -518,7 +577,7 @@ export const instructions = `   ---
    Fields can carry an optional \`input_type_rule\` (JSONB object, default \`{}\`) that dynamically overrides the static \`input_type\` value at runtime. It is useful when a field's editability or visibility depends on the record's state.
 
    - **Return type:** \`input_type_rule\` MUST evaluate to one of the valid \`input_type\` enum values: \`"default"\`, \`"required"\`, \`"readonly"\`, \`"disabled"\`, \`"hidden"\`. The returned value replaces the static \`input_type\` for that record.
-   - **Evaluated client-side** against the current form record; reserved variables (\`\$today\`, \`\$now\`, \`\$user_id\`) are available where relevant.
+   - **Evaluated client-side** against the current form record; reserved variables (\`\$today\`, \`\$now\`, \`\$user_id\`, \`\$role_ids\`) are available where relevant.
    - **Falls back** to the static \`input_type\` when the rule is empty (\`{}\`) or evaluates to something other than a valid enum value. No server code evaluates it, so it never blocks a record write. Saving the field does check it: a rule that names an unknown operator is refused (\`90909\`, rule name \`<field>.input_type_rule\`).
    - **A non-empty rule removes the database \`required\` check** of the field (the rule can turn \`required\` off per record), so \`required\` is then enforced by the client only.
 
@@ -614,10 +673,10 @@ export const instructions = `   ---
 
    A webhook receiver accepts one signed HTTP \`POST {api_baseurl}/hook/{webhook_receiver_id}\` per record and writes it to one table (\`api_baseurl\` comes from \`getCurrentUser\`).
 
-   1. \`read_entity\` / \`read_field\` for the target table: the payload is matched to fields by name, unknown keys are ignored, and a \`readonly\` field is dropped. For \`bigint\` and \`text\` keys the sender supplies the \`id\`. A generated key is omitted; a payload that does carry it is used as the record's key and written. A delivery is written without a signed-in user, so a \`reference\` or \`parent\` field to \`users\` whose default is \`CURRENT_USER\` or \`\$user_id\` stays NULL unless the payload sends it.
+   1. \`read_entity\` / \`read_field\` for the target table: the payload is matched to fields by name, unknown keys are ignored, and a \`readonly\` field is dropped, and so are filter and multi-reference fields, which have no column. A file field takes \`{"content": "<base64>", "file_name": ..., "content_type": ...}\`; any other value for it fails the delivery (\`90294\`). For \`bigint\` and \`text\` keys the sender supplies the \`id\`. A generated key is omitted; a payload that does carry it is used as the record's key and written. A delivery is written without a signed-in user, so a \`reference\` or \`parent\` field to \`users\` whose default is \`CURRENT_USER\` or \`\$user_id\` stays NULL unless the payload sends it.
    2. \`create_webhook_receiver\` with \`label\` (the producing system), \`table_name\`, \`auth_type: "hmac"\` and a \`secret\` of at least 32 random characters (\`openssl rand -hex 32\`); give the secret to the sender. The receiver verifies a signature only for \`hmac\` and accepts every request for \`none\` and \`header\`; an \`hmac\` receiver with no secret, or a request without \`webhook-id\` or \`webhook-signature\`, is answered 401. Optional: \`jsonata\`, an expression that reshapes the payload first.
    3. The sender signs \`{webhook-id}.{webhook-timestamp}.{body}\` with HMAC-SHA256 (a secret starting \`whsec_\` is base64-decoded first and the decoded bytes are read as UTF-8 text, so use such a secret only when they are text) and sends \`webhook-id\` (unique per message; with \`hmac\`, a repeat of one that succeeded is ignored), \`webhook-timestamp\` and \`webhook-signature: v1,{base64 signature}\`.
-   4. The receiver upserts by the entity's key, then by a \`unique_value\` field. \`read_webhook_receiver_log\` (filter \`webhook_receiver_id\`) shows each delivery: \`result\` 10 success, 20 signature failed, 30 invalid JSON, 40 table not found, 50 write failed, 60 JSONata error, and \`error_message\`.
+   4. The receiver upserts by the entity's key, then by a \`unique_value\` field. It ignores \`created_by\` and \`updated_by\` in the payload, so a delivered record names no user in them; a \`created_at\` the payload sends is kept on insert. \`read_webhook_receiver_log\` (filter \`webhook_receiver_id\`) shows each delivery: \`result\` 10 success, 20 signature failed, 30 invalid JSON, 40 table not found, 50 write failed, 60 JSONata error, and \`error_message\`.
 
    ---
 
@@ -633,6 +692,22 @@ export const instructions = `   ---
       - Always use \`wfts(simple)\` — the \`simple\` text search configuration is language-agnostic and required for multilingual content. Never use bare \`wfts\` or \`fts\`.
    3. Only use field-specific filters (\`ilike\`, \`eq\`, etc.) when the user specifies a particular column or when the table is not searchable
    - For an \`is_a\` or \`has_a\` entity, \`search_vector\` covers the searchable fields of its base as well as its own. That search cannot use an index, so on large tables add a narrowing filter.
+
+   ---
+
+   ### Embed Users in a Read
+
+   When user says: *"List the orders with who created and last changed them"*
+
+   Every table has at least two foreign keys to \`users\` (\`created_by\`, \`updated_by\`), plus any reference to users of its own (e.g. \`tasks.assigned_user\`). Embedding \`users\` without a hint is therefore ambiguous, and PostgREST refuses it with \`PGRST201\` ("Could not embed because more than one relationship was found"). Name the relationship with a hint, the foreign-key column or the constraint name: \`users!created_by(display_name)\` or \`users!orders_created_by_fkey(display_name)\`. To embed both, use aliases:
+
+   \`/orders?select=*,creator:users!created_by(display_name),editor:users!updated_by(display_name)\`
+
+   - The reverse direction needs the hint too: \`/users?select=*,orders!created_by(id)\`.
+   - Often the composed label is enough and needs no embedding: \`select=*,created_by_label,updated_by_label\` returns the users' display names.
+   - On the view of an \`is_a\` or \`has_a\` entity, \`updated_by\` is computed from its levels, so it cannot be embedded: use \`updated_by_label\` (\`created_by\` embeds normally).
+   - An entity with a cascading reference or parent field to \`users\` keeps its audit fields without foreign keys, so only that field embeds (\`user_bookmarks.user_id\`).
+   - A user's roles are the multi-reference \`roles_get\` (\`/users?select=id,display_name,roles_get\`), a list of role ids; the embed \`roles(*)\` goes through \`user_roles\` and returns the role records.
 
    ---
 
@@ -675,6 +750,8 @@ export const instructions = `   ---
    - Adding \`unique_value: true\` to an existing field (will fail if duplicate values exist — suggest deduplication first)
    - Adding or changing a \`rollup\` definition or \`computed_fields\` (recalculates existing records with no audit row; the tables written take no other writes until the save commits)
    - Changing the \`precision\` of a \`number\` field (alters the column: lowering it rounds the stored values, and any change of scale rewrites the table under an exclusive lock)
+   - Adding a text field to a large table, or changing which fields are searchable: a text or multiline field is searchable unless it is sent with \`searchable: false\`, and a change of the searchable fields rewrites the table
+   - Writing a multi-reference \`<field>_set\` (it replaces the whole set; values left out are removed)
    - These may affect existing data or access patterns
 
    ### 🛑 High-Risk Changes (require explicit user confirmation)
@@ -687,6 +764,7 @@ export const instructions = `   ---
    - Deleting an entity that others are based on (refused with \`90248\`; check \`id_refentity=eq.<table_name>\` first)
    - Deleting an entity that fields of other entities reference (refused with \`90260\`; check \`reference_table=eq.<table_name>\` first)
    - Setting \`include_hidden_rows: true\` on a rollup (readers see an aggregate over rows they cannot read)
+   - Pointing a reference at another entity: \`reference_table\` is fixed (\`90289\`), so it means deleting the field with its values and creating a new one
    - **Always check dependencies before deletion**
 
    ---
@@ -723,19 +801,23 @@ export const instructions = `   ---
 
    Choose the appropriate \`format\` when creating fields:
 
-   > ⚠️ \`format\` can be changed on a managed entity only to a format with the same physical database type (e.g. \`text\` → \`email\` is safe, both are TEXT; \`text\` → \`number\` is refused with \`90223\`: drop and recreate the field). A reference takes the type of the key it points at, so \`text\` → \`reference\` of a TEXT-keyed entity is allowed. A field that its entity names as \`label_parent\` cannot leave \`reference\` or \`parent\` (\`90277\`): clear \`label_parent\` first. Planning such a change with the user is high-risk work.
+   > ⚠️ \`format\` can be changed on a managed entity only to a format with the same physical database type (e.g. \`text\` → \`email\` is safe, both are TEXT; \`text\` → \`number\` is refused with \`90223\`: drop and recreate the field). A field that its entity names as \`label_parent\` cannot leave \`reference\` or \`parent\` (\`90277\`): clear \`label_parent\` first. No field changes into or out of \`reference\` or \`parent\` (\`90289\`), a \`file\` field keeps its format (\`90290\`), and so does a \`filter\` field. Planning such a change with the user is high-risk work.
 
    | Category | Values |
    |----------|--------|
-   | **Text** | \`string\`, \`text\`, \`multiline\`, \`html\`, \`code\` |
+   | **Text** | \`string\`, \`text\`, \`multiline\`, \`markdown\`, \`html\`, \`code\` |
    | **Numbers** | \`integer\`, \`int32\`, \`int64\`, \`number\`, \`float\`, \`double\` — **use \`number\` for all monetary/currency/amount fields; \`float\`/\`double\` only when explicitly requested.** For \`number\` format, set \`precision\` to control decimal places (default 2). |
    | **Dates/Time** | \`date\`, \`time\`, \`date-time\`, \`duration\` |
    | **Relationships** | \`reference\` (cross-entity relationship, independent lifecycle, NULL allowed — default delete: \`restrict\`) |
    | **Composition** | \`parent\` (ownership/composition, child lifecycle bound to parent, NOT NULL — delete mode normally \`cascade\`, \`restrict\` in the rare case of a child with its own permissions; also used for M:N junction FKs) |
+   | **Multiple references** | \`multi-reference\` (the keys of several records, held in a junction; read \`<field>_get\`, write \`<field>_set\`) |
+   | **Record reference** | \`reference-polymorph\` (a record of any entity, written \`<table>:<key>\`, e.g. \`attached_to\`) |
+   | **File** | \`file\` (one file: upload as base64 \`content\`, see *File Fields*) |
+   | **Condition** | \`filter\` (a named condition with no column, see *Filter Fields*) |
    | **Choice** | \`enum\` (requires \`enum_values\`: an array whose entries are a value or a \`{"value", "label"}\` object, e.g. \`["draft", {"value": "on_hold", "label": "On hold", "color": "amber"}]\`. An object may also carry an optional \`description\`, \`color\` (HTML color) and \`icon\` (Lucide icon name, see below) — UI hints only. Records store the value; the label is what the UI shows. Use an object when the value is a code or abbreviation or needs a color or icon. Never an object map like \`{"draft": "Draft"}\`) |
    | **Display** | \`color\` (HTML color, e.g. a hex code or color name), \`icon\` (Lucide icon name or icon URL, see below), \`rating\` (integer 0–5, 0 = not rated; use for star ratings and 5-point scores, not for general integers) |
    | **Boolean** | \`boolean\` |
-   | **Structured** | \`json\`, \`jsonlogic\`, \`object\`, \`array\` |
+   | **Structured** | \`json\`, \`jsonlogic\`, \`object\`, \`array\` (the \`jsonlogic-*\` formats, such as \`jsonlogic-select\`, mark the platform's rule columns and validate as \`jsonlogic\`) |
    | **Identifiers** | \`uuid\`, \`email\`, \`uri\`, \`url\` |
 
    > ℹ️ **Icons are Lucide icons.** An \`icon\` field, the \`icon\` of an enum entry and the \`icon_name\` of a module or entity take a Lucide icon name in kebab-case (e.g. \`circle-check\`, \`users\`, \`shopping-cart\`; never the PascalCase React component name \`CircleCheck\`), or an icon URL. The UI always uses the latest Lucide release, so every current icon is available. To find a name, search https://cdn.jsdelivr.net/npm/lucide-static/tags.json (icon name → search tags, ~1,900 icons): look a name up by key, or an idea up by its tags; search it, don't load it whole.
@@ -752,7 +834,7 @@ export const instructions = `   ---
 
    | Format(s) | PostgreSQL type | Auto default | Nullable? |
    |-----------|-----------------|--------------|-----------|
-   | \`string\`, \`text\`, \`multiline\`, \`html\`, \`code\`, \`email\`, \`url\`, \`uri\`, \`password\`, \`color\`, \`icon\` | TEXT | \`''\` | NOT NULL |
+   | \`string\`, \`text\`, \`multiline\`, \`markdown\`, \`html\`, \`code\`, \`email\`, \`url\`, \`uri\`, \`password\`, \`color\`, \`icon\`, \`reference-polymorph\` | TEXT | \`''\` | NOT NULL |
    | \`enum\` | TEXT | \`''\`, which a required enum refuses, so a required enum with no \`default_value\` must be sent on every write | NOT NULL |
    | \`integer\`, \`int32\` / \`int64\` | INTEGER / BIGINT | \`0\` | NOT NULL |
    | \`rating\` | INTEGER | \`0\` (not rated) | NOT NULL — the database does not check the 0–5 range (a client library does) and refuses only \`0\` on a required rating; a required rating needs a value from 1 to 5 |
@@ -760,7 +842,7 @@ export const instructions = `   ---
    | \`float\` | REAL | \`0.0\` | NOT NULL |
    | \`double\` | DOUBLE PRECISION | \`0.0\` | NOT NULL |
    | \`boolean\` | BOOLEAN | \`FALSE\` | NOT NULL |
-   | \`json\`, \`jsonlogic\`, \`object\` | JSONB | \`'{}'\` | NOT NULL |
+   | \`json\`, \`jsonlogic\`, \`jsonlogic-*\`, \`object\`, \`file\` | JSONB | \`'{}'\` (a \`file\` field takes no default) | NOT NULL |
    | \`array\` | JSONB | \`'[]'\` | NOT NULL |
    | \`duration\` | INTERVAL | \`'0'\` (no time) | NOT NULL |
    | \`binary\` | BYTEA | \`''\` (no bytes) | NOT NULL |
@@ -768,18 +850,20 @@ export const instructions = `   ---
    | \`date\` | DATE | none | NULL allowed |
    | \`time\` | TIME | none | NULL allowed |
    | \`uuid\` | UUID | none | NULL allowed |
-   | \`reference\` | FK, type of the referenced entity's key (BIGINT for \`auto_increment\`/\`bigint\`, TEXT, UUID, or the TypeID domain) | none | NULL allowed |
+   | \`reference\` | FK, type of the referenced entity's key (BIGINT for \`auto_increment\`/\`bigint\`, TEXT, UUID, or the Typed Id or Typed Number domain) | none | NULL allowed |
    | \`parent\` | FK, type of the referenced entity's key (as for \`reference\`) | none | NOT NULL |
+   | \`filter\`, \`multi-reference\` | no column (a computed column, or the junction's rows) | none | — |
 
    ---
 
-   > 🛑 **CRITICAL: \`reference_table\` always requires \`format: "reference"\` or
-   > \`format: "parent"\`**
-   > If a field has \`reference_table\` set, its \`format\` MUST be either
-   > \`"reference"\` or \`"parent"\`. Any other format (\`integer\`, \`uuid\`, \`string\`,
-   > etc.) will **always fail**. There are no exceptions.
+   > 🛑 **CRITICAL: \`reference_table\` always requires \`format: "reference"\`,
+   > \`"parent"\` or \`"multi-reference"\`**
+   > If a field has \`reference_table\` set, its \`format\` MUST be one of these.
+   > Any other format (\`integer\`, \`uuid\`, \`string\`, etc.) will **always fail**.
+   > There are no exceptions.
    > - Use \`"reference"\` for cross-entity relationships with independent lifecycles
    > - Use \`"parent"\` for ownership/composition and M:N junction FKs
+   > - Use \`"multi-reference"\` for a list of keys held in a junction (\`reference_table\` names the junction)
    > - **Never** combine \`reference_table\` with any scalar format
 
 
@@ -822,8 +906,7 @@ export const instructions = `   ---
    Numbers, booleans and durations have no missing value, so \`0\`, \`false\` and a zero duration are accepted. A field with an \`input_type_rule\` is not enforced by the database, because the rule can turn \`required\` off per record.
 
    - **Existing rows:** a row that already lacks a required value stays readable; its UPDATE fails until the value is filled in.
-   - **Populated tables:** adding a required field with no real \`default_value\`, or with \`CURRENT_USER\` or \`\$user_id\`, which existing rows never take, to a table with rows fails with \`90259\`, and so does adding a \`parent\` field to \`users\` with such a default and changing a field to \`required\` while rows have no value for it. Add the field as \`default\`, backfill it, then change it to \`required\`.
-   - **Labels:** the label field a new entity gets automatically is \`required\`. If its writers don't send a label, such as a junction (a connecting record) whose label is composed from the records it relates, set that field's \`input_type\` to \`default\`.
+   - **Populated tables:** a field can be changed to \`required\`, or added as required without a default that existing rows take (\`CURRENT_USER\` and \`\$user_id\` never fill them), to a table with rows: the change succeeds, and every update of a row that lacks the value fails with \`90258\` until it is filled in. So add the field as \`default\`, backfill it, then change it to \`required\`. Only a \`parent\` field to \`users\` with such a default is refused there (\`90259\`), because its column is NOT NULL.   - **Labels:** the label field a new entity gets automatically is \`required\`. If its writers don't send a label, such as a junction (a connecting record) whose label is composed from the records it relates, set that field's \`input_type\` to \`default\`.
    - **Delete mode:** \`required\` together with \`reference_delete_mode: "clear"\` fails with \`90257\`, because clearing the reference would make every delete of the parent fail.
 
 
@@ -877,7 +960,7 @@ export const instructions = `   ---
 
    ### \`ctype\` Values
 
-   Marks what kind of column a field is. **It is derived, never sent:** a value sent on create is ignored, and changing it on update fails with \`90214\`.
+   Marks what kind of column a field is. **It is derived, never sent:** a value sent on create is ignored, and changing it on update fails with \`90214\`. The one exception is \`assignee\`, which a client sets and clears.
 
    | Value | Meaning | Protected |
    |-------|---------|-----------|
@@ -885,10 +968,13 @@ export const instructions = `   ---
    | \`id\` | Primary key | yes |
    | \`label\` | Display label | yes, but it may be renamed and its default value changed |
    | \`computed_label\` | Display label whose value one of the entity's \`computed_fields\` rules writes | yes, like \`label\` |
-   | \`audit\` | \`created_at\` and \`updated_at\` | yes |
+   | \`audit\` | \`updated_at\`, \`updated_by\`, \`created_at\` and \`created_by\`, which the database records | yes |
    | \`core\` | Other system columns | yes |
    | \`rollup\` | Value aggregated by the database from the field's \`rollup\` definition | no |
    | \`computed\` | Value written by one of the entity's \`computed_fields\` rules | no |
+   | \`attached_to\` | The parent record reference of an attachable record (see *Attachments*) | yes |
+   | \`filter\` | A field of format \`filter\` (see *Filter Fields*) | no |
+   | \`assignee\` | Set by a client: a reference to \`users\` or \`roles\` that names who a record is assigned to, which the access rules of an attachable entity count (\`91029\` on any other field) | no |
 
    A protected column cannot be deleted (\`90217\`) or renamed (\`90218\`), and its format (\`90219\`), default value (\`90220\`), \`reference_delete_mode\` (\`90285\`) and \`reference_table\` (\`90286\`) cannot change; the label column (\`label\` or \`computed_label\`) is the exception for renaming and for its default value. A \`rollup\` or \`computed\` field can still be deleted or moved to another format with the same column type. A \`rollup\` field can be renamed. A \`computed\` field or \`computed_label\` column cannot be renamed while its rule names it (\`90275\`). \`get_schema\` reports \`is_core: false\` for \`rollup\` and \`computed\`, and \`true\` for \`computed_label\`.
 
@@ -944,7 +1030,7 @@ export const instructions = `   ---
    - **update_permission_hierarchy** / **delete_permission_hierarchy** — keyed by \`id\` (\`"<including>.<included>"\`); \`origin\` never changes
    - **update_role** / **delete_role** — keyed by \`id\`; the \`origin\` never changes and the \`slug\` of a \`system\` role is fixed. Deleting a role also deletes its user assignments and permission grants; it is refused (\`90104\`) for the last enabled Administrator, and by the foreign key (23001 on PostgreSQL 18, 23503 before) while a module names it as a default role or RACI events name it (\`raci_events_target_role_id_fkey\`)
    - **update_role_permission** / **delete_role_permission** — keyed by \`id\` (\`"<role_id>.<permission_name>"\`). The grant of \`admin\` to the Administrator role (role 2) can be neither deleted nor pointed at another role or permission (42501, \`hint.code\` \`90108\`). A row created without \`granted_by\` records the caller
-   - **read_user** / **create_user** / **update_user** / **delete_user** — User identity management. Deleting a user also deletes their role assignments, direct permission grants and API keys, and is refused (\`90104\`) for the last enabled Administrator. The assignments and grants the user made for others stay, with \`assigned_by\` or \`granted_by\` emptied. \`last_seen\` is \`disabled\`: a form shows it and does not submit it, and the database refuses no write to it. Only a holder of \`admin\` may set or change \`external_id\`, on insert or update (42501, \`hint.code\` \`90107\`; sending the unchanged value passes). A \`user:manage\` holder therefore creates agents (\`is_agent: true\`, inserted without \`external_id\`) but not people: a person's row comes from their first sign-in or from an administrator
+   - **read_user** / **create_user** / **update_user** / **delete_user** — User identity management. Deleting a user also deletes their role assignments, direct permission grants and API keys, and is refused (\`90104\`) for the last enabled Administrator. It is also refused while a record the user created or last changed still exists (\`ON DELETE RESTRICT\`: 23001 on PostgreSQL 18, 23503 before, naming \`<table>_created_by_fkey\` or \`<table>_updated_by_fkey\`): disable the user (\`is_disabled\`) instead. An entity with a cascading reference or parent field to \`users\` (e.g. \`user_bookmarks.user_id\`) keeps \`created_by\` and \`updated_by\` without foreign keys, so its records do not block the delete. The assignments and grants the user made for others stay, with \`assigned_by\` or \`granted_by\` emptied. \`last_seen\` is \`disabled\`: a form shows it and does not submit it, and the database refuses no write to it. Only a holder of \`admin\` may set or change \`external_id\`, on insert or update (42501, \`hint.code\` \`90107\`; sending the unchanged value passes). A \`user:manage\` holder therefore creates agents (\`is_agent: true\`, inserted without \`external_id\`) but not people: a person's row comes from their first sign-in or from an administrator
    - **read_user_role** / **create_user_role** / **update_user_role** / **delete_user_role** — Assign roles to users; \`id\` is \`"<user_id>.<role_id>"\`. Every user already holds role 1, which cannot be removed (\`90103\`). The Administrator role cannot be removed from the last enabled Administrator, and that \`user_roles\` row cannot be updated to another role or user (\`90104\`)
 
    ### Utilities
@@ -957,7 +1043,7 @@ export const instructions = `   ---
    - **get_cli_config** / **get_cli_token** — CLI setup text (creates a new API key on every call) and a short-lived JWT for the \`x-api-key\` header
    - **refresh_schema_cache** — Reloads PostgREST's schema cache; the cache refreshes by itself after structural changes, so call it only when a just-created entity or field is missing from \`postgrestRequest\` responses
    - **sendEmail** — Sends a transactional email (\`to\`, \`subject\`, and \`text\` or \`html\`; \`from\` defaults to the caller's email)
-   - **get_schema** is not a tool of this server: it is the database function \`get_schema(p_table_name)\`, called with \`postgrestRequest\` as \`POST /rpc/get_schema\` and \`{"p_table_name": "<table>"}\`. It returns the entity's JSON schema (properties, \`inherited_from\`, \`ctype\`, \`is_core\`, \`rollup\`) and is verbose; a token-optimized tool is planned. It describes only an entity the caller sees in the catalog (see *Access Control*); for any other it answers \`42P01\` \`Table "<name>" not found in entities\`, exactly as for a missing one. A reference to an entity the caller does not see keeps \`reference_table\`, \`reference_delete_mode\` and \`relationship_label\` but has none of the \`reference_table_*\` keys, and its \`<fk>_label\` description names the table. The \`extensions\` of a \`has_a\` base, and the children \`get_schema_children\` lists, are the ones the caller sees.
+   - **get_schema** is not a tool of this server: it is the database function \`get_schema(p_table_name)\`, called with \`postgrestRequest\` as \`POST /rpc/get_schema\` and \`{"p_table_name": "<table>"}\`. It returns the entity's JSON schema (properties, \`inherited_from\`, \`ctype\`, \`is_core\`, \`rollup\`) and is verbose; a token-optimized tool is planned. It describes only an entity the caller sees in the catalog (see *Access Control*); for any other it answers \`42P01\` \`Table "<name>" not found in entities\`, exactly as for a missing one. A reference to an entity the caller does not see keeps \`reference_table\`, \`reference_delete_mode\` and \`relationship_label\` but has none of the \`reference_table_*\` keys, and its \`<fk>_label\` description names the table. The \`extensions\` of a \`has_a\` base, and the children it lists, are the ones the caller sees. \`reference_table\` is returned as stored (see *Reference Filters and Multi-Reference Fields*), a filter is a \`writable: false\` boolean property with its \`filter\`, and a multi-reference is an array property with its \`junction\`. \`get_schemas\`, \`get_schema_children\` and \`build_schema_for_table\` are no longer callable; call \`get_schema\` once per table.
    - **postgrestRequest**: Direct PostgREST API for complex queries, filter-based bulk mutations, or per-row differing updates (typed tools already cover array creates and id-list updates/deletes)
    - **sqlToRest** — Convert SQL to PostgREST format for complex operations
 
@@ -965,36 +1051,19 @@ export const instructions = `   ---
 
    ## Common Errors and What to Do
 
+   A refusal returns its code and a message that names the table and field, usually with a hint that says what to do. Only these need more:
+
    | Error | Meaning | Do |
    |-------|---------|----|
+   | \`[]\`, no error | An update or delete changed nothing: no listed record exists, or the caller may not read or write it (an entity without a \`select_rule\` needs its \`view_permission\` for updates and deletes too) | Check the caller's permissions (see *Access Control*) |
    | \`23503\` | A foreign key target does not exist; up to PostgreSQL 17 also a delete refused while records reference the record through a \`restrict\` key, and on every version one refused at commit through a deferred key such as \`modules.view_permission\`. The message names the constraint | Create the target first: base before based entity, permission or role before module wiring. For a refused delete, delete or repoint the referencing records first |
-   | \`23001\` | PostgreSQL 18: a delete refused while records reference the record through a \`restrict\` key, such as a module's default role, \`raci_events_entity_fkey\` or \`raci_events_target_role_id_fkey\`. The message names the constraint | Delete or repoint the referencing records first |
-   | \`90212\` | A field's \`reference_table\` names no entity | Create the referenced entity first |
-   | \`90260\` | Delete refused: a field of another entity references it | \`read_field\` with \`reference_table=eq.<table>\`, then delete or repoint those fields |
-   | \`90266\` | Delete refused: a rollup uses it | Remove or change the rollup field first |
-   | \`90247\` / \`90248\` | An \`is_a\` / \`has_a\` entity or a base still has records / entities are based on it | Delete its records / the based entities first |
-   | \`90243\` | A field name repeats the base's | Create only the entity's own fields |
-   | \`90241\` / \`90233\` | \`id_refentity\` / \`id_type\` changed on update | Omit them on update |
-   | \`90271\` | A \`table_name\` starts with \`_\` (internal tables) | Choose another name |
-   | \`90273\` | A \`table_name\` is longer than 41 bytes | Shorten it |
-   | \`90274\` | The field's generated index name is already used by another table's index (\`a_b\`.\`c\` and \`a\`.\`b_c\` spell the same one) | Rename the field |
-   | \`90275\` | A field that a rule names cannot be renamed (the error names the rule) | Change the rule first, then rename |
-   | \`90276\` | A \`field_name\` is too long for its table: table name + field name must fit 53 bytes | Shorten the field name |
-   | \`90277\` | A field named as the entity's \`label_parent\` has to stay \`reference\` or \`parent\` | Clear \`label_parent\` first |
-   | \`90278\` | \`order_column\` names a column the table already has | Name a new column |
-   | \`90280\` | A rollup's function and another parent's rollup guard would share a name | Rename the child entity or the link field |
-   | \`90281\` | A rollup's maintenance function name is already used by a rollup over another link (also on a rename) | Rename the child entity or the link field |
-   | \`90282\` | A \`parent\` field with delete mode \`clear\`, on create or when its format or delete mode changes to that pair | Use \`restrict\` or \`cascade\`, or a \`reference\` with \`clear\` |
-   | \`90283\` | \`\$user_id\` as a default outside a \`reference\`/\`parent\` field to \`users\`, or \`CURRENT_USER\` on a reference to another entity or a non-text column | Use it only on a field to \`users\` |
-   | \`90284\` | A date, date-time or time default names \`today\`, \`tomorrow\`, \`yesterday\` or \`now\` in another form than one of those words, \`\$today\` or \`\$now\` on its own (\`tomorrow 09:00\`, \`\$today + 1\`), or a day word on a time field | Write the word on its own; a time field takes only \`now\` or \`\$now\` |
-   | \`90285\` / \`90286\` | The \`reference_delete_mode\` / \`reference_table\` of a built-in field cannot change; \`90286\` also refuses renaming an entity built-in fields reference | Leave built-in fields and entities as they are |
-   | \`90909\` / \`90919\` | A rule names an operator the evaluator does not implement / a validation rule or \`select_rule\` is not one operation | Fix the rule |
-   | \`90920\` | Arithmetic with no finite result: text that carries no number, a zero divisor | Guard the operands in the rule |
-   | \`90505\` / \`90506\` | A queue name does not match \`^[a-z_][a-z0-9_]*\$\` or is over 47 bytes / a trigger name \`queue_<queue>_<event>_on_<table>\` would not fit 63 bytes, when a table is mapped to a queue, a mapping moves to another queue, or a mapped table is renamed | Use a shorter queue or table name |
-   | \`PGRST102\` | A bulk array whose rows have different keys (raw \`postgrestRequest\` only) | Give every row the same keys |
+   | \`23001\` | PostgreSQL 18: a delete refused while records reference the record through a \`restrict\` key, such as a module's default role, \`raci_events_entity_fkey\`, \`raci_events_target_role_id_fkey\`, or \`<table>_created_by_fkey\` / \`<table>_updated_by_fkey\` for a user who created or last changed a record. The message names the constraint | Delete or repoint the referencing records first; disable such a user (\`is_disabled\`) instead of deleting them |
+   | \`PGRST102\` | "Empty or invalid json": a bulk array whose rows have different keys (raw \`postgrestRequest\` only) | Give every row the same keys |
+   | \`PGRST201\` | An embed matches more than one relationship, as \`users\` does on every table (\`created_by\`, \`updated_by\`) | Add a hint: \`users!created_by(display_name)\` (see *Embed Users in a Read*) |
    | \`42P10\` | Upsert on an \`is_a\` / \`has_a\` entity | Insert, then PATCH |
+   | \`91018\` / \`91019\` | Attach: the record in \`attached_to\` is missing or hidden / the attachable is not enabled for that entity | Use the canonical reference (\`/rpc/record_ref_canonical\`) / add the \`entity_attachables\` row |
 
-   **Naming rules:** \`module_slug\` \`^[a-z0-9][a-z0-9_-]*\$\`; \`permission_name\` one or more segments \`[a-z0-9][a-z0-9_-]*\` joined by \`:\`; role \`slug\` \`^[a-z0-9_]+\$\`; \`table_name\` lowercase snake_case, not starting with \`_\` (\`90271\`), not ending in \`_ext\`, at most 41 bytes (\`90273\`); \`field_name\` \`^[a-z_][a-z0-9_]*\$\` (a leading \`_\` is refused, \`90224\`), and table name + field name at most 53 bytes, where the table name is \`<table_name>_ext\` for an \`is_a\` or \`has_a\` entity (\`90276\`; a table cannot be renamed to a name under which one of its fields would no longer fit); queue name \`^[a-z_][a-z0-9_]*\$\`, at most 47 bytes (\`90505\`).
+   **Naming rules:** \`module_slug\` \`^[a-z0-9][a-z0-9_-]*\$\`; \`permission_name\` one or more segments \`[a-z0-9][a-z0-9_-]*\` joined by \`:\`; role \`slug\` \`^[a-z0-9_]+\$\`; \`table_name\` lowercase snake_case, not starting with \`_\` (\`90271\`), \`is_\`, \`has_\` or \`filter_\`, not ending in \`_ext\`, \`_links\`, \`_blobs\` (\`90292\`), \`_label\`, \`_url\` or \`_get\` (\`90208\`), not the name of an API function such as \`get_schema\` (\`90209\`), at most 41 bytes (\`90273\`; 22 for an attachable entity, \`91004\`); \`field_name\` \`^[a-z_][a-z0-9_]*\$\` (a leading \`_\` is refused, \`90224\`), not ending in \`_get\` or \`_set\` (\`91105\`), a filter's starting with \`is_\`, \`has_\` or \`filter_\` (\`90928\`), and table name + field name at most 53 bytes, where the table name is \`<table_name>_ext\` for an \`is_a\` or \`has_a\` entity (\`90276\`; a table cannot be renamed to a name under which one of its fields would no longer fit); queue name \`^[a-z_][a-z0-9_]*\$\`, at most 47 bytes (\`90505\`).
 
    ---
 

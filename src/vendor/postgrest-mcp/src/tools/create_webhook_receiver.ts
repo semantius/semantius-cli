@@ -32,7 +32,8 @@ export const createWebhookReceiverTool: Tool<typeof inputSchema, undefined> = {
     description: `Creates a new webhook receiver record in the webhook_receivers table. ` +
       `This tool validates input data and returns the complete created record. ` +
       `Auto-generated fields (like IDs) will be populated automatically. ` +
-      `Accepts a single object or an array of objects (bulk insert in one request); the response is always an array of created records.`,
+      `Accepts a single object or an array of objects (bulk insert in one request); the response is always an array of created records. ` +
+      `A delivery writes the payload keys that name fields of the table; filter and multi-reference fields are not written. A file field takes {"content": "<base64 bytes>", "file_name": "...", "content_type": "..."}, and any other value for it fails the delivery (90294, shown in the receiver log).`,
     inputSchema,
   },
   handler: async ({ data, accept }, { authInfo }) => {

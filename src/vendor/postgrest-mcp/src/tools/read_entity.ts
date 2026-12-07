@@ -5,6 +5,7 @@
 
 import type { Tool } from '../../types.ts'
 import { z } from 'zod/v4'
+import { SELECT_NOTE } from './schemas/shared.ts'
 import { makePostgrestRequest } from '../utils/postgrest.ts'
 import { handleToolError } from '../utils/errorHandler.ts'
 import { formatSuccessResponse } from '../utils/formatResponse.ts'
@@ -29,7 +30,7 @@ const inputSchema = {
     .describe(
       `Comma-separated list of columns to include in the response. ` +
       `Examples: "table_name,singular_label,module_id" (specific columns), "*" (all columns - default if omitted). ` +
-      `Supports nested resources and related data using PostgREST embedded resource syntax. Composed labels _label and <fk>_label (one per reference or parent field) are read-only, not part of * and must be selected by name. ` +
+      `${SELECT_NOTE} ` +
       `Leave empty to select all columns.`
     ),
   limit: z
@@ -75,7 +76,8 @@ export const readEntityTool: Tool<typeof inputSchema, undefined> = {
       `Supports flexible filtering, column selection, pagination, and sorting using PostgREST query syntax. ` +
       `Returns an array of matching records. Use filters to narrow results, select to choose columns, ` +
       `limit/offset for pagination, and order for sorting. ` +
-      `Also returns id_type, id_prefix, id_refentity (the base of an is_a or has_a entity, else null), label_parent, computed_fields and validation_rules (JSON arrays). ` +
+      `Also returns id_type, type_prefix and type_digits (the key prefix and number width), id_refentity (the base of an is_a or has_a entity, else null), label_parent, computed_fields and validation_rules (JSON arrays), attachable, attach_permission and attach_on_target_delete, and link_of (set on a link entity <entity>_links, which the data dictionary maintains; never change one, 91007). ` +
+      `Computed columns, selected by name: attachables_get (the attachable entities whose records can be attached to this entity's records) and the filter is_attachable. ` +
       `Returns only the entities the caller may see: those whose view_permission or edit_permission it holds (on every level of an is_a or has_a entity), or every entity for a holder of admin. A hidden entity is missing from the result, as one that does not exist.`,
     inputSchema,
   },

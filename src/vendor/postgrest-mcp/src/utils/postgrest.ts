@@ -215,10 +215,57 @@ export async function findModule(ref: string, authInfo: AuthInfoLike | undefined
   return rows[0] ?? null
 }
 
-/** All fields of the given entities, in display order. */
+/**
+ * A reference or parent field's reference_table holds <table> or <table>:<field>, where the
+ * field (a boolean or filter field of the table) narrows the records a pick list offers.
+ * Returns the row with reference_table cut to the table and the field in reference_filter,
+ * so every reader can use reference_table as a table name. Other rows are returned as they
+ * are: a multi-reference's <junction>:<field> names no filter.
+ */
+export function normalizeReference(f: Row): Row {
+  if ((f.format !== 'reference' && f.format !== 'parent') || typeof f.reference_table !== 'string') return f
+  const colon = f.reference_table.indexOf(':')
+  if (colon < 0) return f
+  return { ...f, reference_table: f.reference_table.slice(0, colon), reference_filter: f.reference_table.slice(colon + 1) }
+}
+
+/** All fields of the given entities, in display order, with references normalized. */
 export async function fetchFields(tableNames: string[], authInfo: AuthInfoLike | undefined): Promise<Row[]> {
   if (!tableNames.length) return []
-  return await pgGet(`/fields?table_name=${inList(tableNames)}&order=table_name.asc,field_order.asc&limit=10000`, authInfo)
+  const rows = await pgGet(`/fields?table_name=${inList(tableNames)}&order=table_name.asc,field_order.asc&limit=10000`, authInfo)
+  return rows.map(normalizeReference)
+}
+
+/**
+ * The entities of the given modules, without the link entities <entity>_links (link_of set):
+ * the data dictionary keeps those for an attachable entity, and they are no part of a model.
+ */
+export async function fetchModuleEntities(moduleIds: number[], authInfo: AuthInfoLike | undefined): Promise<Row[]> {
+  const rows = await pgGet(`/entities?module_id=${inList(moduleIds)}&order=table_name.asc&limit=10000`, authInfo)
+  return rows.filter((e) => !e.link_of)
+}
+
+/** The parent field of a link entity: only link entities may end in _links. */
+const isLinkField = (f: Row) => f.table_name === `${f.reference_table}_links`
+
+/**
+ * The reference and parent fields of other entities that point at one of the given entities,
+ * those with a reference filter (<table>:<field>) included, normalized like fetchFields.
+ * The parent field of a link entity is left out, like the link entity itself.
+ */
+export async function fetchIncomingReferences(tableNames: string[], authInfo: AuthInfoLike | undefined): Promise<Row[]> {
+  if (!tableNames.length) return []
+  // A value with a colon is double-quoted inside or=(...). LIKE reads _ as a wildcard, so the
+  // result is checked against the names again below.
+  const filtered = tableNames.map((t) => `reference_table.like.${encodeURIComponent(`"${t}:*"`)}`)
+  const rows = await pgGet(
+    `/fields?format=in.(reference,parent)&or=(reference_table.${inList(tableNames)},${filtered.join(',')})` +
+      `&order=table_name.asc,field_order.asc&limit=10000`,
+    authInfo,
+  )
+  const wanted = new Set(tableNames)
+  return rows.map(normalizeReference)
+    .filter((f) => wanted.has(f.reference_table) && !wanted.has(f.table_name) && !isLinkField(f))
 }
 
 /** The entities with the given table names, by table_name. */

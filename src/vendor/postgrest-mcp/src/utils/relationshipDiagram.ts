@@ -17,7 +17,7 @@
  */
 
 import type { AuthInfoLike, Row } from './postgrest.ts'
-import { fetchEntitiesByName, fetchFields, findModule, inList, pgGet } from './postgrest.ts'
+import { fetchEntitiesByName, fetchFields, fetchIncomingReferences, fetchModuleEntities, findModule } from './postgrest.ts'
 
 export interface RelationshipDiagramParams {
   /** Module slugs whose entities are diagrammed; ignored when table_names is given. */
@@ -80,7 +80,7 @@ async function selectEntities(params: RelationshipDiagramParams, authInfo: AuthI
     if (!m) throw new Error(`Module not found: ${slug}`)
     ids.push(m.id)
   }
-  return await pgGet(`/entities?module_id=${inList(ids)}&order=table_name.asc&limit=10000`, authInfo)
+  return await fetchModuleEntities(ids, authInfo)
 }
 
 /**
@@ -98,11 +98,7 @@ export async function buildRelationshipDiagram(
   const relationships = (await fetchFields([...selected], authInfo)).filter(isRelationship)
   if (params.include_incoming !== false) {
     // Fields of non-selected entities that point at a selected entity.
-    const incoming = await pgGet(
-      `/fields?reference_table=${inList([...selected])}&format=in.(reference,parent)&order=table_name.asc,field_order.asc&limit=10000`,
-      authInfo,
-    )
-    relationships.push(...incoming.filter((f: Row) => isRelationship(f) && !selected.has(f.table_name)))
+    relationships.push(...await fetchIncomingReferences([...selected], authInfo))
   }
   const referencedNames = [...new Set(relationships.flatMap((f) => [f.reference_table as string, f.table_name as string]))]
     .filter((t) => !selected.has(t))

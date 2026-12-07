@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod/v4'
+import { SET_COLUMN_RULES } from './shared.ts'
 
 export const roleSchema = z.looseObject({
   id: z.number().int().optional().describe('Internal identifier, assigned automatically'),
@@ -29,4 +30,6 @@ export const roleSchema = z.looseObject({
     .describe(
       'Stable catalog persona/role this role was provisioned from (lineage; non-unique). Write-once: set on create or filled once while empty, then never changed. Empty = not generated from a catalog spec.'
     ),
+  permission_names_set: z.array(z.string()).optional().nullable()
+    .describe(`The permissions granted to the role: write column of the multi-reference permission_names, read as permission_names_get. Needs admin (role_permissions is admin-only). ${SET_COLUMN_RULES}`),
 })

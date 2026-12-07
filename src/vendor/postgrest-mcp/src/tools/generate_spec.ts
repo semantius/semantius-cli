@@ -7,7 +7,15 @@ import type { Tool } from '../../types.ts'
 import { z } from 'zod/v4'
 import { handleToolError } from '../utils/errorHandler.ts'
 import type { AuthInfoLike, Row } from '../utils/postgrest.ts'
-import { fetchEntitiesByName, fetchFields, findModule, inList, pgGet } from '../utils/postgrest.ts'
+import {
+  fetchEntitiesByName,
+  fetchFields,
+  fetchIncomingReferences,
+  fetchModuleEntities,
+  findModule,
+  inList,
+  pgGet,
+} from '../utils/postgrest.ts'
 import { buildRelationshipDiagram, isRelationship } from '../utils/relationshipDiagram.ts'
 
 /** The live model of one module: its entities, fields and the relationships leaving and entering it. */
@@ -37,20 +45,13 @@ async function loadModuleModel(
   const module = await findModule(moduleRef, authInfo)
   if (!module) return null
 
-  const entities = await pgGet(`/entities?module_id=eq.${module.id}&order=table_name.asc&limit=10000`, authInfo)
+  // Without the link entities <entity>_links, which a spec deploy cannot create (91007).
+  const entities = await fetchModuleEntities([module.id], authInfo)
   const ownNames = entities.map((e) => e.table_name as string)
   const ownSet = new Set(ownNames)
 
   const fields = await fetchFields(ownNames, authInfo)
-  let incoming: Row[] = []
-  if (ownNames.length && includeIncoming) {
-    const rows = await pgGet(
-      `/fields?format=in.(reference,parent)&reference_table=${inList(ownNames)}&limit=10000`,
-      authInfo,
-    )
-    // Fields of this module's own entities are already in `fields`.
-    incoming = rows.filter((f) => !ownSet.has(f.table_name))
-  }
+  const incoming = includeIncoming ? await fetchIncomingReferences(ownNames, authInfo) : []
   const outgoing = fields.filter(isRelationship)
 
   const externalNames = new Set<string>()
@@ -537,7 +538,9 @@ function fieldNotes(f: Row, entity: Row): string {
         ? `↳ ${bt(f.reference_table)} (${card}, ${deleteMode(f)})${label}`
         : `→ ${bt(f.reference_table)} (${card})${label}`,
     )
+    if (hasValue(f.reference_filter)) parts.push(`reference filter: ${bt(f.reference_filter)}`)
   }
+  if (f.format === 'multi-reference') parts.push(`junction: ${bt(f.reference_table)}`)
 
   if (Array.isArray(f.enum_values) && f.enum_values.length) {
     const vals = f.enum_values.map((v: any) => bt(typeof v === 'string' ? v : v.value))
@@ -558,6 +561,7 @@ function fieldNotes(f: Row, entity: Row): string {
   }
   if (hasValue(f.catalog_field_code)) parts.push(`catalog_field_code: "${f.catalog_field_code}"`)
   if (f.rollup && Object.keys(f.rollup).length) parts.push(`rollup: ${bt(JSON.stringify(f.rollup))}`)
+  if (f.filter && Object.keys(f.filter).length) parts.push(`filter: ${bt(JSON.stringify(f.filter))}`)
   return parts.join('; ')
 }
 
@@ -677,8 +681,9 @@ async function buildModuleSpec(
     const meta: string[] = [`**Plural label:** ${e.plural_label || table}`]
 
     if (own) {
-      // Every field row of the entity, the platform-created ones (`id`, the label field,
-      // `created_at`, `updated_at`, other protected columns) included, in stored field_order.
+      // Every field row of the entity, the platform-created ones (`id`, the label field, the
+      // audit fields `updated_at`, `updated_by`, `created_at`, `created_by`, other protected
+      // columns) included, in stored field_order.
       const fields = fieldsByTable.get(table) ?? []
       if (hasValue(e.singular)) meta.push(`**Singular name:** ${bt(e.singular)}`)
       if (hasValue(e.plural) && e.plural !== table) meta.push(`**Plural name:** ${bt(e.plural)}`)
@@ -686,7 +691,8 @@ async function buildModuleSpec(
       if (hasValue(e.order_column)) meta.push(`**Order column:** ${bt(e.order_column)}`)
       if (hasValue(e.id_column) && e.id_column !== 'id') meta.push(`**Id column:** ${bt(e.id_column)}`)
       if (hasValue(e.id_type) && e.id_type !== 'auto_increment') meta.push(`**Key type:** ${e.id_type}`)
-      if (hasValue(e.id_prefix)) meta.push(`**Key prefix:** ${e.id_prefix}`)
+      if (hasValue(e.type_prefix)) meta.push(`**Key prefix:** ${e.type_prefix}`)
+      if (Number(e.type_digits) > 0) meta.push(`**Key digits:** ${e.type_digits}`)
       if (hasValue(e.id_refentity)) meta.push(`**Based on:** ${bt(e.id_refentity)}`)
       if (hasValue(e.label_parent)) meta.push(`**Label parent:** ${bt(e.label_parent)}`)
       meta.push(`**Audit log:** ${yesNo(e.audit_log)}`)
@@ -699,6 +705,9 @@ async function buildModuleSpec(
       if (hasValue(e.name_sort)) meta.push(`**Name sort:** ${e.name_sort}`)
       if (hasValue(e.catalog_entity_code)) meta.push(`**Catalog entity code:** ${bt(e.catalog_entity_code)}`)
       if (hasValue(e.entity_type)) meta.push(`**Entity type:** ${e.entity_type}`)
+      if (e.attachable === true) {
+        meta.push(`**Attachable:** yes (attach permission: ${e.attach_permission}, on target delete: ${e.attach_on_target_delete})`)
+      }
       if (hasValue(e.catalog_owner_module)) meta.push(`**Catalog owner:** ${e.catalog_owner_module}`)
       // One line per absorbed identity: `alias_code: …, source_domain: …, source_module: …`.
       const aliases = jsonColumn(e.catalog_entity_aliases)
@@ -951,7 +960,7 @@ export const generateSpecTool: Tool<typeof inputSchema, undefined> = {
       `(every role of the module with all its direct grants and its default tier, the permission hierarchy, ` +
       `and the module's RACI processes, RACI assignments and process gates). ` +
       `It covers every stored property of the module, its entities, all their fields (the platform-created id, label, ` +
-      `created_at and updated_at rows included), its permissions, hierarchy rows and roles; a property left out holds ` +
+      `updated_at, updated_by, created_at and created_by rows included), its permissions, hierarchy rows and roles; a property left out holds ` +
       `the platform default that section 3 states. It reads as the caller, so it covers only the entities the caller sees ` +
       `(a holder of their view_permission or edit_permission, or of admin), and the permissions, hierarchy rows, roles and RACI only for an administrator; call it as an administrator for the whole module. Not covered: the fields of entities owned by other modules, the ` +
       `computed entity flags searchable and is_child, the computed name of a RACI assignment or gate, ` +

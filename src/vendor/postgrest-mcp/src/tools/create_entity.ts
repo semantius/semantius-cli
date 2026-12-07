@@ -18,7 +18,7 @@ const inputSchema = {
     `Array items may have different keys; a key omitted from an item takes the column default and an explicit null inserts NULL. All items are inserted in one transaction: if one is rejected, none is created. ` +
     `All fields are defined with their types and descriptions. ` +
     `Required fields must be provided. Optional fields can be omitted. ` +
-    `The server fills created_at, updated_at, plural (always table_name), searchable and is_child, and derives singular and singular_label when blank; do not include them.`
+    `The server fills the audit fields updated_at, updated_by, created_at and created_by, plural (always table_name), searchable and is_child, and derives singular and singular_label when blank; do not include them.`
   ),
   accept: z
     .string()
@@ -32,8 +32,8 @@ export const createEntityTool: Tool<typeof inputSchema, undefined> = {
     title: 'Create Entity',
     description: `Creates a new entity record in the entities table. ` +
       `This tool validates input data and returns the complete created record. ` +
-      `The server fills created_at, updated_at, plural, searchable and is_child, and derives singular and singular_label when blank. ` +
-      `Unless managed is false this creates the physical table with its row-level security policies and its id, label, created_at and updated_at fields (never create them with create_field). Defaults: view_permission public:read, edit_permission admin, id_column id, label_column label. ` +
+      `The server fills the audit fields (updated_at, updated_by, created_at, created_by), plural, searchable and is_child, and derives singular and singular_label when blank. ` +
+      `Unless managed is false this creates the physical table with its row-level security policies and its id and label fields and the four audit fields updated_at, updated_by, created_at and created_by, which the database records (never create them with create_field, and treat the audit fields as read-only in record writes). Defaults: view_permission public:read, edit_permission admin, id_column id, label_column label. ` +
       `Without a select_rule, updating and deleting the entity's records needs both its edit_permission and its view_permission, and only holders of either one (or of admin) see the entity in entities and fields. ` +
       `Accepts a single object or an array of objects (bulk insert in one request); the response is always an array of created records.`,
     inputSchema,

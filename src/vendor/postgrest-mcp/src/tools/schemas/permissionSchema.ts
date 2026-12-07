@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod/v4'
+import { SET_COLUMN_RULES } from './shared.ts'
 
 export const permissionSchema = z.looseObject({
   permission_name: z
@@ -17,4 +18,6 @@ export const permissionSchema = z.looseObject({
     ),
   description: z.string().optional().describe('What the permission allows'),
   module_id: z.number().int().describe('Module this permission belongs to. Required. Deleting the module deletes its permissions.'),
+  included_permissions_set: z.array(z.string()).optional().nullable()
+    .describe(`The narrower permissions this permission includes (its permission_hierarchy rows as including_permission_name): write column of the multi-reference included_permissions, read as included_permissions_get. A cycle is refused (90210), and so are a chain deeper than 11 levels (90211) and the permission itself (23514). A system pair (origin system) is kept, so a set that leaves one out fails (91106); new pairs get origin user. ${SET_COLUMN_RULES}`),
 })
