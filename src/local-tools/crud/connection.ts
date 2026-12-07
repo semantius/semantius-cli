@@ -54,7 +54,9 @@ const ENVELOPE_TOOLS = new Set(['postgrestRequest', 'getCurrentUser']);
 /**
  * Drop the echoed `authorization` request header from the envelope, and on
  * self-hosted replace the cloud-derived getCurrentUser fields: api_baseurl is
- * <host>/api, semantius_org does not exist, ui_baseurl is the host.
+ * <host>/api, semantius_org does not exist, ui_baseurl is the host, and
+ * files_baseurl is the host's PostgREST, which serves the /rpc/get_file path
+ * get_file_url returns (once its anonymous role holds semantius_anonymous).
  */
 export function postProcessResult(
   toolName: string,
@@ -93,6 +95,7 @@ export function postProcessResult(
       api_baseurl: host.apiBaseUrl,
       semantius_org: null,
       ui_baseurl: host.uiBaseUrl,
+      files_baseurl: host.postgrestUrl,
     });
   }
 

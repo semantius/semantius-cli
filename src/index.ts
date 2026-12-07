@@ -829,8 +829,14 @@ Built-in servers:
     semantius --host prod.example.com call utils/import_module '{"path":"crm.json"}'
   import_entities with "check" writes nothing and lists every problem of the file's records, e.g.
     semantius call utils/import_entities '{"path":"records.json","check":true}'
+  File bytes travel in the file (exclude_files leaves them out); include_attachments adds the
+  tasks, files and comments attached to the exported records.
   utils/generate_module_schema writes the JSON Schema of that file (it makes no request to the host), e.g.
     semantius call utils/generate_module_schema '{"path":"transfer.schema.json"}'
+  upload_file / download_file move files between the disk and the file fields of records,
+  list_attachments lists what is attached to a record, e.g.
+    semantius call utils/upload_file '{"path":"scan.pdf","record":"orders:42"}'
+    semantius call utils/download_file '{"record":"orders:42","path":"orders-42/"}'
 
 Credentials (first match wins):
   1. ${'--token/--token-file'.padEnd(22)} A JWT for this invocation only (see below); not affected by --auth

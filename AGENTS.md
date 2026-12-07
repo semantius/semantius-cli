@@ -97,16 +97,32 @@ one JSON file. Its rules:
   as `{"module_name": …}` (`NAMED_REFERENCES`, `format.ts`), found through the
   fields' `reference_table`, never by the shape of a value. The export, the
   import and the check all read that one table: a system table a record may
-  reference is added there, never handled in one of them alone.
+  reference is added there, never handled in one of them alone. The one value
+  whose table is read from its shape is a record reference (format
+  `reference-polymorph`, such as `attached_to`): `<table>:<key>` names its
+  table itself. It keeps its key, except that a user, a role or a module
+  travels as `{"table": "users", "external_id": …}` (`recordRefToFile` /
+  `recordRefInFile`); a string naming one of them carries a host id and is
+  refused.
 - **A sample id is the one id a file may carry that is not the stored one.** A
   record written by hand names itself `<prefix>_sr<n>` (`cand_sr1`), because
-  nobody types the 26 characters of a TypeID. The import pads it to
+  nobody types the 26 characters of a Typed Id. The import pads it to
   `<prefix>_0sr<n>` and `x` up to 26 characters (`sample-id.ts`): the leading
   `0` because the first character must be 0-7, a letter as filler because
   zeros would make `sr1` and `sr10` one id. It is padded only where the catalog
-  says a TypeID belongs (the key of an entity with `id_type` `typeid`, `is_a` or
-  `has_a`, and a reference or parent column to one), never by the shape of a
+  says a Typed Id belongs (the key of an entity whose key kind is `typeid`, and
+  a reference, parent or record reference to one), never by the shape of a
   value in any other column. An export never writes the short form.
+- **A key has a kind** (`keys.ts`): a number, text, a UUID, a Typed Id
+  (`<prefix>_` and 26 characters) or a Typed Number (`<PREFIX>-<n>`, the
+  number padded to `type_digits`). An `is_a` or `has_a` entity has its root's
+  kind; `is_a` entities carry a prefix of their own. A key the file brings
+  must carry the table's current prefix (90237), and a Typed Number its
+  current digits, no further leading zeros (90287), as the platform's key
+  triggers check. A key spelled before a later prefix or digits change can
+  therefore not be inserted again: the platform limit, and the check says so.
+  `type_prefix` was `id_prefix` before 0.5.0; `readTransferFile` renames it
+  in an older file, and that is the only rewrite of one.
 - **`import_entities` with `check` writes nothing** (`check.ts`). It lists every
   problem of the records in one answer, from the file and the catalog alone:
   one bad value must not hide the next, and a record with a bad value is still
@@ -127,7 +143,8 @@ one JSON file. Its rules:
   subtype.
 - **A table that references itself may have any key.** With a number as key,
   "later in the file" is a higher id, and the records must be in id order.
-  With a TypeID, text or UUID key there is no order to read it from, so
+  With a Typed Id, Typed Number, text or UUID key there is no order to read it
+  from, so
   `SelfReferences` keeps the keys it has met: one string per record of such a
   table.
 - **Every read is paged** (`PostgrestClient.pages`): a page shorter than
@@ -139,17 +156,63 @@ one JSON file. Its rules:
   closes. `sliceStream` (`format.ts`) counts the bytes and leaves as soon as they
   are in, never on the next chunk.
 - **The import needs `fix_id_sequence`** on the target: explicit ids do not move
-  the sequence. Databases on 0.5.0-beta1 lack the RPC until they are rebuilt;
-  the import stops at `PGRST202` before writing any record.
-- **A rollup or computed `ctype` is not core.** `isCoreCtype` (`format.ts`) copies
-  the platform's `dd_ctype_is_core`: such a field is created and patched like any
-  other, but its column is calculated by the target and never written from the
-  file.
-- **Rollups are saved last.** They follow every other field and precede the entity
-  columns that name fields, with the rollups they read first (`orderRollups`),
-  because the platform checks a definition's fields when it is saved. A table a
-  rollup aggregates over is written one batch at a time: with two at once the
-  platform can deadlock, or leave a parent's total wrong with no error.
+  the sequence, nor a Typed Number's counter (an `is_a` subtype of a Typed
+  Number family has a counter of its own), so it runs after every table whose
+  keys come from one (`needsSequence`). Databases on 0.5.0-beta1 lack the RPC
+  until they are rebuilt; the import stops at `PGRST202` before writing any
+  record.
+- **A rollup, computed, assignee or filter `ctype` is not core.** `isCoreCtype`
+  (`format.ts`) copies the platform's `dd_ctype_is_core`: such a field is
+  created and patched like any other. `assignee` is the one marker a client
+  writes, set or cleared; the others are the platform's.
+- **A record carries the columns the import writes.** Not a filter field (a
+  computed column) nor a multi-reference (no column: its values are the
+  junction's records), not `created_by` or `updated_by` (the target records
+  its writer), not a rollup or computed column. `created_at` is sent on
+  insert, which keeps it, and never compared, since an update keeps the stored
+  one. The order column has no field and travels as a column.
+- **Fields are saved in the order of the platform's `ensure_entities`:** plain
+  fields, rollups (with the rollups they read first, `orderRollups`), filters,
+  multi-references, then the filter part of references, then the entity
+  columns that name fields, then `entity_attachables`. The platform checks the
+  fields a definition names when it is saved. A table a rollup aggregates over
+  is written one batch at a time: with two at once the platform can deadlock,
+  or leave a parent's total wrong with no error.
+- **A reference may name a filter**, `<table>:<field>`. Where a table name is
+  computed (named references, write order, keys) the vendored
+  `normalizeReference` cuts the filter off; the file carries the stored value.
+  A reference is created with its table only, and its filter is patched last,
+  once the field it names exists. The table part is fixed once created
+  (90289): the check reports a file that changes it.
+- **Attachable entities.** The pairs of `entity_attachables` that touch an
+  exported entity travel as a section of that name, added on import and never
+  removed. A link entity `<entity>_links` is the platform's: never exported as
+  an entity, never written as one (91007). The links an attachable record has
+  besides its parent travel as an entry of that name, `{<entity>_id,
+  attached_to}` rows without their host ids, and the import inserts the
+  missing ones only; the parent link the platform writes with the record.
+- **File fields carry their bytes** (`file-content.ts`): the stored metadata,
+  without where the bytes lived, and `content`, base64, as the platform takes a
+  file. Small files are fetched several at a time, a large one streamed into
+  its record's line; each is checked against the sha256 the host names. The
+  import compares a file by sha256 and metadata, and sends an unchanged one
+  back as the target stores it, so its bytes are not sent again. `exclude_files`
+  leaves the columns out, and an import then leaves the target's files alone.
+- **`include_attachments`** (`attachments.ts`) adds the records attached to the
+  exported ones, and theirs, found through the link entities. Only records
+  whose parent is a carried record are taken (the owner's choice: their access
+  follows the parent after an import; one without a parent belongs to whoever
+  created it, which an import cannot keep); one only linked is left out and
+  counted. A key from a counter (a number, a Typed Number) that the target
+  holds attached elsewhere stops the import before anything is written, and
+  the check lists it (`attachmentCollisions`, one function for both).
+- **An export is the backup, within the platform's limits.** It cannot bring
+  back `created_by`, `updated_by` or `updated_at` (the target records the
+  importer), users and their roles (system tables: users are matched by
+  `external_id`), API keys, webhooks or audit logs, rows the exporter cannot
+  see (`export_module` warns a caller without `admin`), computed values, keys
+  spelled before a prefix or digits change, nor attachments without a parent.
+  A database backup is `pg_dump` (the platform's `extension/README.md`).
 
 ## Platform errors are templates
 

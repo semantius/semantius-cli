@@ -18,27 +18,28 @@
  * reference: a file too large for it is imported without the check.
  */
 
+import { type Attached, attachmentCollisions } from './attachments.js';
 import {
+  type Catalog,
   type Definition,
-  type KeyInfo,
   type TableCatalog,
   loadCatalog,
 } from './catalog.js';
+import { isBase64, isEmptyFile } from './file-content.js';
 import {
   NAMED_REFERENCES,
   type Row,
   type TransferContext,
   type TransferFile,
+  isFilterField,
+  isPolyReference,
+  linkedBy,
   nameIn,
   namedReference,
   readNamed,
+  recordRefInFile,
 } from './format.js';
-import {
-  TYPEID_KEYS,
-  isTypeId,
-  padSampleId,
-  typeIdPrefix,
-} from './sample-id.js';
+import { type KeySpec, keyPrefix, keyProblem, padKey } from './keys.js';
 
 export interface CheckResult {
   check: 'passed';
@@ -49,9 +50,13 @@ export interface CheckResult {
 /** The platform's is_nullable: every other column is NOT NULL. */
 const NULLABLE: ReadonlySet<string> = new Set([
   'reference',
+  'multi-reference',
   'date',
+  'time',
   'date-time',
+  'uuid',
 ]);
+const NULLABLE_TEXT = 'a reference, date, time, date-time or uuid field';
 const INTEGERS: ReadonlySet<string> = new Set([
   'integer',
   'int32',
@@ -59,11 +64,19 @@ const INTEGERS: ReadonlySet<string> = new Set([
   'rating',
 ]);
 const NUMBERS: ReadonlySet<string> = new Set(['number', 'float', 'double']);
+/** The JSONB formats: an empty object, array, null or "" is missing in one. */
 const JSON_COLUMNS: ReadonlySet<string> = new Set([
   'json',
   'jsonlogic',
+  'jsonlogic-select',
+  'jsonlogic-filter',
+  'jsonlogic-validation',
+  'jsonlogic-computed',
+  'jsonlogic-input-type',
+  'jsonlogic-rollup',
   'object',
   'array',
+  'file',
 ]);
 /** Formats whose column is not TEXT and has no "missing" value to refuse. */
 const NO_REQUIRED_TEST: ReadonlySet<string> = new Set([
@@ -77,7 +90,6 @@ const NO_REQUIRED_TEST: ReadonlySet<string> = new Set([
   'time',
   'duration',
 ]);
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const SHOWN_RECORDS = 5;
 const SHOWN_VALUES = 12;
@@ -171,29 +183,6 @@ function isMissing(format: string, value: unknown): boolean {
   return typeof value === 'string' && value.trim() === '';
 }
 
-/** Why `id` is not a key of `idType`, or undefined. */
-function keyProblem(idType: string, id: unknown): string | undefined {
-  if (TYPEID_KEYS.has(idType)) {
-    return isTypeId(id)
-      ? undefined
-      : 'is not a TypeID (the prefix, "_", then 26 characters) nor a sample id such as <prefix>_sr1';
-  }
-  if (idType === 'uuid') {
-    return typeof id === 'string' && UUID.test(id)
-      ? undefined
-      : 'is not a UUID';
-  }
-  if (idType === 'text') {
-    return typeof id === 'string' && id !== ''
-      ? undefined
-      : 'is not a text key';
-  }
-  const whole =
-    (typeof id === 'number' && Number.isInteger(id)) ||
-    (typeof id === 'string' && /^-?\d+$/.test(id));
-  return whole ? undefined : 'is not a whole number';
-}
-
 /** Why `value` does not fit a field, or undefined. Relationships are checked apart. */
 function valueProblem(field: Row, value: unknown): string | undefined {
   const format = String(field.format ?? '');
@@ -202,7 +191,7 @@ function valueProblem(field: Row, value: unknown): string | undefined {
       return 'is null; a parent field always names a record';
     }
     if (!NULLABLE.has(format)) {
-      return 'is null; only a reference, date or date-time field takes null';
+      return `is null; only ${NULLABLE_TEXT} takes null`;
     }
     return requiredApplies(field) ? 'is required and null' : undefined;
   }
@@ -229,6 +218,22 @@ function valueProblem(field: Row, value: unknown): string | undefined {
         ? `; did you mean ${JSON.stringify(label.value)}?`
         : `; write the value ${JSON.stringify(label.value)}, not the label`;
     return `${JSON.stringify(value)} is not one of its values (${listed})${hint}`;
+  }
+  if (format === 'file') {
+    if (isEmptyFile(value)) return undefined;
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      return 'is not a file: an object with its bytes in "content", base64';
+    }
+    const file = value as Row;
+    if ('content' in file) {
+      return isBase64(file.content)
+        ? undefined
+        : 'has a "content" that is not base64';
+    }
+    // Stored metadata keeps a file the target has; a new record gets none.
+    return typeof file.sha256 === 'string'
+      ? undefined
+      : 'is not a file: it has no "content" with its bytes (90294)';
   }
   if (format === 'boolean') {
     return typeof value === 'boolean'
@@ -271,6 +276,113 @@ function valueProblem(field: Row, value: unknown): string | undefined {
   return undefined;
 }
 
+/** The table part of a reference_table `<table>` or `<table>:<field>`. */
+const tableOf = (value: unknown): string => String(value ?? '').split(':')[0];
+
+/** Why the platform refuses `name` for a new entity, or undefined. */
+function tableNameProblem(name: string): string | undefined {
+  if (name.startsWith('_')) return 'starts with "_", which is reserved (90271)';
+  if (new TextEncoder().encode(name).length > 41) {
+    return 'is longer than 41 bytes (90273)';
+  }
+  if (name.endsWith('_blobs')) {
+    return 'ends in _blobs, the name of the table that holds the bytes of file fields (90292)';
+  }
+  if (name.endsWith('_links')) {
+    return 'ends in _links, the name of the link entity of an attachable entity';
+  }
+  if (/^(is|has|filter)_/.test(name) || /_(label|url|get)$/.test(name)) {
+    return 'is shaped like the name of a generated column: it starts with is_, has_ or filter_, or ends in _label, _url or _get (90208)';
+  }
+  return undefined;
+}
+
+/** Why the platform refuses a new field's name, or undefined. */
+function fieldNameProblem(field: Row): string | undefined {
+  const name = String(field.field_name ?? '');
+  if (/_(get|set)$/.test(name)) {
+    return 'ends in _get or _set, the suffixes of the columns of a multi-reference (91105)';
+  }
+  if (isFilterField(field) && !/^(is|has|filter)_/.test(name)) {
+    return 'is a filter, whose name must start with is_, has_ or filter_ (90928)';
+  }
+  return undefined;
+}
+
+/** The formats a field keeps once created: the platform refuses a change into or out of them. */
+const FIXED_FORMATS: ReadonlySet<string> = new Set([
+  'reference',
+  'parent',
+  'multi-reference',
+  'file',
+  'filter',
+]);
+
+/**
+ * What the platform refuses in the file's definitions: names it reserves, a
+ * parent that clears, and a change it does not allow to a field that exists.
+ * The import would stop at the first of them, on the schema step.
+ */
+function schemaProblems(
+  problems: Problems,
+  defined: ReadonlyMap<string, Definition>,
+  catalog: Catalog,
+): void {
+  for (const [table, { fields }] of defined) {
+    const onTarget = catalog.keys.get(table)?.onTarget ?? false;
+    if (!onTarget) {
+      const wrong = tableNameProblem(table);
+      if (wrong) problems.add(table, `the table name ${wrong}`);
+    }
+    const stored = catalog.stored.get(table);
+    for (const field of fields) {
+      const name = String(field.field_name ?? '');
+      const where = `${table}.${name}`;
+      if (
+        field.format === 'parent' &&
+        field.reference_delete_mode === 'clear'
+      ) {
+        problems.add(
+          where,
+          'is a parent field with delete mode clear, which its NOT NULL column cannot take (90282)',
+        );
+      }
+      const current = stored?.get(name);
+      if (!current) {
+        const wrong = fieldNameProblem(field);
+        if (wrong) problems.add(where, `the field name ${wrong}`);
+        continue;
+      }
+      const format = String(field.format ?? current.format);
+      const was = String(current.format ?? '');
+      if (
+        format !== was &&
+        (FIXED_FORMATS.has(format) || FIXED_FORMATS.has(was))
+      ) {
+        problems.add(
+          where,
+          `is a ${was} field on the target, and the file makes it a ${format} field; that format is fixed once created (90289, 90290, 90925, 91104): delete the field and create it anew`,
+        );
+        continue;
+      }
+      if (field.reference_table === undefined) continue;
+      const wanted = String(field.reference_table);
+      const has = String(current.reference_table ?? '');
+      const fixed =
+        format === 'multi-reference'
+          ? wanted !== has && !has.startsWith(`${wanted}:`)
+          : (format === 'reference' || format === 'parent') &&
+            tableOf(wanted) !== tableOf(has);
+      if (fixed) {
+        problems.add(
+          where,
+          `reads ${has} on the target, and the file says ${wanted}; ${format === 'multi-reference' ? 'its junction' : 'the table it points at'} is fixed once created (90289): delete the field and create it anew`,
+        );
+      }
+    }
+  }
+}
+
 /** A relationship value that the file's own records did not answer. */
 interface Lookup {
   /** Where it is named: "table.column". */
@@ -300,7 +412,11 @@ export async function checkTransfer(
   const listed = file.doc.entities
     .map((e, index) => ({ table: e.entity.table_name, index }))
     .filter((e) => file.recordCount(e.index) > 0);
-  const withRecords = new Set(listed.map((e) => e.table));
+  // The links of an attachable entity are checked apart: their entity is the
+  // platform's, made with the attachable one, which may be new.
+  const linkEntries = listed.filter((e) => linkedBy(e.table));
+  const recordEntries = listed.filter((e) => !linkedBy(e.table));
+  const withRecords = new Set(recordEntries.map((e) => e.table));
   const defined = new Map<string, Definition>();
   for (const { entity } of file.doc.entities) {
     if (Array.isArray(entity.fields)) {
@@ -310,9 +426,46 @@ export async function checkTransfer(
       });
     }
   }
-  const catalog = await loadCatalog(pg, [...withRecords], defined);
+  // Which tables each attachable entity may attach to: the file's pairs and
+  // the target's.
+  const filePairs = file.doc.entity_attachables ?? [];
+  const attachableTables = [
+    ...new Set([
+      ...withRecords,
+      ...linkEntries.map((e) => linkedBy(e.table) as string),
+      ...filePairs.map((p) => p.attachable),
+    ]),
+  ];
+  const targetsOf = new Map<string, Set<string>>();
+  for (const p of [
+    ...filePairs,
+    ...(await pg.readIn('entity_attachables', 'attachable', attachableTables, {
+      key: 'id',
+      unique: false,
+    })),
+  ]) {
+    const set = targetsOf.get(String(p.attachable)) ?? new Set<string>();
+    set.add(String(p.target));
+    targetsOf.set(String(p.attachable), set);
+  }
+  const catalog = await loadCatalog(pg, [...withRecords], defined, [
+    ...attachableTables,
+    ...filePairs.map((p) => p.target),
+    ...[...targetsOf.values()].flatMap((t) => [...t]),
+  ]);
+  schemaProblems(problems, defined, catalog);
+  for (const p of filePairs) {
+    for (const side of [p.target, p.attachable]) {
+      if (!defined.has(side) && !catalog.keys.get(side)?.onTarget) {
+        problems.add(
+          'entity_attachables',
+          `${p.target} / ${p.attachable}: ${side} is not on the target, and the file does not define it`,
+        );
+      }
+    }
+  }
   const entries: Entry[] = [];
-  for (const { table, index } of listed) {
+  for (const { table, index } of recordEntries) {
     const info = catalog.tables.get(table);
     if (info) entries.push({ info, index });
     else {
@@ -323,10 +476,10 @@ export async function checkTransfer(
     }
   }
 
-  const padFor = (table: string, value: unknown): unknown =>
-    TYPEID_KEYS.has(catalog.keys.get(table)?.idType ?? '')
-      ? padSampleId(value)
-      : value;
+  const padFor = (table: string, value: unknown): unknown => {
+    const key = catalog.keys.get(table);
+    return key ? padKey(key.kind, value) : value;
+  };
 
   /**
    * The subtype a record listed under a base belongs to, when the file
@@ -334,9 +487,11 @@ export async function checkTransfer(
    * entry neither checks nor counts it.
    */
   const subtypeOf = (info: TableCatalog, id: unknown): string | undefined => {
-    if (!info.subtypes.size || !isTypeId(id)) return undefined;
-    const prefix = typeIdPrefix(id);
-    return prefix === info.idPrefix ? undefined : info.subtypes.get(prefix);
+    if (!info.subtypes.size) return undefined;
+    const prefix = keyPrefix(info.key.kind, id);
+    return prefix === undefined || prefix === info.key.prefix
+      ? undefined
+      : info.subtypes.get(prefix);
   };
 
   // ---- pass 1: the ids of every table, so pass 2 can look any record up
@@ -354,7 +509,7 @@ export async function checkTransfer(
         continue;
       }
       const id = padFor(info.table, raw);
-      const wrong = keyProblem(info.idType, id);
+      const wrong = keyProblem(info.key, id, false);
       if (wrong) {
         problems.add(where, wrong, show(raw));
         continue;
@@ -370,16 +525,10 @@ export async function checkTransfer(
         }
         continue;
       }
-      if (
-        (info.idType === 'typeid' || info.idType === 'is_a') &&
-        info.idPrefix &&
-        typeIdPrefix(id as string) !== info.idPrefix
-      ) {
-        problems.add(
-          where,
-          `does not carry the prefix ${info.idPrefix} of ${info.table}`,
-          show(raw),
-        );
+      // A has_a key names its base record, under the base's prefix.
+      const own = info.idType !== 'has_a' && keyProblem(info.key, id, true);
+      if (own) {
+        problems.add(where, `${own} of ${info.table}`, show(raw));
         continue;
       }
       if (seen.has(String(id))) {
@@ -423,6 +572,77 @@ export async function checkTransfer(
     list.push(at);
     names.set(name, list);
   };
+
+  /**
+   * A record reference `<table>:<key>` of attachable entity `attachable`:
+   * its form, whether the entity may attach to that table (91019), and
+   * whether the record exists, in the file or on the target (91018).
+   */
+  const recordRef = (
+    attachable: string,
+    where: string,
+    record: string,
+    value: unknown,
+    empty: boolean,
+  ): void => {
+    if (value === '' && empty) return;
+    let ref: ReturnType<typeof recordRefInFile>;
+    try {
+      ref = recordRefInFile(value);
+    } catch (error) {
+      problems.add(where, (error as Error).message, record);
+      return;
+    }
+    if (!ref) {
+      problems.add(
+        where,
+        `${JSON.stringify(value)} is not a record reference <table>:<key>${empty ? ' nor "" (attached to nothing)' : ''}`,
+        record,
+      );
+      return;
+    }
+    const key = catalog.keys.get(ref.table);
+    const targets = targetsOf.get(attachable);
+    if (!targets?.has(ref.table) && key?.idType !== 'is_a') {
+      problems.add(
+        where,
+        `names a record of ${ref.table}, which has not switched ${attachable} on in entity_attachables (91019)`,
+        record,
+      );
+      return;
+    }
+    if ('name' in ref) {
+      lookUpName(ref.table, ref.name, { where, record, written: ref.name });
+      return;
+    }
+    if (!key) {
+      problems.add(
+        where,
+        `names ${ref.table}, which is not an entity of the target`,
+        record,
+      );
+      return;
+    }
+    const id = padFor(ref.table, ref.key);
+    const wrong = keyProblem(key, id, false);
+    if (wrong) {
+      problems.add(
+        where,
+        `${ref.key} ${wrong}, the key of ${ref.table}`,
+        record,
+      );
+    } else if (!inFile(ref.table, id)) {
+      lookUp(ref.table, id, { where, record, written: String(value) });
+    }
+  };
+
+  /** Per attachable table keyed by a counter: its records and where they attach. */
+  const attached = new Map<
+    string,
+    Array<{ id: unknown; value: unknown; record: string }>
+  >();
+  const counted = (info: TableCatalog): boolean =>
+    info.key.kind === 'number' || info.key.kind === 'typenumber';
 
   for (const { info, index } of entries) {
     // An extension writes its own fields; its base's belong to the base record.
@@ -491,9 +711,9 @@ export async function checkTransfer(
       if (
         info.idType === 'has_a' &&
         info.base &&
-        isTypeId(padSampleId(rawId))
+        !keyProblem(info.key, padKey(info.key.kind, rawId), false)
       ) {
-        const id = padSampleId(rawId);
+        const id = padKey(info.key.kind, rawId);
         if (!inFile(info.base, id)) {
           lookUp(info.base, id, {
             where: `${info.table}.${info.idColumn}`,
@@ -517,6 +737,15 @@ export async function checkTransfer(
           continue;
         }
         const value = row[c];
+        if (isPolyReference(field)) {
+          recordRef(info.table, where, record, value, true);
+          if (c === 'attached_to' && counted(info)) {
+            const list = attached.get(info.table) ?? [];
+            list.push({ id: padFor(info.table, rawId), value, record });
+            attached.set(info.table, list);
+          }
+          continue;
+        }
         const relationship =
           field.format === 'reference' || field.format === 'parent';
         if (!relationship || value === null) {
@@ -548,7 +777,7 @@ export async function checkTransfer(
           continue;
         }
         const id = padFor(target, value);
-        const wrong = keyProblem(key.idType, id);
+        const wrong = keyProblem(key, id, false);
         if (wrong) {
           problems.add(
             where,
@@ -564,9 +793,37 @@ export async function checkTransfer(
     }
   }
 
+  // ---- the links of attachable entities: {<entity>_id, attached_to}
+  for (const { table, index } of linkEntries) {
+    const attachable = linkedBy(table) as string;
+    const column = `${attachable}_id`;
+    let position = 0;
+    for await (const { row } of file.records(index)) {
+      position++;
+      const record = `link ${position}`;
+      const id = padFor(attachable, row[column]);
+      if (id === null || id === undefined) {
+        problems.add(`${table}.${column}`, 'the link names no record', record);
+      } else if (!inFile(attachable, id)) {
+        lookUp(attachable, id, {
+          where: `${table}.${column}`,
+          record,
+          written: show(row[column]),
+        });
+      }
+      recordRef(
+        attachable,
+        `${table}.attached_to`,
+        record,
+        row.attached_to,
+        false,
+      );
+    }
+  }
+
   // ---- what the file did not answer: one read of the target per table
   for (const [table, values] of lookups) {
-    const key = catalog.keys.get(table) as KeyInfo | undefined;
+    const key = catalog.keys.get(table) as KeySpec | undefined;
     const found = new Set<string>();
     if (key?.onTarget) {
       for (const row of await pg.readIn(
@@ -605,6 +862,52 @@ export async function checkTransfer(
           record,
         );
       }
+    }
+  }
+
+  // ---- attached records whose key the target holds attached elsewhere
+  const idsByName = new Map<string, Map<string, unknown>>();
+  for (const [table, list] of attached) {
+    const info = catalog.tables.get(table) as TableCatalog;
+    if (!info.onTarget) continue;
+    const records: Attached[] = [];
+    for (const { id, value } of list) {
+      let ref: ReturnType<typeof recordRefInFile>;
+      try {
+        ref = recordRefInFile(value);
+      } catch {
+        continue; // reported above
+      }
+      let attachedTo = '';
+      if (ref && 'name' in ref) {
+        let ids = idsByName.get(ref.table);
+        if (!ids) {
+          const { key } = NAMED_REFERENCES[ref.table];
+          ids = new Map(
+            (await readNamed(pg, ref.table)).map((r) => [String(r[key]), r.id]),
+          );
+          idsByName.set(ref.table, ids);
+        }
+        attachedTo = `${ref.table}:${ids.get(ref.name)}`;
+      } else if (ref) {
+        attachedTo = `${ref.table}:${padFor(ref.table, ref.key)}`;
+      }
+      records.push({
+        id,
+        attachedTo,
+        written: typeof value === 'string' ? value : JSON.stringify(value),
+      });
+    }
+    for (const message of await attachmentCollisions(
+      pg,
+      table,
+      info.idColumn,
+      records,
+    )) {
+      problems.add(
+        `${table}.${info.idColumn}`,
+        `${message}; an import would overwrite it`,
+      );
     }
   }
 

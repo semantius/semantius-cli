@@ -7,13 +7,17 @@
  * re-import of unchanged data sends no write at all.
  *
  *   1. module, permissions, hierarchy, roles, grants (import_module only);
- *   2. schema: entities, fields with the rollups last (saving one needs the
- *      fields it names), then the entity columns that name fields (computed
- *      fields, validation rules and select_rule among them, so every record is
- *      written under the rules, on a first import as on a re-import);
+ *   2. schema: entities; fields, in the order of the platform's
+ *      ensure_entities: plain fields, rollups (saving one needs the fields it
+ *      names), filters (their rule names fields), multi-references (they read
+ *      through a junction's fields), then the filters of references
+ *      (`<table>:<field>` names a field that must exist); then the entity
+ *      columns that name fields (computed fields, validation rules and
+ *      select_rule among them, so every record is written under the rules, on
+ *      a first import as on a re-import);
  *   3. the schema cache, when the schema changed on a cloud host;
  *   4. records, table by table in foreign-key order, keyed on the id column;
- *      fix_id_sequence after each table.
+ *      fix_id_sequence after each table whose keys come from a counter.
  *
  * Metadata is matched by name, never by host id, and never written with
  * ON CONFLICT: an upsert would put create-only columns (origin, slug,
@@ -26,8 +30,10 @@ import { resolve } from 'node:path';
 import { bulkInsertOptions } from '../../vendor/postgrest-mcp/src/utils/bulk.js';
 import { resetSchemaCache } from '../../vendor/postgrest-mcp/src/utils/resetSchemaCache.js';
 import { buildToolContext, setCurrentContext } from '../crud/context.js';
-import { loadCatalog } from './catalog.js';
+import { type Attached, attachmentCollisions } from './attachments.js';
+import { type Catalog, loadCatalog } from './catalog.js';
 import { type CheckResult, checkTransfer } from './check.js';
+import { isEmptyFile, sameFile } from './file-content.js';
 import {
   CORE_FIELD_FIXED,
   ENTITY_COLUMNS,
@@ -50,13 +56,19 @@ import {
   type TransferContext,
   type TransferDoc,
   type TransferFile,
+  assigneeCtype,
   isCoreCtype,
+  isFilterField,
+  isMultiReference,
+  isPolyReference,
+  linkedBy,
   nameIn,
   namedReference,
   omit,
   pick,
   readNamed,
   readTransferFile,
+  recordRefInFile,
 } from './format.js';
 import {
   type Reference,
@@ -66,21 +78,28 @@ import {
   planWrites,
 } from './graph.js';
 import {
+  type KeySpec,
+  keyPrefix,
+  needsSequence,
+  padKey,
+  typeNumberOf,
+} from './keys.js';
+import {
   type PostgrestClient,
   PostgrestError,
   columnList,
   eq,
 } from './postgrest.js';
-import {
-  TYPEID_KEYS,
-  isTypeId,
-  padSampleId,
-  typeIdPrefix,
-} from './sample-id.js';
 
 const INSERT_CHUNK = 100;
+/**
+ * A batch: the records compared with the target in one read, up to this
+ * many rows or bytes of the file (file fields make a record large).
+ */
 const BATCH_ROWS = 2000;
-const BATCH_BYTES = 1_000_000;
+const BATCH_BYTES = 16_000_000;
+/** The most a write request carries; a larger record goes alone. */
+const WRITE_BYTES = 1_000_000;
 const IN_FLIGHT = 4;
 
 type Status = 'created' | 'updated' | 'unchanged';
@@ -116,7 +135,23 @@ export interface ImportResult {
   permission_hierarchy?: InsertCounts;
   roles?: Counts;
   role_permissions?: InsertCounts;
+  entity_attachables?: InsertCounts;
   entities: EntityResult[];
+}
+
+/**
+ * The entries of a link entity `<entity>_links`: the platform keeps the
+ * entity, so the file carries its rows only, {<entity>_id, attached_to}.
+ * An older export carried the entity itself, with host ids: refused.
+ */
+function refuseOldLinkEntries(doc: TransferDoc): void {
+  for (const { entity } of doc.entities) {
+    if (linkedBy(entity.table_name) && Array.isArray(entity.fields)) {
+      throw new Error(
+        `${entity.table_name}: the file carries the definition of a link entity, which the platform keeps itself, so an older CLI exported it. Export it again.`,
+      );
+    }
+  }
 }
 
 export async function importTransfer(
@@ -133,6 +168,7 @@ export async function importTransfer(
     );
   }
   refuseLostRollups(doc);
+  refuseOldLinkEntries(doc);
 
   if (args.check) {
     // A check right after a build meets the same stale cache a write would.
@@ -153,6 +189,9 @@ export async function importTransfer(
   };
 
   const schemaChanged = await importSchema(ctx, doc, outcomes);
+  if (doc.entity_attachables?.length) {
+    result.entity_attachables = await importAttachables(ctx, doc);
+  }
   const cache = schemaCacheRefresher(ctx);
   if (schemaChanged) await cache.refresh();
   ctx.pg.onSchemaMiss = cache.refreshOnce;
@@ -163,23 +202,38 @@ export async function importTransfer(
 
 // ------------------------------------------------------------------ helpers
 
-/** The columns of `wanted` that differ from `current`, or undefined. */
+/**
+ * The columns of `wanted` that differ from `current`, or undefined. `same`
+ * says two values mean one thing although they differ.
+ */
 function changes(
   wanted: Row,
   current: Row,
   columns: readonly string[],
+  same?: (column: string, a: unknown, b: unknown) => boolean,
 ): Row | undefined {
   const out: Row = {};
   for (const column of columns) {
     if (wanted[column] === undefined) continue;
     // A column the target does not have (an older platform) is left alone.
     if (!(column in current)) continue;
-    if (!Bun.deepEquals(wanted[column], current[column])) {
-      out[column] = wanted[column];
-    }
+    if (Bun.deepEquals(wanted[column], current[column])) continue;
+    if (same?.(column, wanted[column], current[column])) continue;
+    out[column] = wanted[column];
   }
   return Object.keys(out).length ? out : undefined;
 }
+
+/**
+ * A reference's or parent's delete mode: '' acts as restrict, and an older
+ * export wrote restrict where the platform now stores ''.
+ */
+const deleteMode = (mode: unknown): unknown =>
+  mode === '' || mode === null ? 'restrict' : mode;
+
+/** The table part of a reference_table `<table>` or `<table>:<field>`. */
+export const referenceTarget = (value: unknown): string =>
+  String(value ?? '').split(':')[0];
 
 /** Bulk inserts, INSERT_CHUNK rows per request; returns the created rows. */
 async function insertRows(
@@ -231,20 +285,6 @@ function withContext<T>(what: string, run: () => Promise<T>): Promise<T> {
       ? new PostgrestError(message, error.status, error.code)
       : new Error(message);
   });
-}
-
-/**
- * The id of the user who imports: granted_by of the grants it inserts.
- * get_userinfo answers {user_id, external_id, email, …}.
- */
-async function importingUserId(pg: PostgrestClient): Promise<number> {
-  const info = await pg.rpc('get_userinfo', {});
-  const user = (Array.isArray(info) ? info[0] : info) as Row | undefined;
-  const id = user?.user_id;
-  if (typeof id !== 'number') {
-    throw new Error('get_userinfo returned no user_id');
-  }
-  return id;
 }
 
 // ------------------------------------------------------------------ module
@@ -427,7 +467,7 @@ async function importModule(
     return id;
   };
 
-  // 5. Grants: missing ones are inserted, granted by the user who imports.
+  // 5. Grants: missing ones are inserted. The platform records granted_by.
   const grantRows = fileGrants.map((g) => ({
     role_id: roleId(g.role_slug, `grant of ${g.permission_name}`),
     permission_name: g.permission_name,
@@ -445,16 +485,9 @@ async function importModule(
   const newGrants = grantRows.filter(
     (g) => !targetGrants.has(`${g.role_id}\n${g.permission_name}`),
   );
-  if (newGrants.length) {
-    const grantedBy = await importingUserId(pg);
-    await withContext('creating role_permissions', () =>
-      insertRows(
-        pg,
-        'role_permissions',
-        newGrants.map((g) => ({ ...g, granted_by: grantedBy })),
-      ),
-    );
-  }
+  await withContext('creating role_permissions', () =>
+    insertRows(pg, 'role_permissions', newGrants),
+  );
 
   // 6. The module's permission and default-role columns.
   const deferred: Row = pick(file, MODULE_PERMISSION_COLUMNS);
@@ -533,7 +566,10 @@ async function importSchema(
   outcomes: Map<string, EntityResult>,
 ): Promise<boolean> {
   const { pg } = ctx;
-  const names = doc.entities.map((e) => e.entity.table_name);
+  // A link entity is the platform's, made with its attachable entity.
+  const names = doc.entities
+    .map((e) => e.entity.table_name)
+    .filter((n) => !linkedBy(n));
   const targetEntities = indexBy(
     await pg.readIn('entities', 'table_name', names, { key: 'table_name' }),
     'table_name',
@@ -610,11 +646,15 @@ async function importSchema(
     changed = true;
   }
 
-  // 2. Fields. The platform creates the core fields with the entity, so
-  //    they are only ever patched, and never in their fixed columns. A rollup
-  //    goes last, new or changed, its whole patch with it (the platform checks
-  //    the format and the definition together), as in ensure_entities: saving
-  //    one needs its link and value fields, and computed_fields may read it.
+  // 2. Fields, in the order of ensure_entities: plain, rollups, filters,
+  //    multi-references, then the filters of references. The platform
+  //    creates the core fields with the entity, so they are only ever
+  //    patched, and never in their fixed columns. A rollup goes last of the
+  //    columns, new or changed, its whole patch with it (the platform checks
+  //    the format and the definition together): saving one needs its link and
+  //    value fields, and computed_fields may read it. A filter's rule and a
+  //    multi-reference's junction name fields as well. A reference is created
+  //    with its table only: the field its filter names may come later.
   const targetFields = indexBy(
     await pg.readIn('fields', 'table_name', [...withSchema], {
       key: 'id',
@@ -624,6 +664,11 @@ async function importSchema(
     'field_name',
   );
   const insertable = FIELD_COLUMNS.filter((c) => !FIELD_READ_ONLY.includes(c));
+  /** The fields patchField updated: table 
+ field_name. */
+  const patched = new Set<string>();
+  const sameField = (column: string, a: unknown, b: unknown): boolean =>
+    column === 'reference_delete_mode' && deleteMode(a) === deleteMode(b);
   const patchField = async (
     table: string,
     f: Row,
@@ -632,18 +677,31 @@ async function importSchema(
   ): Promise<void> => {
     const fixed = [
       'field_name',
-      ...FIELD_READ_ONLY,
+      // Its entity part is fixed (90289), its filter part waits for the last
+      // pass, and a multi-reference's is fixed whole.
+      'reference_table',
       ...FIELD_CREATE_ONLY,
       ...(isCoreCtype(f.ctype) || isCoreCtype(current.ctype)
         ? CORE_FIELD_FIXED
         : []),
     ];
-    const change = changes(
-      f,
-      current,
-      FIELD_COLUMNS.filter((c) => !fixed.includes(c)),
-    );
-    if (change) {
+    const change =
+      changes(
+        f,
+        current,
+        FIELD_COLUMNS.filter((c) => !fixed.includes(c) && c !== 'ctype'),
+        sameField,
+      ) ?? {};
+    // The one marker a client writes: assignee, set or cleared.
+    if (
+      f.ctype !== undefined &&
+      assigneeCtype(f.ctype) &&
+      assigneeCtype(current.ctype) &&
+      (f.ctype || '') !== (current.ctype || '')
+    ) {
+      change.ctype = f.ctype || '';
+    }
+    if (Object.keys(change).length) {
       await withContext(`updating field ${table}.${f.field_name}`, () =>
         patch(
           pg,
@@ -653,55 +711,122 @@ async function importSchema(
         ),
       );
       counts.updated++;
+      patched.add(`${table}\n${f.field_name}`);
       changed = true;
     } else {
       counts.unchanged++;
     }
   };
+  /** A new field's row: its table only in reference_table, empty definitions left out. */
+  const newField = (table: string, f: Row): Row => {
+    const row: Row = { table_name: table, ...pick(f, insertable) };
+    // `rollup: {}` and `filter: {}` are the columns' defaults, and a target
+    // on an older platform has no such column to send them to.
+    for (const column of ['rollup', 'filter']) {
+      const value = row[column];
+      if (!value || !Object.keys(value as object).length) delete row[column];
+    }
+    if (f.format === 'reference' || f.format === 'parent') {
+      row.reference_table = referenceTarget(f.reference_table);
+    }
+    if (assigneeCtype(f.ctype) && f.ctype) row.ctype = f.ctype;
+    return row;
+  };
+  const createFields = async (what: string, rows: Row[]): Promise<void> => {
+    if (!rows.length) return;
+    await withContext(`creating ${what}`, () => insertRows(pg, 'fields', rows));
+    changed = true;
+  };
 
-  const newFields: Row[] = [];
+  const plain: Row[] = [];
+  const filters: Row[] = [];
+  const multi: Row[] = [];
+  const later: Array<{
+    table: string;
+    field: Row;
+    current?: Row;
+    counts: Counts;
+  }> = [];
   const rollups: Array<RollupField & { current?: Row; counts: Counts }> = [];
+  const references: Array<{
+    table: string;
+    field: Row;
+    current?: Row;
+    counts: Counts;
+  }> = [];
   for (const e of entities) {
     const counts: Counts = { created: 0, updated: 0, unchanged: 0 };
     (outcomes.get(e.table_name) as EntityResult).fields = counts;
     for (const f of e.fields) {
       const current = targetFields.get(`${e.table_name}\n${f.field_name}`);
+      if (
+        (f.format === 'reference' || f.format === 'parent') &&
+        (current || !isCoreCtype(f.ctype))
+      ) {
+        references.push({ table: e.table_name, field: f, current, counts });
+      }
       if (!current && isCoreCtype(f.ctype)) continue;
       if (hasRollup(f)) {
         rollups.push({ table: e.table_name, field: f, current, counts });
+      } else if (isFilterField(f) || isMultiReference(f)) {
+        later.push({ table: e.table_name, field: f, current, counts });
+        if (!current) {
+          (isFilterField(f) ? filters : multi).push(newField(e.table_name, f));
+          counts.created++;
+        }
       } else if (current) {
         await patchField(e.table_name, f, current, counts);
       } else {
-        // `rollup: {}` is the column's default, and a target on an older
-        // platform has no such column to send it to.
-        newFields.push({
-          table_name: e.table_name,
-          ...omit(pick(f, insertable), ['rollup']),
-        });
+        plain.push(newField(e.table_name, f));
         counts.created++;
       }
     }
   }
-  if (newFields.length) {
-    await withContext('creating fields', () =>
-      insertRows(pg, 'fields', newFields),
-    );
-    changed = true;
-  }
+  await createFields('fields', plain);
   for (const { table, field, current, counts } of orderRollups(rollups)) {
     if (current) {
       await patchField(table, field, current, counts);
       continue;
     }
-    await withContext(
-      `creating rollup field ${table}.${field.field_name}`,
-      () =>
-        insertRows(pg, 'fields', [
-          { table_name: table, ...pick(field, insertable) },
-        ]),
-    );
+    await createFields(`rollup field ${table}.${field.field_name}`, [
+      { table_name: table, ...pick(field, insertable) },
+    ]);
     counts.created++;
+  }
+  await createFields('filter fields', filters);
+  await createFields('multi-reference fields', multi);
+  for (const { table, field, current, counts } of later) {
+    if (current) await patchField(table, field, current, counts);
+  }
+
+  // The filter part of reference_table: written once every field it may name
+  // exists. The table part cannot change (90289): a file that changes it is
+  // refused before anything is sent.
+  for (const { table, field, current, counts } of references) {
+    const wanted = String(field.reference_table ?? '');
+    const stored = String(
+      current?.reference_table ?? referenceTarget(field.reference_table),
+    );
+    if (wanted === stored || field.reference_table === undefined) continue;
+    if (referenceTarget(wanted) !== referenceTarget(stored)) {
+      throw new Error(
+        `field ${table}.${field.field_name} points at ${referenceTarget(stored)} on the target and at ${referenceTarget(wanted)} in the file; the table of a reference is fixed once created (90289): delete the field and create it anew`,
+      );
+    }
+    await withContext(`updating field ${table}.${field.field_name}`, () =>
+      patch(
+        pg,
+        'fields',
+        [eq('table_name', table), eq('field_name', field.field_name)],
+        { reference_table: wanted },
+      ),
+    );
     changed = true;
+    // A field patched for its filter alone was counted unchanged.
+    if (current && !patched.has(`${table}\n${field.field_name}`)) {
+      counts.unchanged--;
+      counts.updated++;
+    }
   }
 
   // 3. The entity columns that name fields.
@@ -722,6 +847,43 @@ async function importSchema(
     changed = true;
   }
   return changed;
+}
+
+/**
+ * The pairs of entity_attachables the target lacks, inserted once both
+ * entities exist and before any record: a record attached to a target that has
+ * not switched its entity on is refused (91019). A pair is never removed.
+ */
+async function importAttachables(
+  ctx: TransferContext,
+  doc: TransferDoc,
+): Promise<InsertCounts> {
+  const { pg } = ctx;
+  const pairs = doc.entity_attachables ?? [];
+  const current = indexBy(
+    await pg.readIn(
+      'entity_attachables',
+      'attachable',
+      pairs.map((p) => p.attachable),
+      { key: 'id', unique: false },
+    ),
+    'target',
+    'attachable',
+  );
+  const missing = [
+    ...new Map(
+      pairs
+        .filter((p) => !current.has(`${p.target}\n${p.attachable}`))
+        .map((p) => [
+          `${p.target}\n${p.attachable}`,
+          { target: p.target, attachable: p.attachable },
+        ]),
+    ).values(),
+  ];
+  await withContext('creating entity_attachables rows', () =>
+    insertRows(pg, 'entity_attachables', missing),
+  );
+  return { created: missing.length, unchanged: pairs.length - missing.length };
 }
 
 /**
@@ -759,14 +921,16 @@ interface TableState {
   index: number;
   count: number;
   idColumn: string;
-  idPrefix: string;
+  key: KeySpec;
   /**
    * Target catalog: field name → field. For an is_a or has_a entity it holds
    * the fields of its bases too, as a record of it shows them.
    */
   catalog: Map<string, Row>;
-  /** Audit, computed and rollup columns: the platform sets them. */
+  /** Audit, computed, rollup, filter and multi-reference columns: the platform sets them. */
   skip: Set<string>;
+  /** created_at: written on insert, never compared (an update keeps it). */
+  insertOnly: Set<string>;
   /**
    * Set for an entity based on another. The platform refuses an upsert on one
    * (42P10), so its new records are inserted and its changed ones patched.
@@ -787,12 +951,23 @@ interface TableState {
   /** The written columns that reference a user, a role or a module. */
   namedColumns: string[];
   /**
-   * The key and the references that hold a TypeID: a sample id in one of
-   * them (`cand_sr1`) is padded to its TypeID (sample-id.ts).
+   * The key and the references that hold a Typed Id: a sample id in one of
+   * them (`cand_sr1`) is padded to its Typed Id (sample-id.ts).
    */
-  typeidColumns: string[];
+  padColumns: string[];
   result: NonNullable<EntityResult['records']>;
-  maxWritten?: number;
+  /** Whether a record was written, and the highest number among its keys. */
+  wrote?: boolean;
+  maxNumber?: bigint;
+  /** The written record references (`<table>:<key>`, such as attached_to). */
+  polyColumns: string[];
+  /** The file fields: compared by their bytes' sha256 and metadata. */
+  fileColumns: Set<string>;
+  /**
+   * Set for the rows of a link entity `<entity>_links`: {<entity>_id,
+   * attached_to}, no id. The missing ones are inserted, none is changed.
+   */
+  link?: { column: string };
 }
 
 const INSTANT =
@@ -873,8 +1048,31 @@ async function importRecords(
   if (!entries.length) return;
   const tables = entries.map((e) => e.table);
 
-  // The target's catalog, after the schema step.
-  const catalog = await loadCatalog(pg, tables);
+  // Which tables each attachable entity of the file may attach to: its
+  // records' references name records of them.
+  const attachables = tables.filter((t) => !linkedBy(t));
+  const pairs = [
+    ...(file.doc.entity_attachables ?? []),
+    ...(await pg.readIn('entity_attachables', 'attachable', attachables, {
+      key: 'id',
+      unique: false,
+    })),
+  ];
+  const targetsOf = new Map<string, Set<string>>();
+  for (const p of pairs) {
+    const set = targetsOf.get(String(p.attachable)) ?? new Set<string>();
+    set.add(String(p.target));
+    targetsOf.set(String(p.attachable), set);
+  }
+
+  // The target's catalog, after the schema step; with the keys of every
+  // table a record reference may name.
+  const catalog = await loadCatalog(
+    pg,
+    tables,
+    new Map(),
+    [...targetsOf.values()].flatMap((t) => [...t]),
+  );
   // Every rollup on the target, not just the file's: the parent may not be in it.
   const aggregated = new Set(
     (
@@ -903,15 +1101,27 @@ async function importRecords(
       index,
       count: file.recordCount(index),
       idColumn: info.idColumn,
-      idPrefix: info.idPrefix,
+      key: info.key,
       catalog: info.fields,
       skip: info.skip,
+      insertOnly: info.insertOnly,
       based,
       own: info.own,
       subtypes: info.subtypes,
       aggregated: aggregated.has(table),
       namedColumns: [],
-      typeidColumns: [],
+      padColumns: [],
+      fileColumns: new Set(
+        [...info.fields.values()]
+          .filter((f) => f.format === 'file')
+          .map((f) => f.field_name as string),
+      ),
+      polyColumns: [...info.fields.values()]
+        .filter(
+          (f) => isPolyReference(f) && !info.skip.has(f.field_name as string),
+        )
+        .map((f) => f.field_name as string),
+      link: linkedBy(table) ? { column: `${linkedBy(table)}_id` } : undefined,
       result,
     });
     for (const [name, f] of info.fields) {
@@ -940,6 +1150,29 @@ async function importRecords(
         format: 'parent',
       });
     }
+    // A record is attached when it is inserted, and never moves (91025): the
+    // records it may name are written first.
+    for (const target of targetsOf.get(table) ?? []) {
+      references.push({
+        table,
+        column: 'attached_to',
+        target,
+        format: 'parent',
+      });
+    }
+    // Links name records of any table: they go last.
+    if (linkedBy(table)) {
+      for (const other of tables) {
+        if (other !== table && !linkedBy(other)) {
+          references.push({
+            table,
+            column: 'attached_to',
+            target: other,
+            format: 'parent',
+          });
+        }
+      }
+    }
   }
   // A reference to a base may name a record of an is_a entity based on it,
   // so those of the file are written first as well.
@@ -956,12 +1189,12 @@ async function importRecords(
     }
   }
 
-  // Which columns hold a TypeID: the key of an entity keyed by one, and the
+  // Which columns hold a Typed Id: the key of an entity keyed by one, and the
   // references to one, in the file or already on the target.
   const typeidKey = (table: string): boolean =>
-    TYPEID_KEYS.has(catalog.keys.get(table)?.idType ?? '');
+    catalog.keys.get(table)?.kind === 'typeid';
   for (const state of states.values()) {
-    state.typeidColumns = [
+    state.padColumns = [
       ...new Set([
         ...(typeidKey(state.table) ? [state.idColumn] : []),
         ...references
@@ -972,7 +1205,14 @@ async function importRecords(
   }
 
   const plan = planWrites(tables, references);
-  const writer = new RecordWriter(ctx, file, outcomes, new Set(tables));
+  const writer = new RecordWriter(
+    ctx,
+    file,
+    outcomes,
+    new Set(tables),
+    catalog,
+  );
+  await writer.refuseCollisions(states.values());
   for (const step of plan.steps) {
     const state = states.get(step.table) as TableState;
     const relink = await withContext(`records of ${step.table}`, () =>
@@ -1000,6 +1240,8 @@ async function importRecords(
 class RecordWriter {
   /** Per table of NAMED_REFERENCES, the target's ids by key. */
   private readonly ids = new Map<string, Promise<Map<string, unknown>>>();
+  /** The size of each record's line in the file, for the write requests. */
+  private readonly bytes = new WeakMap<Row, number>();
   private probe?: Promise<unknown>;
 
   constructor(
@@ -1008,6 +1250,7 @@ class RecordWriter {
     private readonly outcomes: Map<string, EntityResult>,
     /** The tables the file carries records of. */
     private readonly withRecords: ReadonlySet<string>,
+    private readonly catalog: Catalog,
   ) {}
 
   /**
@@ -1017,10 +1260,11 @@ class RecordWriter {
    */
   private isSubtypeRecord(state: TableState, row: Row): boolean {
     if (!state.subtypes.size) return false;
-    const id = padSampleId(row[state.idColumn]);
-    if (!isTypeId(id)) return false;
-    const prefix = typeIdPrefix(id);
-    if (prefix === state.idPrefix) return false;
+    const prefix = keyPrefix(
+      state.key.kind,
+      padKey(state.key.kind, row[state.idColumn]),
+    );
+    if (prefix === undefined || prefix === state.key.prefix) return false;
     const subtype = state.subtypes.get(prefix);
     if (!subtype) return false;
     if (!this.withRecords.has(subtype)) {
@@ -1038,6 +1282,8 @@ class RecordWriter {
     wanted: unknown,
     stored: unknown,
   ): boolean {
+    if (state.insertOnly.has(column)) return false;
+    if (state.fileColumns.has(column)) return !sameFile(wanted, stored);
     if (Bun.deepEquals(wanted, stored)) return false;
     return !(
       state.catalog.get(column)?.format === 'date-time' &&
@@ -1069,13 +1315,16 @@ class RecordWriter {
     let bytes = 0;
     const flush = async () => {
       const rows = batch;
+      const large = bytes > BATCH_BYTES;
       batch = [];
       bytes = 0;
-      if (rows.length) {
-        await flight.add(() =>
-          this.writeBatch(state, rows, columns as string[], count, self),
-        );
-      }
+      if (!rows.length) return;
+      // A batch beyond the budget holds a large record: it runs alone.
+      if (large) await flight.settle();
+      await flight.add(() =>
+        this.writeBatch(state, rows, columns as string[], count, self),
+      );
+      if (large) await flight.settle();
     };
 
     try {
@@ -1091,6 +1340,7 @@ class RecordWriter {
         columns ??= (state.columns as string[]).filter(
           (c) => pass === 2 || !deferred.includes(c),
         );
+        this.bytes.set(row, line.bytes);
         batch.push(row);
         bytes += line.bytes;
         if (batch.length >= BATCH_ROWS || bytes >= BATCH_BYTES) await flush();
@@ -1108,11 +1358,15 @@ class RecordWriter {
       }
     }
 
-    if (pass === 1 && state.maxWritten !== undefined) {
+    if (pass === 1 && state.wrote && needsSequence(state.key)) {
       const next = await this.fixSequence(state.table);
-      if (typeof next === 'number' && next <= state.maxWritten) {
+      if (
+        typeof next === 'number' &&
+        state.maxNumber !== undefined &&
+        BigInt(next) <= state.maxNumber
+      ) {
         throw new Error(
-          `fix_id_sequence left the id sequence at ${next}, not past the highest id written, ${state.maxWritten}`,
+          `fix_id_sequence left the counter at ${next}, not past the highest number written, ${state.maxNumber}`,
         );
       }
       (this.outcomes.get(state.table) as EntityResult).sequence_next = next;
@@ -1121,12 +1375,61 @@ class RecordWriter {
   }
 
   /**
-   * Check the record against the target's columns; map the references to
-   * users, roles and modules to the target's ids.
+   * Stop before anything is written when the target holds a key of the
+   * file's attached records attached to another record: the upsert would
+   * overwrite that record (attachmentCollisions). Only keys a counter hands
+   * out collide; a Typed Id names one record on every host.
    */
-  private async prepare(state: TableState, row: Row): Promise<Row> {
-    if (!state.columns) {
-      const keys = Object.keys(row);
+  async refuseCollisions(states: Iterable<TableState>): Promise<void> {
+    const found: string[] = [];
+    for (const state of states) {
+      if (
+        state.link ||
+        !state.polyColumns.includes('attached_to') ||
+        (state.key.kind !== 'number' && state.key.kind !== 'typenumber')
+      ) {
+        continue;
+      }
+      const records: Attached[] = [];
+      for await (const line of this.file.records(state.index)) {
+        if (!('attached_to' in line.row)) break;
+        const row = await this.prepare(state, line.row);
+        records.push({
+          id: row[state.idColumn],
+          attachedTo: String(row.attached_to ?? ''),
+          written:
+            typeof line.row.attached_to === 'string'
+              ? line.row.attached_to
+              : JSON.stringify(line.row.attached_to),
+        });
+      }
+      for (const message of await attachmentCollisions(
+        this.ctx.pg,
+        state.table,
+        state.idColumn,
+        records,
+      )) {
+        found.push(`${state.table}: ${message}`);
+      }
+    }
+    if (found.length) {
+      const more = found.length > 10 ? `\n… and ${found.length - 10} more` : '';
+      throw new Error(
+        `the target already holds records under keys of the file's attached records, attached to other records; the import would overwrite them, so nothing was written:\n${found.slice(0, 10).join('\n')}${more}`,
+      );
+    }
+  }
+
+  /** The columns a table's records write, from its first record. */
+  private planColumns(state: TableState, row: Row): void {
+    const keys = Object.keys(row);
+    if (state.link) {
+      const { column } = state.link;
+      if (!keys.includes(column) || !keys.includes('attached_to')) {
+        throw new Error(`the links carry no ${column} or no attached_to`);
+      }
+      state.columns = [column, 'attached_to'];
+    } else {
       if (!keys.includes(state.idColumn)) {
         throw new Error(
           `the records carry no ${state.idColumn}, the target's id column`,
@@ -1145,26 +1448,70 @@ class RecordWriter {
           k === state.idColumn ||
           (!state.skip.has(k) && (state.based !== 'has_a' || state.own.has(k))),
       );
-      state.namedColumns = state.columns.filter((c) =>
-        namedReference(state.catalog.get(c)?.reference_table),
-      );
-      const written = state.columns;
-      state.typeidColumns = state.typeidColumns.filter((c) =>
-        written.includes(c),
+    }
+    const written = state.columns;
+    state.namedColumns = written.filter((c) =>
+      namedReference(state.catalog.get(c)?.reference_table),
+    );
+    state.padColumns = state.padColumns.filter((c) => written.includes(c));
+    state.polyColumns = state.polyColumns.filter((c) => written.includes(c));
+  }
+
+  /**
+   * A record reference as the target writes it: a user, a role or a module
+   * by the target's id for its name, any other key padded where it is a
+   * sample id of a Typed Id table. '' (attached to nothing) stays.
+   */
+  private async recordRef(value: unknown, column: string): Promise<unknown> {
+    if (value === '' || value === null) return value;
+    const ref = recordRefInFile(value);
+    if (!ref) {
+      throw new Error(
+        `${column}: ${JSON.stringify(value)} is not a record reference <table>:<key>`,
       );
     }
-    for (const column of state.columns) {
+    if ('name' in ref) {
+      const named = NAMED_REFERENCES[ref.table];
+      const id = (await this.idsOf(ref.table)).get(ref.name);
+      if (id === undefined) {
+        throw new Error(
+          `${column}: no ${named.noun} with ${named.key} ${JSON.stringify(ref.name)} on the target`,
+        );
+      }
+      return `${ref.table}:${id}`;
+    }
+    const kind = this.catalog.keys.get(ref.table)?.kind ?? 'number';
+    return `${ref.table}:${padKey(kind, ref.key)}`;
+  }
+
+  /**
+   * Check the record against the target's columns; map the references to
+   * users, roles and modules to the target's ids.
+   */
+  private async prepare(state: TableState, row: Row): Promise<Row> {
+    if (!state.columns) this.planColumns(state, row);
+    const columns = state.columns as string[];
+    for (const column of columns) {
       if (!(column in row)) {
         throw new Error(
           `record ${JSON.stringify(row[state.idColumn])} has no ${column}`,
         );
       }
     }
-    if (!state.namedColumns.length && !state.typeidColumns.length) return row;
+    if (
+      !state.namedColumns.length &&
+      !state.padColumns.length &&
+      !state.polyColumns.length
+    ) {
+      return row;
+    }
 
     const mapped = { ...row };
-    for (const column of state.typeidColumns) {
-      mapped[column] = padSampleId(row[column]);
+    for (const column of state.padColumns) {
+      mapped[column] = padKey('typeid', row[column]);
+    }
+    for (const column of state.polyColumns) {
+      mapped[column] = await this.recordRef(row[column], column);
     }
 
     for (const column of state.namedColumns) {
@@ -1223,6 +1570,10 @@ class RecordWriter {
     count: 'first' | 'second',
     self: SelfReferences | undefined,
   ): Promise<void> {
+    if (state.link) {
+      await this.writeLinks(state, rows, state.link.column);
+      return;
+    }
     const { pg } = this.ctx;
     const { table, idColumn } = state;
     const ids = rows.map((r) => r[idColumn]);
@@ -1263,7 +1614,11 @@ class RecordWriter {
       state.result.rewritten = (state.result.rewritten ?? 0) + changed.length;
     }
 
-    let writing = changed;
+    // A file the target already stores is sent back as it stores it: the
+    // platform keeps the bytes, and the content is not sent again.
+    let writing = state.fileColumns.size
+      ? changed.map((row) => this.keepFiles(state, row, current))
+      : changed;
     if (self) {
       // A parent later in the file may already be on the target.
       const batchHigh = self.observe(rows);
@@ -1278,7 +1633,7 @@ class RecordWriter {
         ).map((r) => String(r[idColumn])),
       );
       writing = self.split(
-        changed,
+        writing,
         batchHigh,
         (id) => current.has(String(id)) || found.has(String(id)),
       );
@@ -1287,6 +1642,59 @@ class RecordWriter {
     const done = state.result.written + state.result.unchanged;
     this.ctx.progress(
       `${table}: ${Math.min(done, state.count)}/${state.count} records`,
+    );
+  }
+
+  /**
+   * Insert the links the target lacks. A link is a pair with no id of its
+   * own in the file; the platform refuses a change of one (91026) and writes
+   * the parent links itself, so a file's link that is a parent link on the
+   * target is already there.
+   */
+  private async writeLinks(
+    state: TableState,
+    rows: Row[],
+    column: string,
+  ): Promise<void> {
+    const { pg } = this.ctx;
+    const pair = (r: Row) => `${r[column]}\n${r.attached_to}`;
+    const existing = new Set(
+      (
+        await pg.readIn(
+          state.table,
+          column,
+          rows.map((r) => r[column]),
+          {
+            select: ['id', column, 'attached_to'],
+            key: 'id',
+            unique: false,
+            schemaWait: true,
+          },
+        )
+      ).map(pair),
+    );
+    const missing = new Map<string, Row>();
+    for (const row of rows) {
+      if (!existing.has(pair(row))) {
+        missing.set(pair(row), pick(row, [column, 'attached_to']));
+      }
+    }
+    state.result.written += missing.size;
+    state.result.unchanged += rows.length - missing.size;
+    if (missing.size) {
+      await pg.request(
+        'POST',
+        `/${state.table}?columns=${columnList([column, 'attached_to'])}`,
+        {
+          body: [...missing.values()],
+          prefer: 'return=minimal',
+          retry: 'insert',
+          schemaWait: true,
+        },
+      );
+    }
+    this.ctx.progress(
+      `${state.table}: ${state.result.written + state.result.unchanged}/${state.count} links`,
     );
   }
 
@@ -1301,26 +1709,99 @@ class RecordWriter {
       await this.writeBased(state, rows, columns);
       return;
     }
-    // Before the first record anywhere: a target without a working
-    // fix_id_sequence would keep records behind a stale id sequence.
-    this.probe ??= this.fixSequence(table);
-    await this.probe;
-    await this.ctx.pg.request(
-      'POST',
-      `/${table}?on_conflict=${encodeURIComponent(idColumn)}&columns=${columnList(columns)}`,
-      {
-        body: rows.map((row) => pick(row, columns)),
-        prefer: 'resolution=merge-duplicates,missing=default,return=minimal',
-        schemaWait: true,
-      },
-    );
+    await this.probeSequence(state);
+    for (const part of this.byBytes(rows)) {
+      await this.ctx.pg.request(
+        'POST',
+        `/${table}?on_conflict=${encodeURIComponent(idColumn)}&columns=${columnList(columns)}`,
+        {
+          body: part.map((row) => pick(row, columns)),
+          prefer: 'resolution=merge-duplicates,missing=default,return=minimal',
+          schemaWait: true,
+        },
+      );
+    }
+    this.wrote(state, rows);
+  }
+
+  /** `rows` in groups of at most WRITE_BYTES (a larger record alone). */
+  private byBytes(rows: Row[]): Row[][] {
+    const out: Row[][] = [];
+    let part: Row[] = [];
+    let size = 0;
     for (const row of rows) {
-      const id = row[idColumn];
+      const bytes = this.bytes.get(row) ?? 0;
+      if (part.length && size + bytes > WRITE_BYTES) {
+        out.push(part);
+        part = [];
+        size = 0;
+      }
+      part.push(row);
+      size += bytes;
+    }
+    if (part.length) out.push(part);
+    return out;
+  }
+
+  /**
+   * `row` with each file the target already stores (the same bytes and
+   * metadata) replaced by the target's own value, without content.
+   */
+  private keepFiles(
+    state: TableState,
+    row: Row,
+    current: Map<string, Row>,
+  ): Row {
+    const target = current.get(String(row[state.idColumn]));
+    if (!target) return row;
+    let out = row;
+    for (const column of state.fileColumns) {
       if (
-        typeof id === 'number' &&
-        (state.maxWritten === undefined || id > state.maxWritten)
+        column in row &&
+        !isEmptyFile(row[column]) &&
+        sameFile(row[column], target[column])
       ) {
-        state.maxWritten = id;
+        if (out === row) {
+          out = { ...row };
+          this.bytes.set(out, 0);
+        }
+        out[column] = target[column];
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Before the first record anywhere: a target without a working
+   * fix_id_sequence would keep records behind a stale counter.
+   */
+  private async probeSequence(state: TableState): Promise<void> {
+    if (!needsSequence(state.key)) return;
+    this.probe ??= this.fixSequence(state.table);
+    await this.probe;
+  }
+
+  /** Note the rows written: the highest number among their keys. */
+  private wrote(state: TableState, rows: readonly Row[]): void {
+    if (!rows.length) return;
+    state.wrote = true;
+    for (const row of rows) {
+      const id = row[state.idColumn];
+      const number =
+        state.key.kind === 'number'
+          ? Number.isInteger(id)
+            ? BigInt(id as number)
+            : typeof id === 'string' && /^-?\d+$/.test(id)
+              ? BigInt(id)
+              : undefined
+          : keyPrefix('typenumber', id) === state.key.prefix
+            ? typeNumberOf(id)
+            : undefined;
+      if (
+        number !== undefined &&
+        (state.maxNumber === undefined || number > state.maxNumber)
+      ) {
+        state.maxNumber = number;
       }
     }
   }
@@ -1329,10 +1810,10 @@ class RecordWriter {
    * Write the records of an is_a or has_a entity. The platform refuses an
    * upsert on one (42P10, when the statement is planned), so the new records
    * go in one plain insert and each changed one in a PATCH of its own, with
-   * the columns that differ. The key is a TypeID, so no id sequence is
-   * involved. An is_a record is inserted here, at its own table, with its
-   * bases' fields in the same row; a has_a record attaches to the base record
-   * its id names.
+   * the columns that differ. An is_a record is inserted here, at its own
+   * table, with its bases' fields in the same row; a has_a record attaches to
+   * the base record its id names. An is_a entity of a Typed Number family has
+   * a counter of its own, which fix_id_sequence moves like the root's.
    */
   private async writeBased(
     state: TableState,
@@ -1357,12 +1838,16 @@ class RecordWriter {
     );
     const fresh = rows.filter((r) => !stored.has(String(r[idColumn])));
     if (fresh.length) {
-      await pg.request('POST', `/${table}?columns=${columnList(columns)}`, {
-        body: fresh.map((row) => pick(row, columns)),
-        prefer: 'return=minimal',
-        retry: 'insert',
-        schemaWait: true,
-      });
+      await this.probeSequence(state);
+      for (const part of this.byBytes(fresh)) {
+        await pg.request('POST', `/${table}?columns=${columnList(columns)}`, {
+          body: part.map((row) => pick(row, columns)),
+          prefer: 'return=minimal',
+          retry: 'insert',
+          schemaWait: true,
+        });
+      }
+      this.wrote(state, fresh);
     }
     for (const row of rows) {
       const before = stored.get(String(row[idColumn]));

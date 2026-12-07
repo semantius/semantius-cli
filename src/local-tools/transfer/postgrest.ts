@@ -101,6 +101,17 @@ export function inList(column: string, values: readonly unknown[]): string {
   return `${column}=in.(${values.map((v) => encodeURIComponent(quote(v))).join(',')})`;
 }
 
+/**
+ * `column=like.<table>:*`, the record references into `table`: its name with
+ * LIKE's wildcard `_` escaped, as the platform's dd_ref_like writes it, so a
+ * text_pattern_ops index on the column serves the fixed prefix.
+ */
+export function likePrefix(column: string, table: string): string {
+  // A table name is [a-z0-9_]: `_` is the one character LIKE would read.
+  const pattern = `${table.replaceAll('_', '\\_')}:*`;
+  return `${column}=like.${encodeURIComponent(pattern)}`;
+}
+
 /** A column list for select= / columns=. */
 export function columnList(columns: readonly string[]): string {
   return columns.map((c) => encodeURIComponent(quote(c))).join(',');
@@ -179,6 +190,30 @@ export class PostgrestClient {
     path: string,
     options: RequestOptions = {},
   ): Promise<unknown> {
+    const text = await this.send(method, path, options, (r) => r.text());
+    return text ? JSON.parse(text) : undefined;
+  }
+
+  /**
+   * GET `path` and hand its answer over with the body unread, to be streamed
+   * by the caller: the bytes of a file (get_file_content). The retries and
+   * the request timeout cover the request until its headers arrive; the body
+   * is the caller's to read, under the call's own cancellation.
+   */
+  raw(path: string): Promise<Response> {
+    return this.send('GET', path, { accept: '*/*' }, async (r) => r);
+  }
+
+  /**
+   * The one retry loop of every request: `consume` reads a successful
+   * answer, and a failure while it does is retried like one of the request.
+   */
+  private async send<T>(
+    method: string,
+    path: string,
+    options: RequestOptions & { accept?: string },
+    consume: (response: Response) => Promise<T>,
+  ): Promise<T> {
     const url = `${this.host.postgrestUrl}${path}`;
     const retry = options.retry ?? 'replay';
     const body =
@@ -191,21 +226,27 @@ export class PostgrestClient {
     for (;;) {
       if (this.signal?.aborted) throw cancelled();
       const headers: Record<string, string> = {
-        accept: 'application/json',
+        accept: options.accept ?? 'application/json',
         authorization: `Bearer ${this.currentToken}`,
       };
       if (body !== undefined) headers['content-type'] = 'application/json';
       if (options.prefer) headers.prefer = options.prefer;
-      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(), REQUEST_TIMEOUT_MS);
       const signal = this.signal
-        ? AbortSignal.any([timeout, this.signal])
-        : timeout;
+        ? AbortSignal.any([timeout.signal, this.signal])
+        : timeout.signal;
 
       let status: number;
       let statusText: string;
       let text: string;
       try {
         const response = await fetch(url, { method, headers, body, signal });
+        if (response.ok) {
+          const value = await consume(response);
+          this.onActivity?.();
+          return value;
+        }
         status = response.status;
         statusText = response.statusText;
         text = await response.text();
@@ -219,16 +260,14 @@ export class PostgrestClient {
           await this.backoff(transient++);
           continue;
         }
-        const reason = timeout.aborted
+        const reason = timeout.signal.aborted
           ? `no answer within ${REQUEST_TIMEOUT_MS / 1000} s`
           : (error as Error).message;
         throw new PostgrestError(
           describeFailure({ method, url, error: reason }, this.host),
         );
-      }
-
-      if (status >= 200 && status < 300) {
-        return text ? JSON.parse(text) : undefined;
+      } finally {
+        clearTimeout(timer);
       }
 
       const error = parseErrorBody(text);
@@ -255,6 +294,12 @@ export class PostgrestClient {
           await sleep(Math.min(250 * 2 ** schemaAttempt++, 4000), this.signal);
           continue;
         }
+      }
+      if (status === 413 && !error) {
+        throw new PostgrestError(
+          `${method} ${url}: the host refused a request of ${((body?.length ?? 0) / 1_048_576).toFixed(1)} MB as too large (413)`,
+          status,
+        );
       }
       throw new PostgrestError(
         error
@@ -341,8 +386,22 @@ export class PostgrestClient {
     values: readonly unknown[],
     options: ReadOptions & { unique?: boolean },
   ): Promise<Row[]> {
+    const out: Row[] = [];
+    for await (const rows of this.pagesIn(table, column, values, options)) {
+      out.push(...rows);
+    }
+    return out;
+  }
+
+  /** readIn a page at a time: the rows of each chunk of `values`, paged. */
+  async *pagesIn(
+    table: string,
+    column: string,
+    values: readonly unknown[],
+    options: ReadOptions & { unique?: boolean },
+  ): AsyncGenerator<Row[]> {
     const distinct = [...new Set(values)];
-    if (!distinct.length) return [];
+    if (!distinct.length) return;
     const fixed =
       this.host.postgrestUrl.length +
       table.length +
@@ -351,29 +410,27 @@ export class PostgrestClient {
       column.length +
       200;
     const budget = Math.max(500, URL_BUDGET - fixed);
-    const out: Row[] = [];
+    const chunks: unknown[][] = [];
     let chunk: unknown[] = [];
     let length = 0;
-    const flush = async () => {
-      if (!chunk.length) return;
-      out.push(
-        ...(await this.readAll(table, {
-          ...options,
-          filters: [...(options.filters ?? []), inList(column, chunk)],
-          expected: options.unique === false ? undefined : chunk.length,
-        })),
-      );
-      chunk = [];
-      length = 0;
-    };
     for (const value of distinct) {
       const encoded = encodeURIComponent(quote(value)).length + 1;
-      if (chunk.length && length + encoded > budget) await flush();
+      if (chunk.length && length + encoded > budget) {
+        chunks.push(chunk);
+        chunk = [];
+        length = 0;
+      }
       chunk.push(value);
       length += encoded;
     }
-    await flush();
-    return out;
+    if (chunk.length) chunks.push(chunk);
+    for (const part of chunks) {
+      yield* this.pages(table, {
+        ...options,
+        filters: [...(options.filters ?? []), inList(column, part)],
+        expected: options.unique === false ? undefined : part.length,
+      });
+    }
   }
 
   private backoff(attempt: number): Promise<void> {

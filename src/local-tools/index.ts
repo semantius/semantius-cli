@@ -7,16 +7,19 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { version as VERSION } from '../../package.json' with { type: 'json' };
+import downloadFile from './download-file.js';
 import exportEntities from './export-entities.js';
 import exportModule from './export-module.js';
 import generateModuleSchema from './generate-module-schema.js';
 import getCsvSchema from './get-csvschema.js';
 import importEntities from './import-entities.js';
 import importModule from './import-module.js';
+import listAttachments from './list-attachments.js';
 import type { LocalTool } from './types.js';
+import uploadFile from './upload-file.js';
 
 export const UTILS_INSTRUCTIONS =
-  "Built-in utility tools bundled with the semantius CLI. get_csvschema and generate_module_schema work locally and make no request to a host; export_entities, export_module, import_entities and import_module move entities and modules between hosts through the host's PostgREST (--host picks the host). File paths are resolved relative to the current working directory.";
+  "Built-in utility tools bundled with the semantius CLI. get_csvschema and generate_module_schema work locally and make no request to a host; export_entities, export_module, import_entities and import_module move entities and modules between hosts through the host's PostgREST (--host picks the host), file bytes and attachments included; upload_file, download_file and list_attachments move files between the local disk and the file fields of records, and list what is attached to a record. File paths are resolved relative to the current working directory.";
 
 export const localTools: LocalTool[] = [
   getCsvSchema,
@@ -25,6 +28,9 @@ export const localTools: LocalTool[] = [
   importEntities,
   importModule,
   generateModuleSchema,
+  uploadFile,
+  downloadFile,
+  listAttachments,
 ];
 
 export function createUtilsServer(): McpServer {

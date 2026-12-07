@@ -18,7 +18,11 @@ import { resolveHost } from '../src/host';
 import { setHostsIndexDirForTests } from '../src/hosts-index';
 import { createBuiltinConnection } from '../src/local-tools/connection';
 import { exportEntities } from '../src/local-tools/transfer/export';
-import { ENTITY_CREATE_ONLY } from '../src/local-tools/transfer/format';
+import {
+  ENTITY_CREATE_ONLY,
+  recordRefInFile,
+  recordRefToFile,
+} from '../src/local-tools/transfer/format';
 import {
   SelfReferences,
   orderRollups,
@@ -31,6 +35,10 @@ import {
   typeIdPrefix,
 } from '../src/local-tools/transfer/sample-id';
 import { buildTransferSchema } from '../src/local-tools/transfer/schema';
+import {
+  dispositionName,
+  safeFileName,
+} from '../src/local-tools/files/index';
 import {
   FakePostgrest,
   type Row,
@@ -792,7 +800,7 @@ describe('import', () => {
     expect(target.row('entities', 'contacts')?.label_parent).toBe('account_id');
   });
 
-  test('module, permissions, hierarchy, roles and grants by name; granted by the importing user', async () => {
+  test('module, permissions, hierarchy, roles and grants by name; granted_by left to the platform', async () => {
     const source = fake('source.example.test');
     seedCrm(source);
     const target = emptyTarget({ userId: 77 });
@@ -841,7 +849,12 @@ describe('import', () => {
     });
     const grants = target.rows('role_permissions');
     expect(grants).toHaveLength(2);
-    for (const grant of grants) expect(grant.granted_by).toBe(77);
+    // The platform records granted_by itself, and refuses another user (90109).
+    const sent = target.requests
+      .filter((r) => r.method === 'POST' && r.target === 'role_permissions')
+      .flatMap((r) => [r.body].flat() as Row[]);
+    expect(sent).toHaveLength(2);
+    for (const grant of sent) expect(grant).not.toHaveProperty('granted_by');
   });
 
   test('a re-run writes nothing, with batches larger than the server row cap', async () => {
@@ -1039,7 +1052,9 @@ describe('import', () => {
     for (const write of writes) {
       expect(write.columns).toContain('notes');
       expect(write.columns).not.toContain('score');
-      expect(write.columns).not.toContain('created_at');
+      // created_at is sent: an insert keeps it; updated_at is the platform's.
+      expect(write.columns).toContain('created_at');
+      expect(write.columns).not.toContain('updated_at');
     }
     expect(target.row('accounts', 3)).toMatchObject({
       employees: 30,
@@ -1897,7 +1912,7 @@ describe('import: files and schema', () => {
     seedCrm(source);
     source.update('entities', 'accounts', {
       id_type: 'typeid',
-      id_prefix: 'acct',
+      type_prefix: 'acct',
     });
     const target = emptyTarget();
     const path = join(dir, 'crm.json');
@@ -1929,9 +1944,9 @@ describe('import: files and schema', () => {
     for (const p of patches) {
       expect(p.body as Row).not.toHaveProperty('id_type');
     }
-    // id_prefix stays updatable: a TypeID prefix may be changed later.
+    // type_prefix stays updatable: a Typed Id prefix may be changed later.
     expect(ENTITY_CREATE_ONLY).toContain('id_type');
-    expect(ENTITY_CREATE_ONLY).not.toContain('id_prefix');
+    expect(ENTITY_CREATE_ONLY).not.toContain('type_prefix');
   });
 
   test('id_refentity is sent on create and never patched: changing it is refused with 90241', async () => {
@@ -1939,7 +1954,7 @@ describe('import: files and schema', () => {
     seedCrm(source);
     source.update('entities', 'accounts', {
       id_type: 'typeid',
-      id_prefix: 'acct',
+      type_prefix: 'acct',
     });
     source.update('entities', 'contacts', {
       id_type: 'has_a',
@@ -2537,7 +2552,7 @@ function seedRecruiting(f: FakePostgrest) {
     module_id: module.id,
     label_column: label,
     id_type: 'typeid',
-    id_prefix: prefix,
+    type_prefix: prefix,
   });
   f.insert('entities', [
     typeid('candidates', 'cand', 'candidate_name'),
@@ -2824,7 +2839,7 @@ describe('import: sample ids', () => {
         module_id: module.id,
         label_column: 'department_name',
         id_type: 'typeid',
-        id_prefix: 'dep',
+        type_prefix: 'dep',
       },
     ]);
     target.insert('fields', [
@@ -2944,7 +2959,7 @@ describe('import: check', () => {
       'candidates.candidate_name: is required and empty (1 record: cand_sr2)',
       'candidates.source: "Job board" is not one of its values (referral, job_board); write the value "job_board", not the label (1 record: cand_sr2)',
       'candidates.id: is the id of more than one record (1 record: cand_sr2)',
-      'candidates.id: is not a TypeID',
+      'candidates.id: is not a Typed Id',
       'candidates.id: does not carry the prefix cand of candidates (1 record: jo_sr9)',
       // one cause, one line, both records
       'applications.candidate_id: names cand_sr7, which is no record of candidates in the file or on the target (2 records: appl_sr1, appl_sr2)',
@@ -3029,18 +3044,18 @@ function seedFamily(f: FakePostgrest) {
     entity('business_partners', {
       label_column: 'partner_name',
       id_type: 'typeid',
-      id_prefix: 'bp',
+      type_prefix: 'bp',
     }),
     entity('orders', {
       label_column: 'order_name',
       id_type: 'typeid',
-      id_prefix: 'ord',
+      type_prefix: 'ord',
     }),
   ]);
   f.insert('entities', [
     entity('persons', {
       id_type: 'is_a',
-      id_prefix: 'per',
+      type_prefix: 'per',
       id_refentity: 'business_partners',
     }),
     entity('customers', {
@@ -3568,5 +3583,975 @@ describe('rollup order', () => {
         rollup('a.z', { link_field: '.x', value_field: 'y' }),
       ]),
     ).toEqual(['a.x', 'a.y', 'a.z']);
+  });
+});
+
+// ------------------------------------------------- the 0.5.0 platform
+
+/**
+ * A helpdesk module on `f`: tickets keyed by a Typed Number (TKT, 4 digits),
+ * accounts with a filter field (is_big) and a multi-reference through a
+ * junction (account_tags), a reference that names the filter
+ * (`accounts:is_big`), an assignee field, and the order column.
+ */
+function seedHelpdesk(f: FakePostgrest) {
+  seedUsers(f, { alice: 1, bob: 2 });
+  const [desk] = f.insert('modules', [
+    { module_name: 'Desk', module_slug: 'desk' },
+  ]);
+  f.insert('permissions', [
+    { permission_name: 'desk:read', module_id: desk.id },
+    { permission_name: 'desk:manage', module_id: desk.id },
+  ]);
+  const base = {
+    module_id: desk.id,
+    view_permission: 'desk:read',
+    edit_permission: 'desk:manage',
+  };
+  f.insert('entities', [
+    {
+      ...base,
+      table_name: 'accounts',
+      singular_label: 'Account',
+      label_column: 'account_name',
+    },
+    { ...base, table_name: 'tags', singular_label: 'Tag', label_column: 'tag' },
+    {
+      ...base,
+      table_name: 'account_tags',
+      singular_label: 'Account tag',
+      label_column: '',
+    },
+    {
+      ...base,
+      table_name: 'tickets',
+      singular_label: 'Ticket',
+      label_column: 'subject',
+      id_type: 'typenumber',
+      type_prefix: 'TKT',
+      type_digits: 4,
+      order_column: 'position',
+    },
+  ]);
+  f.insert('fields', [
+    {
+      table_name: 'accounts',
+      field_name: 'employees',
+      format: 'integer',
+      field_order: 2,
+    },
+    {
+      table_name: 'accounts',
+      field_name: 'is_big',
+      title: 'Big',
+      format: 'filter',
+      filter: { filter: { '>': [{ var: 'employees' }, 100] } },
+      field_order: 3,
+    },
+    {
+      table_name: 'account_tags',
+      field_name: 'account_id',
+      format: 'parent',
+      reference_table: 'accounts',
+      reference_delete_mode: 'cascade',
+      field_order: 2,
+    },
+    {
+      table_name: 'account_tags',
+      field_name: 'tag_id',
+      format: 'parent',
+      reference_table: 'tags',
+      reference_delete_mode: 'cascade',
+      field_order: 3,
+    },
+    {
+      table_name: 'accounts',
+      field_name: 'tags',
+      format: 'multi-reference',
+      reference_table: 'account_tags:tag_id',
+      field_order: 4,
+    },
+    {
+      table_name: 'tickets',
+      field_name: 'account_id',
+      format: 'reference',
+      reference_table: 'accounts:is_big',
+      field_order: 2,
+    },
+    {
+      table_name: 'tickets',
+      field_name: 'agent_id',
+      format: 'reference',
+      reference_table: 'users',
+      ctype: 'assignee',
+      field_order: 3,
+    },
+  ]);
+  f.insert('accounts', [
+    { id: 1, account_name: 'Acme', employees: 500 },
+    { id: 2, account_name: 'Tiny', employees: 3 },
+  ]);
+  f.insert('tags', [{ id: 1, tag: 'vip' }]);
+  f.insert('account_tags', [{ id: 1, account_id: 1, tag_id: 1 }]);
+  f.insert('tickets', [
+    { subject: 'Printer', account_id: 1, agent_id: 1 },
+    { subject: 'Login', account_id: 2, agent_id: null },
+  ]);
+}
+
+describe('the 0.5.0 platform', () => {
+  test('a Typed Number table, a filter, a multi-reference and a filtered reference make the round trip', async () => {
+    const source = fake('source.example.test');
+    seedHelpdesk(source);
+    expect(source.rows('tickets').map((t) => t.id)).toEqual([
+      'TKT-0001',
+      'TKT-0002',
+    ]);
+    const path = join(dir, 'desk.json');
+    await call(source, 'export_module', { name: 'Desk', path });
+
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const entry = (t: string) =>
+      doc.entities.find((e: any) => e.entity.table_name === t);
+    // The definitions travel; a filter and a multi-reference have no value.
+    expect(entry('accounts').entity.fields.map((f: Row) => f.field_name)).toEqual(
+      expect.arrayContaining(['is_big', 'tags']),
+    );
+    expect(Object.keys(entry('accounts').records[0])).not.toContain('is_big');
+    expect(Object.keys(entry('accounts').records[0])).not.toContain('tags');
+    // The reference keeps its filter; the order column its values.
+    expect(
+      entry('tickets').entity.fields.find((f: Row) => f.field_name === 'account_id')
+        .reference_table,
+    ).toBe('accounts:is_big');
+    expect(entry('tickets').records.map((r: Row) => r.position)).toEqual([10, 20]);
+    expect(entry('tickets').entity.type_prefix).toBe('TKT');
+
+    const target = emptyTarget();
+    expect((await call(target, 'import_entities', { path, check: true })).check).toBe(
+      'passed',
+    );
+    await call(target, 'import_module', { path });
+    expect(target.rows('tickets').map((t) => [t.id, t.position])).toEqual([
+      ['TKT-0001', 10],
+      ['TKT-0002', 20],
+    ]);
+    expect(target.row('fields', 'tickets.account_id')?.reference_table).toBe(
+      'accounts:is_big',
+    );
+    expect(target.row('fields', 'tickets.agent_id')?.ctype).toBe('assignee');
+    // The counter was moved past the imported keys.
+    target.insert('tickets', [{ subject: 'New', account_id: 1 }]);
+    expect(target.rows('tickets').map((t) => t.id)).toContain('TKT-0003');
+
+    // Fields in the platform's order: plain, then filters, then
+    // multi-references, then the filter of a reference, once is_big exists.
+    const fieldWrites = target.requests.filter(
+      (r) => r.method !== 'GET' && r.target === 'fields',
+    );
+    const at = (pred: (r: Row) => boolean) =>
+      fieldWrites.findIndex((w) => [w.body].flat().some((b) => pred(b as Row)));
+    const created = (name: string) =>
+      at((b) => b.field_name === name && b.table_name !== undefined);
+    expect(created('employees')).toBeLessThan(created('is_big'));
+    expect(created('is_big')).toBeLessThan(created('tags'));
+    expect(created('tags')).toBeLessThan(
+      at((b) => b.reference_table === 'accounts:is_big'),
+    );
+    const ticketAccount = fieldWrites
+      .flatMap((w) => [w.body].flat() as Row[])
+      .find((b) => b.field_name === 'account_id' && b.table_name === 'tickets');
+    expect(ticketAccount?.reference_table).toBe('accounts');
+
+    // A re-import writes nothing.
+    const from = target.requests.length;
+    await call(target, 'import_module', { path });
+    expect(target.writesSince(from)).toEqual([]);
+  });
+
+  test('the check knows Typed Number keys: form, prefix and digits', async () => {
+    const source = fake('source.example.test');
+    seedHelpdesk(source);
+    const target = emptyTarget();
+    const path = join(dir, 'desk.json');
+    await call(source, 'export_module', { name: 'Desk', path });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const tickets = doc.entities.find((e: any) => e.entity.table_name === 'tickets');
+    const record = tickets.records[0];
+    tickets.records = [
+      { ...record, id: 'TKT-0001' },
+      { ...record, id: 'tkt-0002' },
+      { ...record, id: 'TKT-12' },
+      { ...record, id: 'TKT-x' },
+    ];
+    await writeFile(path, JSON.stringify(doc));
+    const text = await callError(target, 'import_entities', { path, check: true });
+    expect(text).toContain('tickets.id: does not carry the prefix TKT of tickets (1 record: tkt-0002)');
+    expect(text).toContain('tickets.id: is written TKT-0012 at the 4 digits of tickets (1 record: TKT-12)');
+    expect(text).toContain('tickets.id: is not a Typed Number');
+  });
+
+  test('a file written before 0.5.0: id_prefix is read as type_prefix', async () => {
+    const source = fake('source.example.test');
+    seedFamily(source);
+    const path = join(dir, 'family.json');
+    await call(source, 'export_entities', {
+      names: 'business_partners,persons,customers',
+      path,
+      exclude_data: true,
+    });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    for (const e of doc.entities) {
+      e.entity.id_prefix = e.entity.type_prefix;
+      delete e.entity.type_prefix;
+    }
+    await writeFile(path, JSON.stringify(doc));
+    const target = emptyTarget();
+    target.insert('modules', [
+      { module_name: 'Partners', module_slug: 'partners' },
+    ]);
+    await call(target, 'import_entities', { path });
+    expect(target.row('entities', 'persons')?.type_prefix).toBe('per');
+    expect(target.row('entities', 'persons')).not.toHaveProperty('id_prefix');
+  });
+
+  test('an export leaves created_by and updated_by out of the records, created_at travels', async () => {
+    const source = fake('source.example.test');
+    seedCrm(source);
+    source.insert('fields', [
+      {
+        table_name: 'accounts',
+        field_name: 'created_by',
+        format: 'reference',
+        reference_table: 'users',
+        ctype: 'audit',
+        field_order: 999998,
+      },
+    ]);
+    // A creator this user cannot read: the export no longer looks it up.
+    source.setStored('accounts', 1, { created_by: 99 });
+    const path = join(dir, 'crm.json');
+    await call(source, 'export_module', { name: 'CRM', path });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const accounts = doc.entities.find((e: any) => e.entity.table_name === 'accounts');
+    expect(Object.keys(accounts.records[0])).not.toContain('created_by');
+    expect(Object.keys(accounts.records[0])).toContain('created_at');
+
+    const target = emptyTarget();
+    await call(target, 'import_module', { path });
+    expect(target.row('accounts', 1)?.created_at).toBe(
+      source.row('accounts', 1)?.created_at,
+    );
+  });
+
+  test('a delete mode of "" and of restrict are one thing', async () => {
+    const source = fake('source.example.test');
+    seedCrm(source);
+    const path = join(dir, 'crm.json');
+    await call(source, 'export_module', { name: 'CRM', path });
+    const target = emptyTarget();
+    await call(target, 'import_module', { path });
+    // An older export wrote restrict where the platform stores ''.
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    for (const e of doc.entities) {
+      for (const f of e.entity.fields) {
+        if (f.format === 'reference' && f.reference_delete_mode === '') {
+          f.reference_delete_mode = 'restrict';
+        }
+      }
+    }
+    await writeFile(path, JSON.stringify(doc));
+    const from = target.requests.length;
+    await call(target, 'import_module', { path });
+    expect(target.writesSince(from)).toEqual([]);
+  });
+
+  test('export_module warns a caller without admin that it may be incomplete', async () => {
+    const source = fake('source.example.test', { admin: false });
+    seedCrm(source);
+    const result = await call(source, 'export_module', {
+      name: 'CRM',
+      path: join(dir, 'crm.json'),
+    });
+    expect(result.warning).toContain('admin');
+    const admin = fake('admin.example.test');
+    seedCrm(admin);
+    const full = await call(admin, 'export_module', {
+      name: 'CRM',
+      path: join(dir, 'crm2.json'),
+    });
+    expect(full.warning).toBeUndefined();
+  });
+
+  test('the check lists what the platform refuses in the definitions', async () => {
+    const source = fake('source.example.test');
+    seedHelpdesk(source);
+    const path = join(dir, 'desk.json');
+    await call(source, 'export_module', { name: 'Desk', path });
+    const target = emptyTarget();
+    await call(target, 'import_module', { path });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const entry = (t: string) =>
+      doc.entities.find((e: any) => e.entity.table_name === t);
+    entry('tickets').entity.fields.find(
+      (f: Row) => f.field_name === 'account_id',
+    ).reference_table = 'tags';
+    entry('accounts').entity.fields.push(
+      { field_name: 'big_ones', format: 'filter', filter: { filter: true } },
+      { field_name: 'owner_set', format: 'text' },
+    );
+    doc.entities.push({
+      entity: {
+        ...entry('tags').entity,
+        table_name: 'has_things',
+        fields: [],
+      },
+    });
+    await writeFile(path, JSON.stringify(doc));
+    const text = await callError(target, 'import_entities', { path, check: true });
+    expect(text).toContain('tickets.account_id: reads accounts:is_big on the target, and the file says tags');
+    expect(text).toContain('accounts.big_ones: the field name is a filter, whose name must start with is_, has_ or filter_ (90928)');
+    expect(text).toContain('accounts.owner_set: the field name ends in _get or _set');
+    expect(text).toContain('has_things: the table name is shaped like the name of a generated column');
+  });
+});
+
+/**
+ * The helpdesk with an attachable entity of its own: notes, which may attach
+ * to accounts. Note 1 is attached to account 1 and linked to account 2,
+ * note 2 is attached to nothing.
+ */
+function seedNotes(f: FakePostgrest) {
+  seedHelpdesk(f);
+  const desk = f.rows('modules').find((m) => m.module_name === 'Desk') as Row;
+  f.insert('entities', [
+    {
+      table_name: 'notes',
+      singular_label: 'Note',
+      label_column: 'body',
+      module_id: desk.id,
+      view_permission: 'desk:read',
+      edit_permission: 'desk:manage',
+      attachable: true,
+      attach_permission: 'view',
+      attach_on_target_delete: 'cascade',
+    },
+  ]);
+  f.insert('entity_attachables', [{ target: 'accounts', attachable: 'notes' }]);
+  f.insert('notes', [
+    { id: 1, body: 'Call back', attached_to: 'accounts:1' },
+    { id: 2, body: 'Loose', attached_to: '' },
+  ]);
+  f.insert('notes_links', [{ notes_id: 1, attached_to: 'accounts:2' }]);
+}
+
+describe('the 0.5.0 platform: attachable entities', () => {
+  test('a module with an attachable entity: no link entity, its pairs and its links travel', async () => {
+    const source = fake('source.example.test');
+    seedNotes(source);
+    const path = join(dir, 'desk.json');
+    const exported = await call(source, 'export_module', { name: 'Desk', path });
+    expect(exported.entities.map((e: Row) => e.table_name)).toContain(
+      'notes_links',
+    );
+
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    expect(doc.entity_attachables).toEqual([
+      { target: 'accounts', attachable: 'notes' },
+    ]);
+    const tables = doc.entities.map((e: any) => e.entity.table_name);
+    expect(tables.filter((t: string) => t === 'notes_links')).toHaveLength(1);
+    const links = doc.entities.find((e: any) => e.entity.table_name === 'notes_links');
+    // The links entry carries rows, never the platform's entity.
+    expect(links.entity).toEqual({ table_name: 'notes_links' });
+    expect(links.records).toEqual([{ notes_id: 1, attached_to: 'accounts:2' }]);
+    const notes = doc.entities.find((e: any) => e.entity.table_name === 'notes');
+    expect(notes.records.map((r: Row) => r.attached_to)).toEqual(['accounts:1', '']);
+    // The platform's attached_to field travels with the entity, as a core field.
+    expect(notes.entity.attachable).toBe(true);
+
+    const target = emptyTarget();
+    expect((await call(target, 'import_entities', { path, check: true })).check).toBe(
+      'passed',
+    );
+    const result = await call(target, 'import_module', { path });
+    expect(result.entity_attachables).toEqual({ created: 1, unchanged: 0 });
+    // The parent link is the platform's; the other link is the file's.
+    expect(
+      target.rows('notes_links').map((l) => [l.notes_id, l.attached_to, l.is_parent]),
+    ).toEqual([
+      [1, 'accounts:1', true],
+      [1, 'accounts:2', false],
+    ]);
+    // No write ever reached a link entity's definition, nor a parent link.
+    for (const r of target.requests) {
+      if (r.method === 'GET') continue;
+      for (const row of [r.body].flat() as Row[]) {
+        expect(row?.table_name === 'notes_links' && r.target === 'entities').toBe(false);
+        if (r.target === 'notes_links') expect(row).not.toHaveProperty('is_parent');
+      }
+    }
+
+    const from = target.requests.length;
+    await call(target, 'import_module', { path });
+    expect(target.writesSince(from)).toEqual([]);
+  });
+
+  test('a link entry exported before 0.5.0, with the entity and its ids, is refused', async () => {
+    const path = join(dir, 'old.json');
+    await writeFile(
+      path,
+      JSON.stringify({
+        version: 1,
+        entities: [
+          {
+            entity: { table_name: 'notes_links', module_name: 'Desk', fields: [] },
+            records: [{ id: 1, notes_id: 1, attached_to: 'accounts:1', is_parent: true }],
+          },
+        ],
+      }),
+    );
+    const target = emptyTarget();
+    expect(await callError(target, 'import_entities', { path })).toContain(
+      'Export it again',
+    );
+  });
+
+  test('the check knows record references and links', async () => {
+    const source = fake('source.example.test');
+    seedNotes(source);
+    const path = join(dir, 'desk.json');
+    await call(source, 'export_module', { name: 'Desk', path });
+    const target = emptyTarget();
+    await call(target, 'import_module', { path });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const notes = doc.entities.find((e: any) => e.entity.table_name === 'notes');
+    notes.records.push(
+      { id: 3, body: 'x', attached_to: 'accounts:99' },
+      { id: 4, body: 'y', attached_to: 'tickets:TKT-0001' },
+      { id: 5, body: 'z', attached_to: 'users:1' },
+      { id: 6, body: 'w', attached_to: 'nonsense' },
+    );
+    const links = doc.entities.find((e: any) => e.entity.table_name === 'notes_links');
+    links.records.push({ notes_id: 42, attached_to: 'accounts:1' });
+    await writeFile(path, JSON.stringify(doc));
+    const text = await callError(target, 'import_entities', { path, check: true });
+    expect(text).toContain('notes.attached_to: names accounts:99, which is no record of accounts');
+    expect(text).toContain('notes.attached_to: names a record of tickets, which has not switched notes on in entity_attachables (91019)');
+    expect(text).toContain('notes.attached_to: users:1 names a user by its id on the host it came from');
+    expect(text).toContain('notes.attached_to: "nonsense" is not a record reference');
+    expect(text).toContain('notes_links.notes_id: names 42, which is no record of notes');
+  });
+
+  test('a record reference to a user, a role or a module travels by name', () => {
+    const names = new Map([['users', new Map<unknown, unknown>([[42, 'auth0|ann']])]]);
+    expect(recordRefToFile('users:42', names)).toEqual({
+      table: 'users',
+      external_id: 'auth0|ann',
+    });
+    expect(recordRefToFile('orders:42', names)).toBe('orders:42');
+    expect(recordRefToFile('', names)).toBe('');
+    expect(() => recordRefToFile('users:7', names)).toThrow('cannot read');
+    expect(recordRefInFile({ table: 'roles', slug: 'crm_viewer' })).toEqual({
+      table: 'roles',
+      name: 'crm_viewer',
+    });
+    expect(recordRefInFile('orders:ord_sr1')).toEqual({
+      table: 'orders',
+      key: 'ord_sr1',
+    });
+    expect(() => recordRefInFile('modules:3')).toThrow('module_name');
+  });
+});
+
+/** A documents entity with a file field, in its own module, on `f`. */
+function seedDocuments(f: FakePostgrest, large: Uint8Array) {
+  const [docs] = f.insert('modules', [{ module_name: 'Docs', module_slug: 'docs' }]);
+  f.insert('entities', [
+    {
+      table_name: 'documents',
+      singular_label: 'Document',
+      label_column: 'title',
+      module_id: docs.id,
+    },
+  ]);
+  f.insert('fields', [
+    {
+      table_name: 'documents',
+      field_name: 'attachment',
+      format: 'file',
+      field_order: 2,
+    },
+  ]);
+  f.insert('documents', [
+    {
+      id: 1,
+      title: 'Small',
+      attachment: {
+        file_name: 'a.txt',
+        content_type: 'text/plain',
+        content: Buffer.from('hello').toString('base64'),
+      },
+    },
+    {
+      id: 2,
+      title: 'Large',
+      attachment: {
+        file_name: 'b.bin',
+        content: Buffer.from(large).toString('base64'),
+      },
+    },
+    { id: 3, title: 'None', attachment: {} },
+  ]);
+}
+
+/** 1.5 MB of varied bytes: past the size fetched whole, so it is streamed. */
+function largeBytes(): Uint8Array {
+  const bytes = new Uint8Array(1_500_001);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + (i >> 8)) & 0xff;
+  return bytes;
+}
+
+describe('the 0.5.0 platform: file fields', () => {
+  test('files travel with their bytes, small ones fetched whole and large ones streamed', async () => {
+    const large = largeBytes();
+    const source = fake('source.example.test');
+    seedDocuments(source, large);
+    const path = join(dir, 'docs.json');
+    await call(source, 'export_module', { name: 'Docs', path });
+
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const [small, big, none] = doc.entities[0].records;
+    expect(small.attachment).toMatchObject({
+      file_name: 'a.txt',
+      content_type: 'text/plain',
+      size: 5,
+      content: Buffer.from('hello').toString('base64'),
+    });
+    // Where the bytes lived on the source is no part of the file.
+    expect(small.attachment).not.toHaveProperty('entity');
+    expect(small.attachment).not.toHaveProperty('id');
+    expect(big.attachment.size).toBe(large.length);
+    expect(Buffer.from(big.attachment.content, 'base64').equals(Buffer.from(large))).toBe(true);
+    expect(big.attachment.sha256).toBe(
+      new Bun.CryptoHasher('sha256').update(large).digest('hex'),
+    );
+    expect(none.attachment).toEqual({});
+    // Each record is still one line.
+    expect((await readFile(path, 'utf8')).split('\n').filter((l) => l.includes('"Large"'))).toHaveLength(1);
+
+    const target = emptyTarget();
+    expect((await call(target, 'import_entities', { path, check: true })).check).toBe('passed');
+    await call(target, 'import_module', { path });
+    expect(Buffer.from(target.blobs.get('documents.2.attachment') as Uint8Array).equals(Buffer.from(large))).toBe(true);
+    expect(target.row('documents', 1)?.attachment).toMatchObject({ file_name: 'a.txt', size: 5 });
+
+    // A re-import writes nothing: the files are compared by sha256.
+    const from = target.requests.length;
+    await call(target, 'import_module', { path });
+    expect(target.writesSince(from)).toEqual([]);
+
+    // A changed title sends the file back as the target stores it, no bytes.
+    const edited = JSON.parse(await readFile(path, 'utf8'));
+    edited.entities[0].records[1].title = 'Large, renamed';
+    await writeFile(path, JSON.stringify(edited));
+    const again = target.requests.length;
+    await call(target, 'import_module', { path });
+    const sent = upserts(target, 'documents', again).flatMap((u) => u.body);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].attachment).not.toHaveProperty('content');
+    expect(target.row('documents', 2)?.title).toBe('Large, renamed');
+    expect(target.blobs.get('documents.2.attachment')?.length).toBe(large.length);
+  });
+
+  test('exclude_files leaves the files out, and the import leaves the target\'s alone', async () => {
+    const source = fake('source.example.test');
+    seedDocuments(source, new Uint8Array([1, 2, 3]));
+    const path = join(dir, 'docs.json');
+    await call(source, 'export_module', { name: 'Docs', path });
+    const target = emptyTarget();
+    await call(target, 'import_module', { path });
+
+    const lean = join(dir, 'lean.json');
+    await call(source, 'export_module', { name: 'Docs', path: lean, exclude_files: true });
+    const doc = JSON.parse(await readFile(lean, 'utf8'));
+    expect(Object.keys(doc.entities[0].records[0])).not.toContain('attachment');
+    // No download was made.
+    expect(source.requests.filter((r) => r.target === 'rpc/get_file_content').length).toBe(2);
+    const from = target.requests.length;
+    await call(target, 'import_module', { path: lean });
+    expect(target.writesSince(from)).toEqual([]);
+    expect(target.blobs.get('documents.1.attachment')).toBeDefined();
+  });
+
+  test('the check knows file values', async () => {
+    const source = fake('source.example.test');
+    seedDocuments(source, new Uint8Array([1]));
+    const path = join(dir, 'docs.json');
+    await call(source, 'export_module', { name: 'Docs', path });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    const records = doc.entities[0].records;
+    records[0].attachment = { file_name: 'x', content: 'not base64!' };
+    records[1].attachment = { file_name: 'y' };
+    records[2].attachment = 'a string';
+    await writeFile(path, JSON.stringify(doc));
+    const text = await callError(emptyTarget(), 'import_entities', { path, check: true });
+    expect(text).toContain('documents.attachment: has a "content" that is not base64 (1 record: 1)');
+    expect(text).toContain('documents.attachment: is not a file: it has no "content" with its bytes (90294) (1 record: 2)');
+    expect(text).toContain('documents.attachment: is not a file: an object with its bytes in "content", base64 (1 record: 3)');
+  });
+});
+
+/**
+ * The platform's own attachable entities on `f`, as module _core holds them:
+ * tasks (Typed Number TASK, assignee assigned_user) and comments (Typed Id
+ * comment), with tasks switched on for accounts and comments for tasks.
+ */
+function seedCore(f: FakePostgrest) {
+  const [core] = f.insert('modules', [{ module_name: '_core', module_slug: 'core' }]);
+  const attachable = {
+    module_id: core.id,
+    attachable: true,
+    attach_permission: 'view',
+    attach_on_target_delete: 'cascade',
+  };
+  f.insert('entities', [
+    {
+      ...attachable,
+      table_name: 'tasks',
+      singular_label: 'Task',
+      label_column: 'title',
+      id_type: 'typenumber',
+      type_prefix: 'TASK',
+    },
+    {
+      ...attachable,
+      table_name: 'comments',
+      singular_label: 'Comment',
+      label_column: 'body',
+      id_type: 'typeid',
+      type_prefix: 'comment',
+    },
+    {
+      ...attachable,
+      table_name: 'files',
+      singular_label: 'File',
+      label_column: 'name',
+      id_type: 'typeid',
+      type_prefix: 'file',
+    },
+  ]);
+  f.insert('fields', [
+    {
+      table_name: 'tasks',
+      field_name: 'assigned_user',
+      format: 'reference',
+      reference_table: 'users',
+      ctype: 'assignee',
+      field_order: 2,
+    },
+    {
+      table_name: 'files',
+      field_name: 'content',
+      format: 'file',
+      field_order: 2,
+    },
+  ]);
+}
+
+const COMMENT = `comment_${X('01')}`;
+
+describe('the 0.5.0 platform: include_attachments', () => {
+  /** The helpdesk with tasks on its accounts and a comment on a task. */
+  function source() {
+    const f = fake('source.example.test');
+    seedHelpdesk(f);
+    seedCore(f);
+    f.insert('entity_attachables', [
+      { target: 'accounts', attachable: 'tasks' },
+      { target: 'tasks', attachable: 'comments' },
+    ]);
+    f.insert('tasks', [
+      { title: 'Call', attached_to: 'accounts:1', assigned_user: 1 },
+      { title: 'Loose', attached_to: '' },
+      { title: 'Visit', attached_to: 'accounts:2' },
+    ]);
+    // TASK-2 is only linked to an account; TASK-3 to a second one as well.
+    f.insert('tasks_links', [
+      { tasks_id: 'TASK-2', attached_to: 'accounts:1' },
+      { tasks_id: 'TASK-3', attached_to: 'accounts:1' },
+    ]);
+    f.insert('comments', [
+      { id: COMMENT, body: 'Done', attached_to: 'tasks:TASK-1' },
+    ]);
+    return f;
+  }
+
+  function target() {
+    const f = emptyTarget();
+    seedCore(f);
+    return f;
+  }
+
+  test('the records attached to the exported ones travel, and come back attached', async () => {
+    const from = source();
+    const path = join(dir, 'desk.json');
+    const result = await call(from, 'export_module', {
+      name: 'Desk',
+      path,
+      include_attachments: true,
+    });
+    expect(result.attachments_skipped).toBe(1);
+    expect(result.entities).toContainEqual({
+      table_name: 'tasks',
+      records: 2,
+      attachments: true,
+    });
+    const doc = JSON.parse(await readFile(path, 'utf8'));
+    expect(doc.entity_attachables).toEqual([
+      { target: 'accounts', attachable: 'tasks' },
+      { target: 'tasks', attachable: 'comments' },
+    ]);
+    const entry = (t: string) => doc.entities.find((e: any) => e.entity.table_name === t);
+    // Records only: every host has the platform's entities.
+    expect(entry('tasks').entity).toEqual({ table_name: 'tasks' });
+    expect(entry('tasks').records.map((r: Row) => [r.id, r.attached_to, r.assigned_user])).toEqual([
+      ['TASK-1', 'accounts:1', { external_id: 'auth0|alice' }],
+      ['TASK-3', 'accounts:2', null],
+    ]);
+    expect(entry('tasks_links').records).toEqual([
+      { tasks_id: 'TASK-3', attached_to: 'accounts:1' },
+    ]);
+    expect(entry('comments').records.map((r: Row) => r.attached_to)).toEqual(['tasks:TASK-1']);
+
+    const to = target();
+    expect((await call(to, 'import_entities', { path, check: true })).check).toBe('passed');
+    await call(to, 'import_module', { path });
+    expect(to.rows('tasks').map((t) => [t.id, t.attached_to, t.assigned_user])).toEqual([
+      ['TASK-1', 'accounts:1', 11],
+      ['TASK-3', 'accounts:2', null],
+    ]);
+    expect(to.rows('comments').map((c) => c.attached_to)).toEqual(['tasks:TASK-1']);
+    expect(
+      to.rows('tasks_links').map((l) => [l.tasks_id, l.attached_to, l.is_parent]),
+    ).toEqual([
+      ['TASK-1', 'accounts:1', true],
+      ['TASK-3', 'accounts:2', true],
+      ['TASK-3', 'accounts:1', false],
+    ]);
+    // The task counter was moved past the imported numbers.
+    to.insert('tasks', [{ title: 'Next', attached_to: '' }]);
+    expect(to.rows('tasks').map((t) => t.id)).toContain('TASK-4');
+
+    const again = to.requests.length;
+    await call(to, 'import_module', { path });
+    expect(to.writesSince(again)).toEqual([]);
+  });
+
+  test('a key the target holds attached elsewhere stops the import before any write', async () => {
+    const from = source();
+    const path = join(dir, 'desk.json');
+    await call(from, 'export_module', { name: 'Desk', path, include_attachments: true });
+    const to = target();
+    // The target's own TASK-1, on another record.
+    const [desk] = to.insert('modules', [{ module_name: 'Other', module_slug: 'other' }]);
+    to.insert('entities', [{ table_name: 'orders', label_column: 'name', module_id: desk.id }]);
+    to.insert('entity_attachables', [{ target: 'orders', attachable: 'tasks' }]);
+    to.insert('orders', [{ id: 5, name: 'Order 5' }]);
+    to.insert('tasks', [{ title: 'Theirs', attached_to: 'orders:5' }]);
+
+    const text = await callError(to, 'import_entities', { path, check: true });
+    expect(text).toContain(
+      'tasks.id: TASK-1 is a record of the target attached to orders:5; the file attaches it to accounts:1; an import would overwrite it',
+    );
+    const before = to.requests.length;
+    await call(to, 'import_module', { path }).catch((error: Error) => {
+      expect(error.message).toContain('nothing was written');
+    });
+    // The schema steps may write; no record of tasks is touched.
+    expect(to.writesSince(before).filter((r) => r.target === 'tasks')).toEqual([]);
+    expect(to.row('tasks', 'TASK-1')?.title).toBe('Theirs');
+  });
+
+  test('include_attachments needs the records', async () => {
+    const from = source();
+    expect(
+      await callError(from, 'export_module', {
+        name: 'Desk',
+        path: join(dir, 'x.json'),
+        include_attachments: true,
+        exclude_data: true,
+      }),
+    ).toContain('attachments are records');
+  });
+});
+
+describe('file tools: upload_file, download_file, list_attachments', () => {
+  /** The documents module, core attachables, and files switched on for documents. */
+  function host() {
+    const f = fake('files.example.test');
+    seedUsers(f, { alice: 1, bob: 2 });
+    seedDocuments(f, new Uint8Array([9, 8, 7]));
+    seedCore(f);
+    f.insert('entity_attachables', [
+      { target: 'documents', attachable: 'files' },
+      { target: 'documents', attachable: 'tasks' },
+    ]);
+    return f;
+  }
+
+  async function local(name: string, body: string | Uint8Array): Promise<string> {
+    const path = join(dir, name);
+    await writeFile(path, body);
+    return path;
+  }
+
+  test('upload_file writes a record\'s file field, and checks what was stored', async () => {
+    const f = host();
+    const path = await local('notes.txt', 'some notes');
+    const result = await call(f, 'upload_file', {
+      path,
+      record: 'documents:3',
+      field: 'attachment',
+    });
+    expect(result).toMatchObject({
+      record: 'documents:3',
+      field: 'attachment',
+      file_name: 'notes.txt',
+      size: 10,
+    });
+    expect(result.content_type).toStartWith('text/plain');
+    expect(Buffer.from(f.blobs.get('documents.3.attachment') as Uint8Array).toString()).toBe(
+      'some notes',
+    );
+    const text = await callError(f, 'upload_file', {
+      path,
+      record: 'documents:3',
+      field: 'title',
+    });
+    expect(text).toContain('documents.title is not a file field; documents has attachment');
+  });
+
+  test('upload_file without a field attaches a new files record to the record', async () => {
+    const f = host();
+    const path = await local('scan.pdf', new Uint8Array([37, 80, 68, 70]));
+    const result = await call(f, 'upload_file', { path, record: 'documents:1' });
+    expect(result.record).toStartWith('files:');
+    expect(result.field).toBe('content');
+    const [row] = f.rows('files');
+    expect(row).toMatchObject({ name: 'scan.pdf', attached_to: 'documents:1' });
+    expect((row.content as Row).content_type).toBe('application/pdf');
+    // The platform wrote the parent link.
+    expect(f.rows('files_links')).toEqual([
+      expect.objectContaining({ attached_to: 'documents:1', is_parent: true }),
+    ]);
+  });
+
+  test('download_file writes a field to a file or into a folder, never over a file unasked', async () => {
+    const f = host();
+    const file = join(dir, 'out.bin');
+    const [one] = await call(f, 'download_file', {
+      record: 'documents:1',
+      field: 'attachment',
+      path: file,
+    });
+    expect(one).toMatchObject({ path: file, size: 5 });
+    expect(await readFile(file, 'utf8')).toBe('hello');
+
+    const folder = `${join(dir, 'into')}/`;
+    const [two] = await call(f, 'download_file', {
+      record: 'documents:1',
+      field: 'attachment',
+      path: folder,
+    });
+    expect(two.path).toBe(join(dir, 'into', 'a.txt'));
+
+    expect(
+      await callError(f, 'download_file', {
+        record: 'documents:1',
+        field: 'attachment',
+        path: file,
+      }),
+    ).toContain('exists; set overwrite');
+    await call(f, 'download_file', {
+      record: 'documents:1',
+      field: 'attachment',
+      path: file,
+      overwrite: true,
+    });
+    expect(await exists(`${file}.part`)).toBe(false);
+  });
+
+  test('download_file without a field fetches every attached file, under safe and unique names', async () => {
+    const f = host();
+    const add = (name: string, body: string) =>
+      f.insert('files', [
+        {
+          name,
+          attached_to: 'documents:2',
+          content: {
+            file_name: name,
+            content: Buffer.from(body).toString('base64'),
+          },
+        },
+      ]);
+    add('report.pdf', 'one');
+    add('Report.pdf', 'two');
+    add('CON.txt', 'three');
+    add('a:b?.txt', 'four');
+    const folder = join(dir, 'files');
+    const written = await call(f, 'download_file', { record: 'documents:2', path: folder });
+    expect(written.map((w: Row) => (w.path as string).slice(folder.length + 1)).sort()).toEqual(
+      ['Report (2).pdf', '_CON.txt', 'a_b_.txt', 'report.pdf'].sort(),
+    );
+  });
+
+  test('a download whose bytes do not match the ETag leaves no file', async () => {
+    const f = host();
+    f.intercept = (r) =>
+      r.target === 'rpc/get_file_content'
+        ? new Response('tampered', { headers: { etag: '"0000"' } })
+        : undefined;
+    const file = join(dir, 'bad.bin');
+    expect(
+      await callError(f, 'download_file', {
+        record: 'documents:1',
+        field: 'attachment',
+        path: file,
+      }),
+    ).toContain('cut short or changed');
+    expect(await exists(file)).toBe(false);
+    expect(await exists(`${file}.part`)).toBe(false);
+  });
+
+  test('list_attachments lists what is attached or linked to a record, by entity', async () => {
+    const f = host();
+    f.insert('tasks', [{ title: 'Review', attached_to: 'documents:1' }]);
+    f.insert('files', [{ name: 'x', attached_to: '', content: {} }]);
+    const [loose] = f.rows('files');
+    f.insert('files_links', [{ files_id: loose.id, attached_to: 'documents:1' }]);
+    const result = await call(f, 'list_attachments', { record: 'documents:1' });
+    expect(result.record).toBe('documents:1');
+    expect(result.attachables).toEqual(['files', 'tasks']);
+    const by = (e: string) => result.attachments.find((a: Row) => a.entity === e);
+    expect(by('tasks').records.map((r: Row) => [r.id, r.is_parent])).toEqual([['TASK-1', true]]);
+    expect(by('files').records.map((r: Row) => r.is_parent)).toEqual([false]);
+    const only = await call(f, 'list_attachments', { record: 'documents:1', attachables: 'tasks' });
+    expect(only.attachments.map((a: Row) => a.entity)).toEqual(['tasks']);
+  });
+
+  test('a file name is safe on every OS', () => {
+    expect(safeFileName('../etc/passwd', 'x')).toBe('passwd');
+    expect(safeFileName('a\\b\\c.txt', 'x')).toBe('c.txt');
+    expect(safeFileName('nul', 'x')).toBe('_nul');
+    expect(safeFileName('lpt1.log', 'x')).toBe('_lpt1.log');
+    expect(safeFileName('dots...', 'x')).toBe('dots');
+    expect(safeFileName('', 'fallback')).toBe('fallback');
+    const long = `${'é'.repeat(300)}.pdf`;
+    const safe = safeFileName(long, 'x');
+    expect(new TextEncoder().encode(safe).length).toBeLessThanOrEqual(200);
+    expect(safe).toEndWith('.pdf');
+    expect(dispositionName(`attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`)).toBe('résumé.pdf');
+    expect(dispositionName('inline; filename="plain.png"')).toBe('plain.png');
   });
 });

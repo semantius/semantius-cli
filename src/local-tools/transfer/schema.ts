@@ -299,6 +299,22 @@ export function buildTransferSchema(generatedBy: string): Json {
         },
         'Grants of the roles above (module file only).',
       ),
+      entity_attachables: listOf(
+        {
+          type: 'object',
+          description:
+            'Attachable entity `attachable` may attach to records of `target`.',
+          properties: {
+            target: text('table_name of the entity records attach to'),
+            attachable: text(
+              'table_name of an attachable entity (tasks, files, comments, or one of the file)',
+            ),
+          },
+          required: ['target', 'attachable'],
+          additionalProperties: false,
+        },
+        'Which attachable entity may attach to which entity, for the pairs that touch an entity of the file. The import adds the missing ones and never removes one.',
+      ),
       entities: {
         type: 'array',
         description: 'The entities, sorted by table_name.',
@@ -309,7 +325,7 @@ export function buildTransferSchema(generatedBy: string): Json {
             records: {
               type: 'array',
               description:
-                'The records, absent from an export made with exclude_data. The id column is included. Each key is a field_name of the entity; a reference to a user is {"external_id": "..."}, to a role {"slug": "..."}, to a module {"module_name": "..."}, and any other reference the id of the referenced row. A file written by hand may name a record of an entity with a TypeID key "<prefix>_sr<n>" (cand_sr1), in its id and in the references to it; the import writes its TypeID, and an export never writes that short form.',
+                'The records, absent from an export made with exclude_data. The id column is included, and the order column when the entity has one. Each key is a field_name of the entity: no filter or multi-reference field (they have no value of their own; the values of a multi-reference are the records of its junction), and no created_by or updated_by (the target records its writer). A reference to a user is {"external_id": "..."}, to a role {"slug": "..."}, to a module {"module_name": "..."}, and any other reference the id of the referenced row. A record reference such as attached_to is "<table>:<key>" ("" for none), or {"table": "users", "external_id": "..."} (likewise roles by slug, modules by module_name). A file field holds the stored metadata and its bytes in "content", base64; an export made with exclude_files leaves the column out. A file written by hand may name a record of an entity with a Typed Id key "<prefix>_sr<n>" (cand_sr1), in its id and in the references to it; the import writes its Typed Id, and an export never writes that short form. An entry named <entity>_links carries the links of attachable entity <entity> to other records, as {"<entity>_id": ..., "attached_to": "<table>:<key>"}, without ids and without the parent links, which the target writes with each record.',
               items: { type: 'object' },
             },
           },

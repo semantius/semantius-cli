@@ -55,6 +55,7 @@ export const SYSTEM_TABLES: ReadonlySet<string> = new Set([
   'user_roles',
   'webhook_receivers',
   'webhook_receiver_logs',
+  'entity_attachables',
 ]);
 
 // ------------------------------------------------- references in records
@@ -100,6 +101,77 @@ export function nameIn(
   return typeof name === 'string' ? name : undefined;
 }
 
+// ------------------------------------------------ record references
+
+/**
+ * A record reference `<table>:<key>` (format reference-polymorph, such as
+ * attached_to) names its table in the value itself, so it is the one value
+ * whose table is read from its shape. Its key keeps its spelling, as records
+ * keep their ids, except where the table is one of NAMED_REFERENCES: there
+ * it travels as {"table": "users", "external_id": …}.
+ */
+export interface RecordRef {
+  table: string;
+  key: string;
+}
+
+/** `<table>:<key>` split at the first ':', or undefined. */
+export function splitRecordRef(value: unknown): RecordRef | undefined {
+  if (typeof value !== 'string') return undefined;
+  const colon = value.indexOf(':');
+  if (colon <= 0 || colon === value.length - 1) return undefined;
+  return { table: value.slice(0, colon), key: value.slice(colon + 1) };
+}
+
+/**
+ * The file's form of a record reference: a reference to a user, a role or a
+ * module by its name (`names`: per table, name by id); any other unchanged.
+ */
+export function recordRefToFile(
+  value: unknown,
+  names: ReadonlyMap<string, ReadonlyMap<unknown, unknown>>,
+): unknown {
+  const ref = splitRecordRef(value);
+  const named = ref && namedReference(ref.table);
+  if (!ref || !named) return value;
+  const byId = names.get(ref.table);
+  const name = byId?.get(Number(ref.key)) ?? byId?.get(ref.key);
+  if (name === undefined || name === null) {
+    throw new Error(`${value} names a ${named.noun} this user cannot read`);
+  }
+  return { table: ref.table, [named.key]: name };
+}
+
+/**
+ * A record reference as the file writes it, as a table and either the key
+ * or, for a named table, the name; undefined when it is no record reference.
+ * A string naming a user, a role or a module carries a host id: refused.
+ */
+export function recordRefInFile(
+  value: unknown,
+): ({ table: string } & ({ key: string } | { name: string })) | undefined {
+  if (typeof value === 'string') {
+    const ref = splitRecordRef(value);
+    if (!ref) return undefined;
+    const named = namedReference(ref.table);
+    if (named) {
+      throw new Error(
+        `${value} names a ${named.noun} by its id on the host it came from; write {"table": "${ref.table}", "${named.key}": …}`,
+      );
+    }
+    return ref;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const table = (value as Row).table;
+  const named = namedReference(table);
+  const name = named && nameIn(named, value);
+  return name === undefined || name === ''
+    ? undefined
+    : { table: table as string, name };
+}
+
 /** Every row of a named-reference table: its id and its key. */
 export async function readNamed(
   pg: PostgrestClient,
@@ -109,7 +181,14 @@ export async function readNamed(
   return pg.readAll(table, { select: ['id', key], key: 'id' });
 }
 
-const keysOf = (schema: { shape: object }) => Object.keys(schema.shape);
+/**
+ * A schema's columns, without the `<field>_set` write columns of its
+ * multi-references (roles.permission_names_set, entities.attachables_set, …):
+ * they read null, and a null write means "not sent". The values travel as the
+ * junction's own rows. The suffix is reserved for them (91105).
+ */
+const keysOf = (schema: { shape: object }) =>
+  Object.keys(schema.shape).filter((c) => !c.endsWith('_set'));
 const without = (columns: string[], ...drop: string[]) =>
   columns.filter((c) => !drop.includes(c));
 
@@ -167,11 +246,13 @@ export const ENTITY_COLUMNS = without(
  * Sent on create, never on update. `id_type` is locked once the table exists:
  * patching it is refused with 90233, so a re-import of an entity that already
  * exists on the target must leave it out. `id_refentity` likewise (90241): an
- * is_a or has_a entity's records are stored in its base. `id_prefix` is
- * deliberately absent — a TypeID prefix may be changed later (new ids take it,
- * existing ids keep theirs), so it stays updatable; an is_a entity's is fixed
- * (90245), and a changed one in the file is refused like any other conflict.
- * The same list as the platform's ensure_entities (c_entity_create_only).
+ * is_a or has_a entity's records are stored in its base. `type_prefix` and
+ * `type_digits` are deliberately absent: a Typed Id or Typed Number prefix,
+ * and a Typed Number's width, may be changed later (new keys take them,
+ * existing keys keep theirs), so they stay updatable; an is_a entity's prefix
+ * is fixed (90245), and a changed one in the file is refused like any other
+ * conflict. The same list as the platform's ensure_entities
+ * (c_entity_create_only).
  */
 export const ENTITY_CREATE_ONLY = [
   'id_column',
@@ -193,25 +274,72 @@ export const ENTITY_DEFERRED = [
 
 /** Field columns in file order: id and table_name are implied. */
 export const FIELD_COLUMNS = without(keysOf(fieldSchema), 'id', 'table_name');
-/** Exported, never written. */
+/**
+ * Exported, and written only to set or clear `assignee`, the one marker a
+ * client may (assigneeCtype); every other marker is the platform's.
+ */
 export const FIELD_READ_ONLY = ['ctype'];
 export const FIELD_CREATE_ONLY = ['catalog_field_code'];
-/** Never patched on a core field (isCoreCtype). */
+/**
+ * Never patched on a core field (isCoreCtype): the platform refuses a change
+ * of these, the delete mode (90285) and the target (90286) included. The
+ * filter part of a core reference's reference_table may change: the reference
+ * filter pass of the import writes it.
+ */
 export const CORE_FIELD_FIXED = [
   'field_name',
   'format',
   'default_value',
   'ctype',
   'is_pk',
+  'reference_delete_mode',
+  'reference_table',
 ];
 /**
- * The platform's dd_ctype_is_core: a rollup or computed field is derived, but
- * stays the administrator's to change. A marker this CLI does not know is core
- * there too.
+ * The platform's dd_ctype_is_core: a rollup, computed, assignee or filter
+ * field is the administrator's to change; every other marker (id, label,
+ * computed_label, attached_to, audit, core) is protected. A marker this CLI
+ * does not know is core there too.
  */
 export function isCoreCtype(ctype: unknown): boolean {
-  return Boolean(ctype) && ctype !== 'rollup' && ctype !== 'computed';
+  return (
+    Boolean(ctype) &&
+    !['rollup', 'computed', 'assignee', 'filter'].includes(ctype as string)
+  );
 }
+
+/** The ctype a client writes: `assignee`, or '' to clear it. */
+export const assigneeCtype = (ctype: unknown): boolean =>
+  ctype === '' || ctype === 'assignee' || ctype === null || ctype === undefined;
+
+// ------------------------------------------------------------ field kinds
+
+/** A filter field: a computed boolean column, defined by its `filter` rule. */
+export const isFilterField = (f: Row): boolean =>
+  f.format === 'filter' || f.ctype === 'filter';
+/** A multi-reference: no column, its values are a junction's rows. */
+export const isMultiReference = (f: Row): boolean =>
+  f.format === 'multi-reference';
+/** A file field: JSONB metadata, its bytes in the table's <t>_blobs. */
+export const isFileField = (f: Row): boolean => f.format === 'file';
+/** A record reference `<table>:<key>`, such as attached_to. */
+export const isPolyReference = (f: Row): boolean =>
+  f.format === 'reference-polymorph';
+
+/** The link entity of attachable entity `table`, which the platform keeps. */
+export const linksOf = (table: string): string => `${table}_links`;
+/** The attachable entity a link entity's name belongs to, or undefined. */
+export const linkedBy = (table: string): string | undefined =>
+  table.endsWith('_links') ? table.slice(0, -'_links'.length) : undefined;
+/** created_by and updated_by: the platform records the writer in them. */
+export const isAuditReference = (f: Row): boolean =>
+  f.ctype === 'audit' && f.format === 'reference';
+/**
+ * Fields a record has no column for (multi-reference), or a computed column
+ * the platform derives (filter): never in a record of the file.
+ */
+export const hasNoValue = (f: Row): boolean =>
+  isFilterField(f) || isMultiReference(f);
 
 // ------------------------------------------------------------------ helpers
 
@@ -265,6 +393,8 @@ export interface TransferDoc {
   permission_hierarchy?: Row[];
   roles?: Row[];
   role_permissions?: Row[];
+  /** Which attachable entity may attach to which target: added, never removed. */
+  entity_attachables?: Array<{ target: string; attachable: string }>;
   entities: EntityEntry[];
 }
 
@@ -340,6 +470,29 @@ export class TransferWriter {
     await this.sink.flush();
   }
 
+  /**
+   * One record line written in parts, so a large value never sits in memory
+   * whole: text, streams of text (a file's base64), and text known only once
+   * the streams before it are read (that file's size and sha256). The parts
+   * must make one JSON object with no line break.
+   */
+  async recordParts(
+    parts: ReadonlyArray<string | AsyncIterable<string> | (() => string)>,
+  ): Promise<void> {
+    this.sink.write(`${this.recordCount++ ? ',' : ''}\n${RECORD_INDENT}`);
+    for (const part of parts) {
+      if (typeof part === 'string') this.sink.write(part);
+      else if (typeof part === 'function') this.sink.write(part());
+      else {
+        for await (const piece of part) {
+          this.sink.write(piece);
+          await this.sink.flush();
+        }
+      }
+    }
+    await this.sink.flush();
+  }
+
   endEntity(): void {
     this.sink.write(`${this.inRecords ? `\n${RECORDS_CLOSE}` : ''}\n    }`);
     this.inRecords = false;
@@ -368,7 +521,7 @@ export class TransferWriter {
  * rename() replaces the target on every OS, but Windows refuses while another
  * process holds it open (an editor, a virus scanner): retry briefly.
  */
-async function replaceFile(from: string, to: string): Promise<void> {
+export async function replaceFile(from: string, to: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await rename(from, to);
@@ -632,6 +785,21 @@ export async function readTransferFile(path: string): Promise<TransferFile> {
   if (!Array.isArray(entities)) {
     throw new Error(`${path} is not a transfer file: it has no "entities"`);
   }
+  const attachables = (doc as Row).entity_attachables;
+  if (
+    attachables !== undefined &&
+    (!Array.isArray(attachables) ||
+      attachables.some(
+        (a) =>
+          !a ||
+          typeof (a as Row).target !== 'string' ||
+          typeof (a as Row).attachable !== 'string',
+      ))
+  ) {
+    throw new Error(
+      `${path}: "entity_attachables" is not a list of {"target", "attachable"} table names`,
+    );
+  }
   for (const entry of entities as EntityEntry[]) {
     const tableName = entry?.entity?.table_name;
     if (typeof tableName !== 'string' || !tableName) {
@@ -639,6 +807,7 @@ export async function readTransferFile(path: string): Promise<TransferFile> {
         `${path} is not a transfer file: an entry of "entities" has no entity.table_name`,
       );
     }
+    normalizeEntity(entry.entity);
     const records = entry.records as unknown;
     const isBlock =
       !!records &&
@@ -649,4 +818,16 @@ export async function readTransferFile(path: string): Promise<TransferFile> {
     }
   }
   return new TransferFile(path, doc as TransferDoc, blocks);
+}
+
+/**
+ * The one rewrite an older file needs: entities.id_prefix is type_prefix
+ * since 0.5.0. Everything else an older export carries and this one does not
+ * (`*_set: null`, created_by objects in records, filter values) is dropped by
+ * the column lists and by the catalog's skip set.
+ */
+function normalizeEntity(entity: Row): void {
+  if (!('id_prefix' in entity)) return;
+  if (entity.type_prefix === undefined) entity.type_prefix = entity.id_prefix;
+  Reflect.deleteProperty(entity, 'id_prefix');
 }

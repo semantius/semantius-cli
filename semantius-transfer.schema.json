@@ -362,6 +362,29 @@
         "additionalProperties": false
       }
     },
+    "entity_attachables": {
+      "type": "array",
+      "description": "Which attachable entity may attach to which entity, for the pairs that touch an entity of the file. The import adds the missing ones and never removes one.",
+      "items": {
+        "type": "object",
+        "description": "Attachable entity `attachable` may attach to records of `target`.",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "table_name of the entity records attach to"
+          },
+          "attachable": {
+            "type": "string",
+            "description": "table_name of an attachable entity (tasks, files, comments, or one of the file)"
+          }
+        },
+        "required": [
+          "target",
+          "attachable"
+        ],
+        "additionalProperties": false
+      }
+    },
     "entities": {
       "type": "array",
       "description": "The entities, sorted by table_name.",
@@ -374,7 +397,7 @@
             "properties": {
               "table_name": {
                 "type": "string",
-                "description": "Physical table name: lowercase letters, digits and _, starting with a letter, at most 41 bytes (90273), and not ending in _ext (reserved). A leading _ marks an internal table and is refused (90271). Primary key. Changing it on update renames the physical table and carries the new name to the fields that reference the entity, its RACI events and its process gates. A rename is refused for an entity that built-in fields reference (users, roles, permissions, modules, entities; 90286), when a rollup function name would collide (90281), and when a queue trigger name would exceed 63 bytes (90506)."
+                "description": "Physical table name: lowercase letters, digits and _, starting with a letter, at most 41 bytes (90273), and not ending in _ext (reserved). A leading _ marks an internal table and is refused (90271). Also reserved: a name starting with is_, has_ or filter_ or ending in _label, _url or _get, the names of generated computed columns (90208); one ending in _blobs (90292) or _links (link entities); and the name of a function the API serves, such as get_schema or my_tasks (90209). Primary key. Changing it on update renames the physical table and carries the new name to the fields that reference the entity, its RACI events and its process gates. A rename is refused for an entity that built-in fields reference (users, roles, permissions, modules, entities; 90286), when a rollup function name would collide (90281), and when a queue trigger name would exceed 63 bytes (90506)."
               },
               "singular": {
                 "description": "Singular form of table name (on create, auto-derived from table_name when blank)",
@@ -491,7 +514,7 @@
                 ]
               },
               "id_type": {
-                "description": "Key type of the table, set on create and locked afterwards (changing it is refused with 90233); omit it on update. auto_increment (the default when omitted): a 64-bit number the database assigns. bigint: a 64-bit number the caller supplies on every insert. text: a text key the caller supplies. uuid: a time-ordered UUIDv7 the database assigns. typeid: a prefixed, sortable TypeID such as acct_01h455vb4pex5vsknk084sn02q, assigned by the database; requires id_prefix. is_a: a subtype of the typeid or is_a entity named in id_refentity; each record is exactly one type, shares the key of its base record and carries the subtype's own prefix; requires id_prefix and id_refentity. has_a: an optional extension of the typeid entity named in id_refentity; a base record has at most one, and it takes the base record's key; requires id_refentity. computed: system tables only, refused for a new entity (90234). The id field itself is created automatically; never create it with create_field. is_a and has_a entities cannot set label_column, label_column_label, label_parent or order_column. Create-only: sent when the row is created on the target, never changed by a later import.",
+                "description": "Key type of the table, set on create and locked afterwards (changing it is refused with 90233); omit it on update. auto_increment (the default when omitted): a 64-bit number the database assigns. bigint: a 64-bit number the caller supplies on every insert. text: a text key the caller supplies. uuid: a time-ordered UUIDv7 the database assigns. typeid: a prefixed, sortable Typed Id such as acct_01h455vb4pex5vsknk084sn02q, assigned by the database; requires type_prefix. typenumber: a prefixed number a person can read and type, such as TASK-125, assigned by the database from a counter of the entity; requires type_prefix, and type_digits pads the number. A caller may supply a typeid or typenumber key itself, with the current prefix (90237) and, for typenumber, the current number of digits (90287). is_a: a subtype of the typeid, typenumber or is_a entity named in id_refentity; each record is exactly one type, shares the key of its base record and carries the subtype's own prefix (each typenumber subtype counts on its own); requires type_prefix and id_refentity. has_a: an optional extension of the typeid or typenumber entity named in id_refentity; a base record has at most one, and it takes the base record's key; requires id_refentity. computed: system tables only, refused for a new entity (90234). The id field itself is created automatically; never create it with create_field. is_a and has_a entities cannot set label_column, label_column_label, label_parent or order_column. Create-only: sent when the row is created on the target, never changed by a later import.",
                 "anyOf": [
                   {
                     "type": "string",
@@ -501,6 +524,7 @@
                       "text",
                       "uuid",
                       "typeid",
+                      "typenumber",
                       "is_a",
                       "has_a",
                       "computed"
@@ -511,8 +535,8 @@
                   }
                 ]
               },
-              "id_prefix": {
-                "description": "TypeID prefix, required when id_type is typeid or is_a and empty otherwise: up to 63 lowercase letters and underscores, starting and ending with a letter (e.g. acct). Unique among entities. A typeid entity may change it later: new ids take the new prefix, existing ids keep theirs, and an id with a former prefix can no longer be inserted. An is_a entity keeps the prefix it was created with (90245), because the prefix is what says which subtype a record is.",
+              "type_prefix": {
+                "description": "Key prefix, required when id_type is typeid, typenumber or is_a and empty otherwise. typeid: up to 63 lowercase letters and underscores, starting and ending with a letter (acct gives acct_01h455vb4pex5vsknk084sn02q). typenumber: a letter and up to 9 more letters or digits, case kept (TASK gives TASK-125; INC and inc are two prefixes). An is_a entity takes the kind of its root (90288). Unique among entities. A typeid or typenumber entity may change it later: new ids take the new prefix, existing ids keep theirs, and an id with a prefix the entity gave up is refused on insert. An is_a entity keeps the prefix it was created with (90245), because the prefix is what says which subtype a record is.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -522,8 +546,21 @@
                   }
                 ]
               },
+              "type_digits": {
+                "description": "typenumber only: minimum number of digits of the number, filled with leading zeros (0 to 18; 0 = no padding): 7 gives INC-0000042. A longer number is never cut. A change applies to new numbers only, and a key a caller supplies must have the current width (90287).",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "id_refentity": {
-                "description": "The entity an is_a or has_a entity is based on, whose key its records share. An is_a entity is based on a typeid or is_a entity, a has_a entity on a typeid entity. Set when the entity is created and never changed; empty for every other key type. Omit it on update (a change is refused with 90241). Create-only: sent when the row is created on the target, never changed by a later import.",
+                "description": "The entity an is_a or has_a entity is based on, whose key its records share. An is_a entity is based on a typeid, typenumber or is_a entity, a has_a entity on a typeid or typenumber entity. Set when the entity is created and never changed; empty for every other key type. Omit it on update (a change is refused with 90241). Create-only: sent when the row is created on the target, never changed by a later import.",
                 "anyOf": [
                   {
                     "type": "string"
@@ -632,7 +669,7 @@
                 ]
               },
               "computed_fields": {
-                "description": "Ordered list of {name, jsonlogic, description?} entries (name and jsonlogic are required), evaluated and stored on every insert and update: each entry derives the named field from the same record before the write. Saving applies the rules to existing records, and a record that cannot take its new value refuses the save (90908). A named field gets ctype computed (computed_label for the label column) and keeps its input_type, and it cannot be renamed while a rule names it (90275). A rule naming an unknown operator is refused on save (90909). A rule cannot name a rollup field (90907). Default []. On update the list replaces the stored list: send the full list; [] removes the rules.",
+                "description": "Ordered list of {name, jsonlogic, description?} entries (name and jsonlogic are required), evaluated and stored on every insert and update: each entry derives the named field from the same record before the write. Saving applies the rules to existing records, and a record that cannot take its new value refuses the save (90908). A named field gets ctype computed (computed_label for the label column) and keeps its input_type, and it cannot be renamed while a rule names it (90275). A rule naming an unknown operator is refused on save (90909). A rule cannot name a rollup field (90907) or an audit field (updated_at, updated_by, created_at, created_by), which the database records itself (90297). Default []. On update the list replaces the stored list: send the full list; [] removes the rules.",
                 "anyOf": [
                   {
                     "type": "array",
@@ -671,7 +708,7 @@
                 ]
               },
               "entity_type": {
-                "description": "What kind of data this entity holds. operational_workflow: records move through a gated lifecycle (even one gated step such as draft to submitted counts). operational_record: everyday business records without such a lifecycle. catalog: reference or lookup data maintained by admins. junction: a pure connecting record between entities with no fields of its own; the platform labels its rows by the records they relate. computed: every field is derived and never written directly. unclassified: not classified yet (the default). Set it on create or change it on update like any other column.",
+                "description": "What kind of data this entity holds. operational_workflow: records move through a gated lifecycle (even one gated step such as draft to submitted counts). operational_record: everyday business records without such a lifecycle. catalog: reference or lookup data maintained by admins. junction: a pure connecting record between entities with no fields of its own; the platform labels its rows by the records they relate. polymorph_junction: the link entity <entity>_links of an attachable entity, which the data dictionary creates and maintains; never set it. computed: every field is derived and never written directly. unclassified: not classified yet (the default). Set it on create or change it on update like any other column.",
                 "anyOf": [
                   {
                     "type": "string",
@@ -680,8 +717,52 @@
                       "operational_record",
                       "catalog",
                       "junction",
+                      "polymorph_junction",
                       "computed",
                       "unclassified"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "attachable": {
+                "description": "Makes the records of this entity attachable to records of other entities, its targets, as comments, files and tasks are. The data dictionary creates the field attached_to (the record's optional parent, written <table>:<key> on insert and never changed, 91025), the link entity <entity>_links, the permissions <entity>:view_all and <entity>:manage_all and, when the entity has none, a select_rule. Requires attach_permission and attach_on_target_delete. Only for a managed entity that is not is_a or has_a, with a name of at most 22 bytes (91001, 91004); cannot change while the entity has records. To let an existing attachable entity such as tasks attach to this entity, use attachables_set instead.",
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "attach_permission": {
+                "description": "What attaching a record needs on the target record. view: to see it. edit: to see it and hold the edit permission of its entity. '' (the default) on an entity that is not attachable; an attachable entity requires view or edit.",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "",
+                      "view",
+                      "edit"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "attach_on_target_delete": {
+                "description": "What deleting a record's parent does to the record. cascade deletes it too; restrict refuses the delete while records have it as their parent. '' (the default) on an entity that is not attachable; an attachable entity requires cascade or restrict.",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "",
+                      "cascade",
+                      "restrict"
                     ]
                   },
                   {
@@ -731,11 +812,18 @@
                   "properties": {
                     "field_name": {
                       "type": "string",
-                      "description": "Physical column name in database: lowercase letters, digits and _. Names starting with _ are reserved for generated system columns such as _label."
+                      "description": "Physical column name in database: lowercase letters, digits and _. Names starting with _ are reserved for generated system columns such as _label, and names ending in _get or _set for the read and write columns of a multi-reference (91105). A filter field's name starts with is_, has_ or filter_ (90928). The table name (<table_name>_ext for an is_a or has_a entity) and the field name together fit 53 bytes (90276)."
                     },
                     "title": {
-                      "type": "string",
-                      "description": "Human-readable display name for the field"
+                      "description": "Human-readable display name for the field. Left empty, it is generated from field_name (address_line_1 gives \"Address Line 1\").",
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "description": {
                       "description": "What the field represents. Also written into the column comment, which PostgREST shows in its OpenAPI output.",
@@ -749,56 +837,67 @@
                       ]
                     },
                     "format": {
-                      "description": "JSON Schema format or primitive type. May change only to a format with the same column type (for example text to multiline). A change that would alter the column type is refused (90223; drop and recreate the field instead); the format of a core column cannot change at all (90219).",
+                      "description": "JSON Schema format or primitive type. May change only to a format with the same column type (for example text to multiline). A change that would alter the column type is refused (90223; drop and recreate the field instead); the format of a core column cannot change at all (90219). A change into or out of reference or parent (90289) or multi-reference (91104) is refused, a file field keeps its format (90290), and so does a filter field. Formats without a column: filter (a condition, see filter) and multi-reference (the keys of several records, held in the junction named by reference_table; read as <field>_get and written as <field>_set). A file field holds the file's metadata; its bytes are stored apart.",
                       "anyOf": [
                         {
                           "type": "string",
                           "enum": [
-                            "json",
-                            "html",
                             "text",
+                            "number",
+                            "boolean",
+                            "date",
+                            "date-time",
+                            "reference",
+                            "enum",
                             "multiline",
+                            "file",
+                            "markdown",
+                            "html",
+                            "time",
+                            "duration",
+                            "parent",
+                            "email",
+                            "url",
+                            "integer",
+                            "rating",
+                            "color",
+                            "icon",
+                            "reference-polymorph",
+                            "multi-reference",
+                            "filter",
+                            "json",
                             "code",
                             "jsonata",
                             "jsonlogic",
-                            "reference",
-                            "parent",
-                            "enum",
-                            "color",
-                            "icon",
-                            "rating",
-                            "date",
-                            "time",
-                            "date-time",
-                            "duration",
+                            "jsonlogic-select",
+                            "jsonlogic-filter",
+                            "jsonlogic-validation",
+                            "jsonlogic-computed",
+                            "jsonlogic-input-type",
+                            "jsonlogic-rollup",
+                            "uuid",
+                            "password",
                             "uri",
                             "uri-reference",
                             "iri",
                             "iri-reference",
                             "uri-template",
-                            "url",
-                            "email",
                             "idn-email",
                             "hostname",
                             "idn-hostname",
                             "ipv4",
                             "ipv6",
                             "regex",
-                            "uuid",
                             "json-pointer",
                             "json-pointer-uri-fragment",
                             "relative-json-pointer",
                             "byte",
                             "binary",
-                            "password",
                             "int32",
                             "int64",
                             "float",
                             "double",
                             "string",
-                            "number",
-                            "integer",
-                            "boolean",
                             "object",
                             "array"
                           ]
@@ -820,7 +919,7 @@
                       ]
                     },
                     "default_value": {
-                      "description": "Column default, stored as text. Computed on every insert, in UTC, where the column type fits: on a date field today, tomorrow or yesterday; on a date-time field now, or today, tomorrow or yesterday for midnight of that day; on a time field now. $today, $now, CURRENT_DATE, now() and the other SQL date and time keywords read the same. A day word in any other form (\"today + 7\", \"tomorrow 09:00\") is refused (90284). On a uuid field gen_random_uuid(). On a reference or parent field to users CURRENT_USER or $user_id, in any case: the signed-in user's id, NULL without one, never filled into existing rows, so a required or parent one cannot be added to a table with rows (90259). Elsewhere both are refused (90283), except CURRENT_USER on a field that is no reference or parent and is stored as TEXT, which stores the database role name. A value the write sends wins. Any other text is a fixed value cast to the column type. Maximum 200 characters; no \";\", \"--\" or \"/*\". Empty means the type's zero value (reference, date, time, date-time and uuid: no default, the column stays NULL). A number, boolean or JSON value is converted (\"1\", \"true\", \"{}\"). For an enum field give the stored value, never the label.",
+                      "description": "Column default, stored as text. Computed on every insert, in UTC, where the column type fits: on a date field today, tomorrow or yesterday; on a date-time field now, or today, tomorrow or yesterday for midnight of that day; on a time field now. $today, $now, CURRENT_DATE, now() and the other SQL date and time keywords read the same. A day word in any other form (\"today + 7\", \"tomorrow 09:00\") is refused (90284). On a uuid field gen_random_uuid(). On a reference or parent field to users CURRENT_USER or $user_id, in any case: the signed-in user's id, NULL without one, never filled into existing rows, so a parent one cannot be added to a table with rows (90259), and the existing rows of a required reference one fail every update (90258) until the value is filled in. Elsewhere both are refused (90283), except CURRENT_USER on a field that is no reference or parent and is stored as TEXT, which stores the database role name. A value the write sends wins. Any other text is a fixed value cast to the column type. Maximum 200 characters; no \";\", \"--\" or \"/*\". Empty means the type's zero value (reference, date, time, date-time and uuid: no default, the column stays NULL). A number, boolean or JSON value is converted (\"1\", \"true\", \"{}\"). For an enum field give the stored value, never the label. A file field (90294) and a multi-reference (91104) take none.",
                       "anyOf": [
                         {
                           "anyOf": [
@@ -863,7 +962,7 @@
                       ]
                     },
                     "input_type": {
-                      "description": "How the UI presents the field for input; input_type_rule can override it per record. On a required field with no input_type_rule, the database also refuses a missing value (90258), except for number, boolean and duration formats, the key, parent fields and a field with an input_type_rule; making a field required while rows lack a value is refused (90259). A rollup, computed or computed_label field keeps the input_type set here: the database overwrites what a form submits, and a client shows a visible derived field disabled because of its ctype.",
+                      "description": "How the UI presents the field for input; input_type_rule can override it per record. On a required field with no input_type_rule, the database also refuses a missing value (90258), except for number, boolean and duration formats, the key, parent fields and a field with an input_type_rule. A field can become required, or be added as required, while rows lack a value: those rows stay readable, and every update of one fails with 90258 until the value is filled in. On the entities whose records the platform inserts itself (users, user_roles, role_permissions, modules, roles, permissions, entities, fields and others) a required field needs a default that fills it (90216). A rollup, computed or computed_label field keeps the input_type set here: the database overwrites what a form submits, and a client shows a visible derived field disabled because of its ctype. A filter field is never writable.",
                       "anyOf": [
                         {
                           "type": "string",
@@ -898,7 +997,7 @@
                       ]
                     },
                     "ctype": {
-                      "description": "Special column type: id, label, computed_label, audit and core mark a column the dictionary protects; rollup marks a field whose value the database aggregates from its rollup definition, computed a field whose value one of the entity's computed_fields rules writes, and computed_label the label column when such a rule writes it. A client shows rollup, computed and computed_label fields disabled. Derived, never set by hand. Empty is a normal user field, audit covers record-versioning columns such as created_at and updated_at, and core other system columns. A protected column cannot be deleted or renamed (the label column may be renamed), and its format and default value cannot change (the label column's default value may), nor its reference_delete_mode (90285) or reference_table (90286). A rollup or computed field can still be deleted, and a rollup field renamed; a field a rule names (computed, computed_label) cannot be renamed while the rule names it (90275). Ignored on create; changing it on update is refused with 90214. Read-only: exported for information, never written by the import.",
+                      "description": "Special column type: id, label, computed_label, attached_to, audit and core mark a column the dictionary protects; rollup marks a field whose value the database aggregates from its rollup definition, computed a field whose value one of the entity's computed_fields rules writes, computed_label the label column when such a rule writes it, attached_to the record reference (<table>:<key>) of an attachable record's parent, and filter a field of format filter. A client shows rollup, computed, computed_label and filter fields disabled. Empty is a normal user field, audit covers the four columns the database records: updated_at, updated_by, created_at and created_by (never create them), and core other system columns. All of these are derived, never set by hand: ignored on create, and changing one on update is refused with 90214. The exception is assignee, which a client sets and clears: it marks a reference to users or roles that names who a record is assigned to, which counts for the access rules while the entity is attachable (91029 for any other field). A protected column cannot be deleted or renamed (the label column may be renamed), and its format and default value cannot change (the label column's default value may), nor its reference_delete_mode (90285) or reference_table (90286). A rollup or computed field can still be deleted, and a rollup field renamed; a field a rule names (computed, computed_label) cannot be renamed while the rule names it (90275). Read-only: exported for information, never written by the import.",
                       "anyOf": [
                         {
                           "type": "string",
@@ -910,7 +1009,10 @@
                             "core",
                             "rollup",
                             "computed",
-                            "computed_label"
+                            "computed_label",
+                            "attached_to",
+                            "assignee",
+                            "filter"
                           ]
                         },
                         {
@@ -920,7 +1022,7 @@
                       "readOnly": true
                     },
                     "searchable": {
-                      "description": "Whether the field is included in full-text search. Takes effect for text-like formats only (not numbers, booleans, JSON or references).",
+                      "description": "Whether the field's text is part of the entity's full-text search (search_vector). Left out on create, it is true for a text or multiline field (except a rollup) and false otherwise. A change of the searchable fields rewrites the entity's table, adding a text field included, so send false for a text field of a large table that needs no search. Takes effect for text-like formats only (not numbers, booleans, JSON or references).",
                       "anyOf": [
                         {
                           "type": "boolean"
@@ -973,7 +1075,7 @@
                       "description": "JSON array in display order. Each entry is a value or a {\"value\", \"label\"} object with an optional \"description\", \"color\" and \"icon\", e.g. [\"active\", {\"value\": \"on_hold\", \"label\": \"On hold\", \"color\": \"amber\"}]. Records store the value; the label, description, color and icon are display hints. color takes an HTML color and icon a Lucide icon name in kebab-case (e.g. \"circle-check\"; latest Lucide release, names searchable in https://cdn.jsdelivr.net/npm/lucide-static/tags.json), as the color and icon formats do. Use an object when the value is a code or abbreviation or needs a color or icon. An empty or missing list means no value check. Unless the field is required, \"\" is also allowed and is the default. Removing a value still in use is refused (23514)."
                     },
                     "reference_table": {
-                      "description": "Entity this field references, by table name. Required for reference and parent fields, empty for all others, and must name an existing entity. The reference_table of a core field cannot change (90286).",
+                      "description": "Entity this field references, by table name, optionally followed by a colon and a boolean or filter field of that entity (users:is_active_user): the field only narrows the records a pick list offers, writes are not checked against it, and it may be added, changed or removed at any time (91100 malformed, 91101 not a boolean or filter field). On a multi-reference, the junction entity that holds its values instead, as <junction> or <junction>:<field>, where the field is the junction's parent field whose entity the values are keys of; it may be left out when the junction resolves unambiguously, and the resolved value is stored (91103 otherwise). Required for reference, parent and multi-reference fields, empty for all others, and must name an existing entity. The entity is set when the field is created and never changed (90289: delete the field and create a new one instead); the whole value of a multi-reference is fixed too. The reference_table of a core field cannot change (90286), except its filter.",
                       "anyOf": [
                         {
                           "type": "string"
@@ -984,7 +1086,7 @@
                       ]
                     },
                     "reference_delete_mode": {
-                      "description": "What happens to this record when the referenced record is deleted: restrict (the delete is blocked; the default when omitted, on every format), clear (this field is set to NULL) or cascade (this record is deleted too; refused on a field of an is_a entity, 90249). Only reference and parent fields use it; elsewhere it is ignored. A required reference cannot use clear (90257), and a parent field cannot use it at all (90282): refused on create and when the format or the delete mode changes to that pair. The delete mode of a core field cannot change (90285).",
+                      "description": "What happens to this record when the referenced record is deleted: restrict (the delete is blocked), clear (this field is set to NULL) or cascade (this record is deleted too; refused on a field of an is_a entity, 90249). Left out, it is stored as empty, which acts as restrict on a reference or parent field. Only reference and parent fields use it; elsewhere it is ignored, except that a multi-reference refuses one (91104). A required reference cannot use clear (90257), and a parent field cannot use it at all (90282): refused on create and when the format or the delete mode changes to that pair. The delete mode of a core field cannot change (90285).",
                       "anyOf": [
                         {
                           "type": "string",
@@ -1114,11 +1216,25 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "filter": {
+                      "description": "Definition of a field of format filter, {} for every other field: {\"filter\": <JsonLogic over the entity's record>}. A filter is a named condition with no column, read as a computed boolean and queried only as <field>=eq.true (for the opposite, define a second filter with the inverted rule). The rule is limited to and, or, !, !!, comparisons, in with literals, var naming a column, the date operators as values, $now and $today, {\"==\": [{\"var\": \"<integer column>\"}, {\"var\": \"$user_id\"}]} (and !=), and {\"in\": [{\"var\": \"<integer column>\"}, {\"var\": \"$role_ids\"}]}; anything else is refused (90925).",
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
-                    "field_name",
-                    "title"
+                    "field_name"
                   ],
                   "additionalProperties": false
                 }
@@ -1142,7 +1258,7 @@
           },
           "records": {
             "type": "array",
-            "description": "The records, absent from an export made with exclude_data. The id column is included. Each key is a field_name of the entity; a reference to a user is {\"external_id\": \"...\"}, to a role {\"slug\": \"...\"}, to a module {\"module_name\": \"...\"}, and any other reference the id of the referenced row. A file written by hand may name a record of an entity with a TypeID key \"<prefix>_sr<n>\" (cand_sr1), in its id and in the references to it; the import writes its TypeID, and an export never writes that short form.",
+            "description": "The records, absent from an export made with exclude_data. The id column is included, and the order column when the entity has one. Each key is a field_name of the entity: no filter or multi-reference field (they have no value of their own; the values of a multi-reference are the records of its junction), and no created_by or updated_by (the target records its writer). A reference to a user is {\"external_id\": \"...\"}, to a role {\"slug\": \"...\"}, to a module {\"module_name\": \"...\"}, and any other reference the id of the referenced row. A record reference such as attached_to is \"<table>:<key>\" (\"\" for none), or {\"table\": \"users\", \"external_id\": \"...\"} (likewise roles by slug, modules by module_name). A file field holds the stored metadata and its bytes in \"content\", base64; an export made with exclude_files leaves the column out. A file written by hand may name a record of an entity with a Typed Id key \"<prefix>_sr<n>\" (cand_sr1), in its id and in the references to it; the import writes its Typed Id, and an export never writes that short form. An entry named <entity>_links carries the links of attachable entity <entity> to other records, as {\"<entity>_id\": ..., \"attached_to\": \"<table>:<key>\"}, without ids and without the parent links, which the target writes with each record.",
             "items": {
               "type": "object"
             }

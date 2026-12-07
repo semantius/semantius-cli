@@ -165,7 +165,7 @@ describe('accepts what the exporters write', () => {
               ...ENTITY,
               description: null,
               icon_name: null,
-              id_prefix: null,
+              type_prefix: null,
               label_column: null,
               computed_fields: null,
               validation_rules: null,

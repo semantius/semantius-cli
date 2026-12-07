@@ -276,6 +276,7 @@ describe('local crud layer', () => {
         api_baseurl: 'https://acme.semantius.ai',
         semantius_org: 'acme',
         ui_baseurl: 'https://acme.semantius.app',
+        files_baseurl: 'https://acme.semantius.cloud/files',
       });
       expect(envelope.request.url).toBe('https://pg.example.com/rest/v1/rpc/get_userinfo');
       expect(envelope.request.headers.authorization).toBeUndefined();
@@ -285,7 +286,7 @@ describe('local crud layer', () => {
       );
     });
 
-    test('self-hosted getCurrentUser: api_baseurl <host>/api, no org, ui = host', async () => {
+    test('self-hosted getCurrentUser: api_baseurl <host>/api, no org, ui = host, files = PostgREST', async () => {
       route('x.example.com', () => json({ email: 'a@b.test' }));
       const conn = await connect(SELF_HOSTED, { postgrest: true });
       const envelope = JSON.parse(textOf(await conn.callTool('getCurrentUser', {})));
@@ -294,6 +295,7 @@ describe('local crud layer', () => {
         api_baseurl: 'https://x.example.com/api',
         semantius_org: null,
         ui_baseurl: 'https://x.example.com',
+        files_baseurl: 'https://x.example.com/rest',
       });
       expect(requestsTo('x.example.com')[0].url).toBe(
         'https://x.example.com/rest/rpc/get_userinfo',

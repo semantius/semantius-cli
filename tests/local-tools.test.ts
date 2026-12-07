@@ -85,9 +85,12 @@ describe('local-tools', () => {
     'import_entities',
     'import_module',
     'generate_module_schema',
+    'upload_file',
+    'download_file',
+    'list_attachments',
   ];
 
-  test('registry contains get_csvschema, the transfer tools and generate_module_schema', () => {
+  test('registry contains get_csvschema, the transfer tools, generate_module_schema and the file tools', () => {
     expect(localTools.map((t) => t.name)).toEqual(TOOL_NAMES);
   });
 
