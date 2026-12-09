@@ -2,6 +2,24 @@
 
 This file is history, not contract: it is **not** loaded into context at runtime. The body of `SKILL.md` is always the current contract. Newest entries first.
 
+## Typed Number keys, fields with no column, and the colon of reference_table
+
+2026-12-07. Asked for by Martin Amm, with the platform changes of Semantius core 0.5.0 that use-semantius follows from the same day.
+
+- `schema-mapping.md` section 4 and `import.template.ts`: a CSV column of Typed Number keys (`INC-42`) maps to `id` of an existing `typenumber` entity when every key carries its prefix and digits (`mapping.json` → `typed_number`), and the script moves the entity's counter past them with `fix_id_sequence` after the load (Martin Amm's decision); any other key column is stripped as before.
+- `schema-mapping.md` section 9: a CSV column that matches a filter, multi-reference, file or `attached_to` field is dropped; a `reference_table` may carry a filter after a colon; a change into or out of `reference` / `parent` is impossible (`90289`). Section 2: CSV text is never `markdown`, and `searchable` is sent on every field. `importer-essentials.md` says the same of the colon.
+- `create-fields.ts` sends `searchable` on every field; `render-plan.ts` shows a filtered reference as its entity and its filter.
+- `SKILL.md` and `importer-essentials.md` point at use-semantius's `fields.md` and `response-handling.md`; the two references over 100 lines open with a contents list. The file format is unchanged; `version` stays `3.1`.
+
+## created_by and updated_by are reserved columns
+
+2026-11-29. Asked for by Martin Amm, with the platform change that use-semantius follows from the same day: every entity has the audit fields `created_by` and `updated_by`, which the database records, so an import names the importing user in them whatever it sends.
+
+- `SKILL.md` (the reserved-column resolutions), `importer-essentials.md` (the fields `create_entity` makes) and `import-script-template.md` (the `mapping.json` checklist) name `created_by` and `updated_by` with `created_at` and `updated_at`.
+- `schema-mapping.md` section 4: a CSV column named `created_by` or `updated_by` is skipped, with no rename offered (Martin Amm's decision: the source system's users are not imported); neither may be a manual rename's target. The "Impossible" table names them among the auto-generated fields.
+- `importer-essentials.md` → `field_order`: the audit fields sit from 999990 to 999998.
+- No script changes. The file format is unchanged; `version` stays `3.1`.
+
 ## The skill states what it does today, with no postponed or planned features
 
 2026-11-21. Asked for by Martin Amm: a skill describes current behavior only, so every note about a postponed, disabled, deferred or planned feature, an earlier version or a CLI version is gone, and each limit is stated as what the skill does.

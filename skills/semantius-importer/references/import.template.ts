@@ -57,6 +57,10 @@ type ColumnSpec = {
 type Mapping = {
   table: string;
   id_column?: string;
+  // An existing target whose key is a Typed Number (read_entity: id_type typenumber, type_prefix, type_digits): a
+  // column mapped to the id column keeps its keys when each is <prefix>-<number> at the entity's digits, and the
+  // counter is moved past them after the load (schema-mapping.md section 4).
+  typed_number?: { prefix: string; digits: number } | null;
   natural_key?: string | null;
   // Not a mapping key: the import is insert-only, so anything but "insert" is rejected.
   on_exists?: string;
@@ -92,6 +96,16 @@ if (OPEN_QUESTIONS.length) {
 // per entity - never assume the literal "id" for existing targets). Stripped
 // from every payload (hard guard, design rule 2).
 const ID_COLUMN = M.id_column ?? "id";
+const TYPED_NUMBER = M.typed_number ?? null;
+const KEEPS_KEYS = !!TYPED_NUMBER && M.columns.some((c) => c.field_name === ID_COLUMN && c.disposition !== "skip");
+/** Why `key` is not a Typed Number of the target, or "" when it is: its prefix, "-", and a number at the entity's digits (90237, 90287). */
+function typedNumberProblem(key: unknown): string {
+  const m = /^([A-Za-z][A-Za-z0-9]{0,9})-([0-9]{1,18})$/.exec(String(key ?? ""));
+  if (!m || m[1] !== TYPED_NUMBER!.prefix) return `"${key}" is not ${TYPED_NUMBER!.prefix}-<number>`;
+  const n = m[2];
+  const spelled = String(BigInt(n)).padStart(TYPED_NUMBER!.digits, "0");
+  return n === spelled ? "" : `"${key}" is written with other digits than ${TYPED_NUMBER!.prefix}-${spelled}`;
+}
 // record_count from the introspection wrapper; null when the scan was capped.
 const EXPECTED_RECORDS: number | null = M.expected_records ?? null;
 const MAPPING: ColumnSpec[] = M.columns.filter((c) => c.disposition !== "skip");
@@ -246,8 +260,16 @@ for await (const record of parser) {
     continue;
   }
   // Hard guard (design rule 2): the primary key never travels - silently
-  // dropped, whatever the mapping says.
-  delete out[ID_COLUMN];
+  // dropped, whatever the mapping says - except a Typed Number key of the
+  // target's own prefix and digits, which the mapping kept on purpose.
+  if (KEEPS_KEYS) {
+    const why = typedNumberProblem(out[ID_COLUMN]);
+    if (why) {
+      rowFailed += 1;
+      failed.push({ batchIndex: -1, row: record, error: `${ID_COLUMN}: ${why}` });
+      continue;
+    }
+  } else delete out[ID_COLUMN];
   if (NATURAL_KEY) {
     const key = String(out[NATURAL_KEY]);
     if (seenInFile.has(key)) {
@@ -263,6 +285,14 @@ for await (const record of parser) {
   if (batch.length >= BATCH_SIZE) await flush();
 }
 await flush();
+
+// Keys written by the import do not move the entity's counter: fix_id_sequence moves it past the highest number, so
+// the next record the platform numbers does not take a key the file used.
+if (KEEPS_KEYS && inserted > 0) {
+  const res = await pgRequest({ method: "POST", path: "/rpc/fix_id_sequence", body: { p_table: TABLE } });
+  if (res.code !== 0) { console.error(`fix_id_sequence failed; the next new record may take a key the file used:\n${res.stderr || res.stdout}`); process.exit(1); }
+  console.error(`fix_id_sequence: the counter of ${TABLE} is past the imported keys`);
+}
 
 // ---------------------------------------------------------------- verify --
 const finalCount = await serverCount();

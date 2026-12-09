@@ -2,6 +2,14 @@
 
 `select_rule` is declared on `create_entity` / `update_entity` (see `data-modeling.md`) and compiled into a per-row `FOR SELECT` RLS policy. Its central operator is `{"has_permission": "<permission_code>"}` — returns `true` when the caller holds the permission, `false` otherwise, and never throws for a missing permission (a read without a valid session is refused with `42501` before any rule runs); the full operator vocabulary lives in `jsonlogic.md` § Platform-extension operators.
 
+## Contents
+
+- Storage and lifecycle; the return contract; reserved variables (`$today`, `$now`, `$user_id`, `$role_ids`)
+- Platform-extension operators; how a rule replaces `view_permission` for reads; the authoring consequence; performance
+- Examples: owner-or-public, case management, tiered audience with `has_permission`, a visibility column
+- A bare `null` clause; permission names checked before the rule is written; `has_permission`, never `require_permission`
+- Out-of-rule alternatives; setting and removing a rule; the risk on an entity with records
+
 ---
 
 ### Row-level read access via `select_rule` (entity-level JsonLogic)
@@ -28,6 +36,7 @@ A non-boolean result is tested for truthiness: `false`, `0`, `null` and the empt
 | `$today` | `date` | Current date in UTC at evaluation time. |
 | `$now` | `date-time` | Current timestamp in UTC at evaluation time. |
 | `$user_id` | number (`int64`) | The `users.id` of the authenticated user performing the read. |
+| `$role_ids` | array of numbers | The ids of the caller's roles: `{"in": [{"var": "assigned_role"}, {"var": "$role_ids"}]}` shows the records in the queue of one of the caller's roles. |
 
 There is no `$old` and no `$mode` on a read; do not use them in `select_rule`.
 

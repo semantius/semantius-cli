@@ -2,6 +2,15 @@
 
 The Step 0 hard-gate read for `semantius-importer`: everything the import workflow needs from `use-semantius`, condensed. This file is a distillation, not the authority — **`../../use-semantius/` wins on any conflict**. Consult the full references on demand:
 
+## Contents
+
+- [1. CLI call forms](#1-cli-call-forms)
+- [2. Response shapes](#2-response-shapes)
+- [3. Catalog writes, in mandatory order](#3-catalog-writes-in-mandatory-order)
+- [4. Updates](#4-updates)
+- [5. postgrestRequest (business rows)](#5-postgrestrequest-business-rows)
+- [6. Deep links](#6-deep-links)
+
 | Situation | Read |
 |---|---|
 | FK modeling depth (reference vs parent semantics, junctions, delete modes) | `../../use-semantius/references/data-modeling.md` |
@@ -65,7 +74,7 @@ bun "<skill-folder>/../use-semantius/references/call-file.ts" create_entity <run
 - `entity_type`, `view_permission` and `edit_permission` come from the entity's class and write tier; the rules are in `use-semantius` (`data-modeling.md` → "Classifying an entity", `rbac.md` → "Choosing an entity's permissions"). Never leave the class at `unclassified`.
 
 - `table_name` is **plural snake_case**. `module_id` is required and non-null. `singular_label`/`plural_label` are grammatically symmetric bare nouns ("Product"/"Products", never "Product Name").
-- **Auto-created on `create_entity`** — never `create_field` these: `id`, `label`, the `<label_column>` field, `created_at`, `updated_at`. `_label` and `<fk>_label` are read-time projections (absent from the fields catalog, never writable, never import targets). The computed `label` is likewise **not a PostgREST column**: `select=label` fails with `42703` (verified live) — to verify labels, select the `<label_column>` field instead.
+- **Auto-created on `create_entity`** — never `create_field` these: `id`, `label`, the `<label_column>` field, `created_at`, `updated_at`, `created_by`, `updated_by`. `_label` and `<fk>_label` are read-time projections (absent from the fields catalog, never writable, never import targets). The computed `label` is likewise **not a PostgREST column**: `select=label` fails with `42703` (verified live) — to verify labels, select the `<label_column>` field instead.
 - `create_entity` titles the auto-created label field: the label column in words without the entity's singular at its start (`product_name` → "Name"; a column ending in `_number`, `_no`, `_id` or `_code` keeps it: "Product Code"). When the CSV implies a better title, pass it as `label_column_label` in the `create_entity` payload; no `update_field` follows (use-semantius `data-modeling.md` → "Customizing the label field's title").
 - **Never create or import into `users`** or other platform built-ins.
 
@@ -89,12 +98,14 @@ Properties the importer uses:
 | `format` | Open vocabulary; the importer passes the csvschema verdict through (`string`, `multiline`, `integer`, `number`, `date`, `date-time`, `boolean`, `enum`, `email`, `url`, ...; also `rating`, `color`, `icon`, see data-modeling.md). `enum` requires `enum_values` (never `select`). Monetary values: `number` + `precision`. |
 | `precision` | `number` only; digits after the decimal (default 2). |
 | `input_type` | `default`, `required` (mandatory, enforced by the platform), `readonly`, `disabled`, `hidden`. **There is no `required` column and no `is_nullable`** — sending either fails. Never target live `readonly`/`disabled` fields with an import. |
-| `field_order` | Display order. **Omit it**: the platform appends each new field after the entity's existing ones in array order, so the CSV column order becomes the display order. Set it only when the user asks for a specific position, after reading the entity's live `field_order` values: the auto-created fields already hold positions (the label field sits at 20), and a tie renders in an unpredictable order without any error. Choose a value strictly between the two live neighbors the field should sit between (e.g. 25 between 20 and 30), or above the highest value below 900000 to put it last. The automatic numbering ignores values from 900000 up (`created_at` and `updated_at` sit at 999998 and 999999); keep every other field below 900000. |
+| `field_order` | Display order. **Omit it**: the platform appends each new field after the entity's existing ones in array order, so the CSV column order becomes the display order. Set it only when the user asks for a specific position, after reading the entity's live `field_order` values: the auto-created fields already hold positions (the label field sits at 20), and a tie renders in an unpredictable order without any error. Choose a value strictly between the two live neighbors the field should sit between (e.g. 25 between 20 and 30), or above the highest value below 900000 to put it last. The automatic numbering ignores values from 900000 up (the audit fields sit from 999990 to 999998: `updated_at`, `updated_by`, `created_at`, `created_by`); keep every other field below 900000. |
 | `width` | `"default"` unless a layout need exists. |
 | `unique_value` | `true` enforces DB-level uniqueness (the "mark this field unique" answer; the import then skips rows whose value already exists). On an existing field it fails when live duplicates exist. |
 | `searchable` | `true` adds the field to full-text search. |
 | `default_value` | Always on a required enum (its automatic default is `''`, which a required enum refuses), and when the zero value is wrong. Always a value, never a label. |
 | `reference_table` (+ `reference_delete_mode`) | **Mandates `format: "reference"` or `"parent"`** — never combine `reference_table` with a scalar format. Delete modes: `restrict`, `clear`, `cascade`. |
+
+**A `reference_table` may carry a filter after a colon** (`users:is_active`), which narrows the web app's pick list only: the target entity is the part before the colon, and the import's references are not checked against the filter.
 
 **Nullability is computed from `format`**: only `reference`, `date`, `time`, `date-time` and `uuid` accept NULL; every other format is NOT NULL with a zero-value default when `default_value` is blank (`''`, `0`, `false`, `[]` for `array`, `{}` for other JSON; `0` for `rating` means not rated; an `enum` defaults to `''`, which a required enum refuses; a `duration` defaults to no time and a `binary` to no bytes). This drives the empty-cell policy in schema-mapping.md section 7.
 

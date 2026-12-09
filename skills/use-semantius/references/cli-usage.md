@@ -1,6 +1,14 @@
 # semantius Usage Reference
 
-Sections: Installation (Installing from an agent) · Credentials Setup (How a person connects · Delegated vs. dedicated access · Checking the connection · Signing the user in · Host, first match wins · Credential, first match wins · Sessions · API keys · Where `.env` files are read from) · All Commands (Options) · Example Command Output · Workflow Pattern · Passing Arguments · Shell Chaining Patterns · Advanced Chaining Examples · Moving Entities and Modules Between Hosts · Connection Pooling (Daemon) · Connection Model · Auto-Retry · Error Reference (Exit Codes) · PostgREST Filter Operators
+## Contents
+
+- Installation (Installing from an agent)
+- Credentials Setup: How a person connects · Delegated vs. dedicated access · Checking the connection · Signing the user in · Host, first match wins · Credential, first match wins · Sessions · API keys · Where `.env` files are read from
+- All Commands (Options) · Example Command Output · Workflow Pattern · Passing Arguments
+- Shell Chaining Patterns · Advanced Chaining Examples
+- Moving Entities and Modules Between Hosts (Files on the local disk)
+- Connection Pooling (Daemon) · Connection Model · Auto-Retry
+- Error Reference (Exit Codes) · PostgREST Filter Operators
 
 ## Installation
 
@@ -81,7 +89,8 @@ The current host outranks `SEMANTIUS_HOST` / `SEMANTIUS_ORG` and every `.env`, a
 3. **Exit `1` with `MISSING_ENV_VAR`, or exit `5`:** run `semantius whoami`. It prints `host` and `host_source` before it contacts the host; with no host configured it prints only the `MISSING_ENV_VAR` error.
    - **A deliberate key or token:** if the error names `SEMANTIUS_API_KEY` or `SEMANTIUS_JWT` (for example `API_KEY_REJECTED`) and that setup is deliberate (CI, a pre-authenticated agent), show the error and stop: pinning a host would quietly switch it to a personal session. When unsure, ask the user whether to fix the key or sign in instead.
    - **Otherwise sign the user in with `use`.** When `host_source` is `current`, use that host. Otherwise ask the user which host, offering the one `whoami` named; a user with no instance yet signs up at https://app.semantius.com to get their host (`<org>.semantius.app`). Never pick it yourself: `use` changes the host for every directory on the machine, and a host from a project `.env` is that project's default, not the user's choice for the machine. Run it as "Signing the user in" describes, then probe again.
-4. **Anything else:** another exit `1` (such as `HOST_CONFLICT` or a config error), exit `4`, or "required audience not found" (the server rejecting the token's audience, a server-side configuration problem). Show the error verbatim and stop.
+4. **Exit `4` with `90013`:** the signed-in user is disabled. Only an administrator can enable them again: say so and stop. `90006` means the user has no record yet: signing in through the web app once creates it.
+5. **Anything else:** another exit `1` (such as `HOST_CONFLICT` or a config error), exit `4`, or "required audience not found" (the server rejecting the token's audience, a server-side configuration problem). Show the error verbatim and stop.
 
 ### Signing the user in
 
@@ -535,19 +544,40 @@ semantius call utils/export_entities '{"names":"accounts","exclude_schema":true,
 semantius call utils/import_entities '{"path":"accounts.json"}'
 ```
 
-- **What travels.** `export_module` writes the module, its permissions, permission hierarchy, roles and grants, then its entities with their fields and records. `export_entities` writes entities, fields and records. Metadata is keyed by name (`module_name`, role `slug`, `permission_name`), never by a host's ids. Metadata and system tables (`users`, `roles`, `entities`, …) cannot be exported.
-- **Records keep their ids.** The import upserts by the entity's id column, so it overwrites any target row with the same id. References between exported tables keep their values; references to other tables keep their ids too, so their target rows must exist. References to `users` travel as `{"external_id": …}`: a user's numeric id differs between hosts, `external_id` does not. An unknown `external_id` is an error.
+- **What travels.** `export_module` writes the module, its permissions, permission hierarchy, roles and grants, then its entities with their fields and records. `export_entities` writes entities, fields and records. Metadata is keyed by name (`module_name`, role `slug`, `permission_name`), never by a host's ids. Metadata and system tables (`users`, `roles`, `entities`, …) cannot be exported, nor an attachment table `<entity>_links`; the platform's own entities (`tasks`, `files`, `comments`) only with `exclude_schema`.
+- **Files, attachments.** A file field travels with its bytes, base64 (`exclude_files: true` leaves them out, and the import then leaves the target's files alone). The `entity_attachables` pairs that touch an exported entity travel, and so do the further records an exported attachable record is attached to (its rows of `<entity>_links`). `include_attachments: true` adds the records attached to the exported ones as their parent (tasks, files, comments), with their own attachments; a record attached to an exported one only as a further record, with no exported parent, is left out and counted in `attachments_skipped`. A record reference (`attached_to`) is written `<table>:<key>`, a user, role or module in it by name.
+- **Not in a record:** filter fields (computed), multi-reference fields (their values are the junction's records), `created_by` and `updated_by`.
+- **Records keep their ids.** The import upserts by the entity's id column, so it overwrites any target row with the same id. References between exported tables keep their values; references to other tables keep their ids too, so their target rows must exist. References to `users`, `roles` and `modules` travel by name instead, as `{"external_id": …}`, `{"slug": …}` and `{"module_name": …}`: their ids differ between hosts, those names do not. A name the target lacks is an error. `import_module` writes the file's module and roles before the records, so a record may name them. A record the import creates keeps the file's `created_at`; the target records the importing user in `created_by` and `updated_by`, and a record it changes names that user in `updated_by`. A key from a counter (a number, or a Typed Number such as `TASK-7`) of an attached record that the target holds attached to another record stops the import before anything is written.
 - **Re-runs are cheap.** Every step reads the target first and writes only what differs, so re-running a failed import resumes it, and re-importing unchanged data writes nothing. Nothing is ever deleted, and there is no transaction across requests.
-- **`import_entities` with `"check": true` writes nothing.** It checks the file's records against the catalog (tables, columns, ids, required fields, enum values, the records and users a relationship names) and lists every problem in one answer; the call fails when there is one. It does not evaluate validation rules: a record those refuse still stops the import.
-- **A record written by hand names itself `<prefix>_sr<n>`** (`candidate_sr1`) where its entity has a TypeID key, in its id and in every relationship to it. The import stores the TypeID `<prefix>_0sr<n>` padded with `x` to 26 characters; an export never writes the short form. Sample data is written this way (`seed-data.md`).
+- **`import_entities` with `"check": true` writes nothing.** It checks the file's records against the catalog (tables, columns, keys with their prefix and digits, required fields, enum values, file values, the records, users, roles and modules a relationship or record reference names, attached keys the target holds elsewhere) and the definitions (reserved names, a reference whose table changes), and lists every problem in one answer; the call fails when there is one. It does not evaluate validation rules: a record those refuse still stops the import.
+- **A record written by hand names itself `<prefix>_sr<n>`** (`candidate_sr1`) where its entity has a Typed Id key, in its id and in every relationship to it. The import stores the Typed Id `<prefix>_0sr<n>` padded with `x` to 26 characters; an export never writes the short form. Sample data is written this way (`seed-data.md`). A Typed Number key (`TASK-12`) is written as it is, with the entity's prefix and its `type_digits` (`INC-0000042`).
 - **Records of an `is_a` or `has_a` entity** are inserted when new and patched when changed, since the platform refuses an upsert on one (`entity-families.md` → "Writing").
 - **`import_entities` also takes a module file**, importing only its entities (their module must exist on the target). `import_module` needs a module file.
-- **The target needs the `fix_id_sequence` RPC**, which moves each table's id sequence past the imported ids. It needs the entity's `edit_permission` and the entity visible to the user in the catalog; anybody else gets `42501` with `hint.code` `90106`, and an admin who names a table that is no entity gets `90231`. A target without it answers `PGRST202`, and the import then stops before writing any record.
+- **The target needs the `fix_id_sequence` RPC**, which moves each table's id sequence, or Typed Number counter, past the imported ids. It needs the entity's `edit_permission` and the entity visible to the user in the catalog; anybody else gets `42501` with `hint.code` `90106`, and an admin who names a table that is no entity gets `90231`. A target without it answers `PGRST202`, and the import then stops before writing any record.
 - **Validation rules and `select_rule`** are written once the fields exist and **before any record**, so a first import and a re-import meet the same rules. A record that violates the exported rules fails the import instead of being written: a file exported from a host whose rules were added after its data may not import cleanly. That is intended, not transient: fix the data or the rule, don't retry.
 - **`id_type`** (the entity's key type) and **`id_refentity`** are sent on create only; both are locked once the table exists, so a re-import onto an existing entity leaves them alone.
 - **The file** is valid JSON with metadata pretty-printed and one record per line, so a committed file diffs record by record. A re-export of unchanged data is byte-identical.
 - An export contains only the rows this user can see, and only the entities whose catalog rows the user sees (with the entity's view or edit permission, or `admin`), and it is not a snapshot of a source that is written to meanwhile. The tools always talk to the host's PostgREST directly: `--crud-mcp` and a `crud.postgrest` URL in the config file do not apply, and an authentication failure exits 4, not 5. A static `SEMANTIUS_JWT` is not refreshed, so it can expire during a long run.
 - Records are compared as PostgREST prints them, so between hosts whose databases use different time zones every timestamp differs and every row is rewritten. A table with several hundred columns can exceed a proxy's URL limit (nginx: 8 KB), since reads and writes list every column.
+
+### Files on the local disk
+
+`upload_file`, `download_file` and `list_attachments` move files between the disk and the file fields of records, which `postgrestRequest` cannot (it reads `get_file_content` as text). A record is `<table>:<key>`. Their parameters, and file fields and attachments themselves: `attachments-and-files.md`.
+
+```bash
+# Into a file field of a record, or as a new files record attached to it
+semantius call utils/upload_file '{"path":"scan.pdf","record":"orders:42","field":"invoice"}'
+semantius call utils/upload_file '{"path":"scan.pdf","record":"orders:42"}'
+
+# A file field to a file or a folder; every file attached to a record into a folder
+semantius call utils/download_file '{"record":"orders:42","field":"invoice","path":"invoice.pdf"}'
+semantius call utils/download_file '{"record":"orders:42","path":"orders-42/"}'
+
+# What is attached to a record, as its parent or as a further record, by attachable entity
+semantius call utils/list_attachments '{"record":"orders:42"}'
+```
+
+The size and sha256 the host stores are checked against the bytes, both ways; a download is written to `<path>.part` and renamed only when complete. In a folder a file keeps the name the host gives it, made safe for every OS and unique. `overwrite: true` replaces a file that exists.
 
 ---
 

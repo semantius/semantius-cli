@@ -2,6 +2,18 @@
 
 How to turn a `get_csvschema` result into a Semantius field plan: the introspection contract, the format mapping, the review rules (enums, reserved columns, FK candidates, label column), the empty-cell policy, and the change-classification rules for existing entities.
 
+## Contents
+
+- [1. The csvschema contract](#1-the-csvschema-contract)
+- [2. Format mapping](#2-format-mapping)
+- [3. Enum review (mandatory for every `enum` column)](#3-enum-review-mandatory-for-every-enum-column)
+- [4. Field names and reserved columns](#4-field-names-and-reserved-columns)
+- [5. FK candidates](#5-fk-candidates)
+- [6. Label column and mandatoriness](#6-label-column-and-mandatoriness)
+- [7. Empty-cell policy](#7-empty-cell-policy)
+- [8. The mapping artifact (`mapping.json`)](#8-the-mapping-artifact-mappingjson)
+- [9. Existing entities: field diff and change classification](#9-existing-entities-field-diff-and-change-classification)
+
 This file is the importer's rulebook. The mechanics of every CLI call it names (`create_field` payload shapes, nullability, `--single` reads) live in `use-semantius` and win on any conflict.
 
 ---
@@ -103,7 +115,7 @@ The vocabulary is aligned, so most formats pass straight into `create_field`:
 | `date` | `date` | | pass ISO string through |
 | `date-time` | `date-time` | | pass ISO string through |
 | `boolean` | `boolean` | | map the detected raw pair to `true`/`false` |
-| `string` | `string`, or `multiline` when the field name matches the multiline heuristic (`description`, `notes`, `body`, `comment`, `summary`, `details`, `rationale`) | | pass through |
+| `string` | `string`, or `multiline` when the field name matches the multiline heuristic (`description`, `notes`, `body`, `comment`, `summary`, `details`, `rationale`). Text from a file is plain text, so a CSV column never becomes `markdown` | `searchable` (sent on every field: `true` for a column people search by, such as names and notes; `false` otherwise, since a searchable text field added to a table with records rebuilds its search index) | pass through |
 | `enum` | reviewed first, see section 3 | `enum_values: [...]` when confirmed | pass through |
 | (chosen in section 3, or the format of an existing target field) | `rating` | | parse as integer; a value outside 0–5 fails the row |
 | (the format of an existing target field) | `color`, `icon` | | pass through |
@@ -137,7 +149,7 @@ Because of quirk 1, treat every `enum` verdict as a claim to verify, not a fact.
 | readable labels (`On hold`, `Key account`) | genuine `enum`: propose snake_case values with the file's text as the label, `{"value": "on_hold", "label": "On hold"}`; records store the value and the import translates each cell (the `coerce` enum branch matches a value, then a label, case-insensitively) |
 | longer free text, names, or values that clearly continue beyond the sample | `string`; the low cardinality is an artifact of a small file |
 
-**Values and labels.** An `enum_values` entry is a value or a `{"value", "label"}` object with an optional `description`, `color` and `icon`; records, `default_value` and comparisons always use the value. An enum field the import creates gets every entry as an object with a `label` and a `color`, and an `icon` that fits its meaning (none when no Lucide icon fits), by the rules in `../../use-semantius/references/data-modeling.md` → "Enum values and labels" and "Enum colors"; check each icon with `bun "<skill-folder>/../use-semantius/references/lucide-icon-checker.ts" <name…>`. Against an existing field, compare by value: a file holding the labels of a live field's entries is not a mismatch (the import translates them), and a difference in labels or hints is cosmetic.
+**Values and labels.** An `enum_values` entry is a value or a `{"value", "label"}` object with an optional `description`, `color` and `icon`; records, `default_value` and comparisons always use the value. An enum field the import creates gets every entry as an object with a `label` and a `color`, and an `icon` that fits its meaning (none when no Lucide icon fits), by the rules in `../../use-semantius/references/fields.md` → "Enum values and labels" and "Enum colors"; check each icon with `bun "<skill-folder>/../use-semantius/references/lucide-icon-checker.ts" <name…>`. Against an existing field, compare by value: a file holding the labels of a live field's entries is not a mismatch (the import translates them), and a difference in labels or hints is cosmetic.
 
 Genuine enum extras: consider whether the CSV plausibly contains every lifecycle value. A 30-row export may miss states. When the user knows more values exist, add them to `enum_values` now; adding later is also possible via `update_field`.
 
@@ -162,6 +174,7 @@ The util's `field_name` suggestions are mechanically valid. The skill still veri
 | `id_type` | Map a column to `id`? |
 |---|---|
 | `bigint`, `text` | Yes: the caller supplies the key; every row needs one |
+| `typenumber` | Only a column whose every value is the entity's prefix, `-` and a number at its digits (`INC-42`, or `INC-0000042` with `type_digits` 7, read from `read_entity` with `type_prefix,type_digits`): it maps to `id`, `mapping.json` gets `typed_number: {"prefix": "INC", "digits": 0}`, and the import script moves the entity's counter past the imported keys (`fix_id_sequence`) after the load. A row whose key does not match fails on its own. Any other column is not mapped, and the platform numbers the records |
 | `auto_increment`, `uuid`, `typeid`, `is_a` | No: the database generates it |
 | `has_a` | Only when the file holds the ids of existing base records to attach to; without it, each row creates a base record too |
 
@@ -172,15 +185,16 @@ The util's `field_name` suggestions are mechanically valid. The skill still veri
 
 **The unique-key question (user-facing wording).** Any column that identifies a row in the source (an id, a code, a reference number) is a candidate. Ask once, in plain words: *"`<Header>` looks like a unique id from the source. Mark `<field>` as unique so re-running this import skips rows that are already there?"* Options: **Unique** (Recommended) — `unique_value: true` goes on the field, `natural_key` in `mapping.json` names it, the import skips rows whose value already exists; **Not unique** — plain insert, re-running the file inserts every row again. The phrase "natural key" is internal (`mapping.json`) and never appears in a question or a plan; the user decides about **uniqueness**. There is no "update existing rows" option: the import is insert-only.
 
-**Other reserved-name collisions.** `label`, the `<label_column>` field, `created_at`, and `updated_at` are auto-created; `_label` and `<fk>_label` are read-time projections. None may be targeted by `create_field`:
+**Other reserved-name collisions.** `label`, the `<label_column>` field, `created_at`, `updated_at`, `created_by` and `updated_by` are auto-created; `_label` and `<fk>_label` are read-time projections. None may be targeted by `create_field`:
 
 | Normalized field name | Default resolution | Alternatives (present all collisions in one question) |
 |---|---|---|
 | `created_at`, `updated_at` | skip (platform-owned timestamps; the platform sets its own) | rename to `source_created_at` / `source_updated_at` when the historical values matter |
+| `created_by`, `updated_by` | skip (the platform records the importing user in both and replaces any value an import sends, so the source system's users never land there) | none: the column is not imported |
 | `label` | rename to `source_label` | skip; or choose it as the label column (section 6), which makes it the auto-created field |
 | anything ending `_id_label` or starting `_` | already avoided by the util's normalizer; if a manual rename reintroduces it, reject the rename | |
 
-**Manual renames to reserved names are rejected in the review loop**: the target entity's `id_column` (default `id`, read from the live entity — never assumed), `label`, `created_at`, `updated_at`, and the chosen label column are never valid `field_name` targets. As a second line of defense the import script **silently strips the entity's primary key column from every payload**, so a mapping mistake cannot send an explicit id (import-script-template.md design rule 2; the script reads `id_column` from mapping.json, filled from the live entity).
+**Manual renames to reserved names are rejected in the review loop**: the target entity's `id_column` (default `id`, read from the live entity — never assumed), `label`, `created_at`, `updated_at`, `created_by`, `updated_by`, and the chosen label column are never valid `field_name` targets. As a second line of defense the import script **silently strips the entity's primary key column from every payload**, so a mapping mistake cannot send an explicit id (import-script-template.md design rule 2; the script reads `id_column` from mapping.json, filled from the live entity).
 
 Record every decision in the mapping (section 8); renamed columns keep their raw `header` key so the script can still find them in the CSV.
 
@@ -301,6 +315,7 @@ Top-level keys:
 |---|---|
 | `table` | Target `table_name`. |
 | `id_column` | Copied from the target entity's live `id_column` property (`read_entity`; `id` for entities this skill just created). The import script's payload guard keys on it. |
+| `typed_number` | Only for an existing target with `id_type` `typenumber` whose key column the file carries (section 4): `{"prefix": "<type_prefix>", "digits": <type_digits>}` from `read_entity`. The script then keeps each key that matches and calls `fix_id_sequence` after the load; without it, the key column is stripped like any other. |
 | `natural_key` | Optional. Names the **field** (not header) the user chose to mark unique (`unique_value: true` on that column). The import skips rows whose value already exists in the table; existing rows are never modified. Absent/null: plain insert, re-running duplicates rows. Internal name only — user-facing wording is "unique key" / "marked unique". |
 | `on_exists` | Not a key of the mapping: the import is insert-only. `render-plan.ts` warns about any value but `"insert"`, and `import.ts` refuses to run with one; do not write the key. |
 | `expected_records` | The introspection wrapper's `record_count` on a full scan; `null` when the scan was capped. The import verifies `parsed` against it (section 9). |
@@ -324,7 +339,7 @@ Per column:
 
 ## 9. Existing entities: field diff and change classification
 
-When the target entity already exists, diff the approved mapping against the live fields (`read_field '{"filters": "table_name=eq.<table>"}'`). **For an `is_a` / `has_a` entity the fields are the family's**: `read_field` lists only the fields the entity owns, so walk `id_refentity` up with `read_entity` and read every level at once (`table_name=in.(<entity>,<base>,…)`); a column may map to an inherited field like to an own one (platform facts: `../../use-semantius/references/entity-families.md`). Such an entity is imported with plain inserts (never an upsert, `42P10`). Never target live fields with `input_type` `readonly` or `disabled`, and never the `_label` / `<fk>_label` projections.
+When the target entity already exists, diff the approved mapping against the live fields (`read_field '{"filters": "table_name=eq.<table>"}'`). **For an `is_a` / `has_a` entity the fields are the family's**: `read_field` lists only the fields the entity owns, so walk `id_refentity` up with `read_entity` and read every level at once (`table_name=in.(<entity>,<base>,…)`); a column may map to an inherited field like to an own one (platform facts: `../../use-semantius/references/entity-families.md`). Such an entity is imported with plain inserts (never an upsert, `42P10`). Never target live fields with `input_type` `readonly` or `disabled`, never the `_label` / `<fk>_label` projections, and never a field of format `filter` (computed), `multi-reference` (its values are records of a junction), `file` (a file is uploaded, `upload_file`) or `reference-polymorph` (`attached_to`): a CSV column that matches one by name is dropped and named in the change report. A live `reference_table` may carry a filter after a colon (`users:is_active`): the target entity is the part before it.
 
 Four diff buckets:
 
@@ -345,7 +360,7 @@ Four diff buckets:
 | Make a field required / optional | `update_field` with `input_type: "required"` / `"default"` |
 | Change `precision` on a `number` field | `update_field` |
 | Add values to `enum_values` | `update_field` (extend, never silently remove values that live rows may use). `enum_values` is replaced as a whole, so send every live entry back with all of its keys (`label`, `description`, `color`, `icon`) plus the new values |
-| Format change within the same PostgreSQL type (the format → type table in `use-semantius/references/data-modeling.md`) | `update_field`, e.g. `string` ↔ `multiline` ↔ `html` ↔ `code` (all text) |
+| Format change within the same PostgreSQL type (the format → type table in `use-semantius/references/fields.md`) | `update_field`, e.g. `string` ↔ `multiline` ↔ `markdown` ↔ `html` ↔ `code` (all text) |
 | Retitle a field, adjust `field_order` / `width` | `update_field` |
 
 `update_field` is keyed by the composite id: `{"id": "<table>.<field>", "data": {...}}`, and the payload carries **only** the changing keys.
@@ -354,9 +369,9 @@ Four diff buckets:
 
 | Change | Why | Alternatives |
 |---|---|---|
-| Format change across Postgres primitives (`string` → `date`, `integer` → `string`, `number` → `boolean`, ...) | The platform rejects it; existing data cannot be retyped in place | coerce in the import script into the **live** format when lossless (e.g. CSV `integer` into live `string`); drop the column; report only; or abort and let the user remodel (abort is never a listed option on the mismatch question: the user types "stop" into its free-text slot) |
+| Format change across Postgres primitives (`string` → `date`, `integer` → `string`, `number` → `boolean`, ...), or into or out of `reference` / `parent` (`90289`) | The platform rejects it; existing data cannot be retyped in place | coerce in the import script into the **live** format when lossless (e.g. CSV `integer` into live `string`); drop the column; report only; or abort and let the user remodel (abort is never a listed option on the mismatch question: the user types "stop" into its free-text slot) |
 | Removing `enum_values` in use (compared by value) | Would orphan existing rows | leave the value; treat the CSV's smaller set as a subset |
-| Touching auto-generated fields (`id`, `label`, `<label_column>` structure, `created_at`, `updated_at`) | Platform-owned | section 4 renames on the CSV side instead |
+| Touching auto-generated fields (`id`, `label`, `<label_column>` structure, `created_at`, `updated_at`, `created_by`, `updated_by`) | Platform-owned | section 4 renames on the CSV side instead |
 
 Coercion direction matters: a CSV `integer` column imports losslessly into a live `string` field; a CSV `string` column does **not** import into a live `integer` field unless every value parses. When the user picks coerce-in-script, the script validates per row and routes failures to the failed-rows capture rather than aborting the batch.
 

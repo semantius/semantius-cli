@@ -2,6 +2,21 @@
 
 _Read this when the user asks you to build or set up something new that needs its own records, however it is phrased: a module, app, platform, system, tracker or tool, or "a way to see and manage X" ("build my SaaS management platform", "set up a vendor tracker", "I need a way to track renewals"). Adding a field, entity or permission to an existing module is not a build._
 
+## Contents
+
+- [Default deliverable](#default-deliverable)
+- [Model it like the leading products](#model-it-like-the-leading-products)
+- [Order of a build](#order-of-a-build)
+- [Decide per entity](#decide-per-entity)
+- [Settle matches and choices locked at creation](#settle-matches-and-choices-locked-at-creation)
+- [Confirm the entity list](#confirm-the-entity-list)
+- [The sample-data question](#the-sample-data-question)
+- [Sample-data size](#sample-data-size)
+- [Verify, then stop](#verify-then-stop)
+- [Only when the user asked](#only-when-the-user-asked)
+- [Final response](#final-response)
+- [After the seed](#after-the-seed)
+
 A build request means: create the module, its entities, fields, relationships, permissions and roles, then return the module's UI link. It does not mean a large sample dataset, a spec, a diagram, CSV exports or an analytics report. Deliver the smallest result that satisfies the request; the user asks for more when they want more.
 
 ## Default deliverable
@@ -18,7 +33,7 @@ When the request is similar to a well-known domain, the module follows how that 
 
 1. **Pick two or three leading products** for the domain (a CRM: Salesforce, HubSpot), from the market segment the request names: a company size, or a segment such as enterprise or small business. When it names none, take the leaders of the mid-market, the products that companies of about 100 to 1,000 people buy and set up without an implementation partner. A product the user names to mirror is always one of them. Take their shape from what you know of the category: the set of records, the fields a user expects on each, the lifecycle states and which role takes each step, and how the records relate. Do not search to confirm a shape you already hold. Search only when the domain is niche or vertical and your knowledge is thin, the category is newer than your knowledge, the user names a product to mirror, or the model depends on a regulated standard whose exact identifiers matter (control IDs, tax codes, statutory leave types; never invent these). When you search, make one pass per product, for its shape only (its API or data-model reference, not feature or pricing pages), and then stop.
 2. **Keep what the products agree on, plus the mechanism the user's goal turns on.** To find what they agree on, work out, without showing it, each product's own list of records under that product's names for them, then match the lists: a record two or more of them keep is one they agree on, whatever each calls it (one CRM's Deals are another's Opportunities). Each such record is an entity of the outline or, when the user's goal does not need it, a next step in the final response with its reason. The mechanism is the one or two details that make the module better than a spreadsheet, even when only one product has it (a request to never miss a renewal needs a notice deadline computed from the auto-renew flag and the notice period). Skip what only one product has otherwise.
-3. **Name things by our rules,** not the products' (`data-modeling.md` → "Entity Naming Rules" and "Field Naming Rules"). A product's own names are used only when the user asks to follow them.
+3. **Name things by our rules,** not the products' (`data-modeling.md` → "Entity Naming Rules", `fields.md` → "Field Naming Rules"). A product's own names are used only when the user asks to follow them.
 4. **Build only what the user's goal needs.** The products are the benchmark for structure, not a feature checklist. Leave out modules of theirs the request does not touch.
 5. **Tell the user what the module is based on, once.** Two or three lines that open the message confirming the entity list ("Confirm the entity list"), with no question of their own: the products it follows, where their shape comes from, the mechanism from step 2, and any deliberate difference from the products. The source is one of two, and only the one used is named: "from my knowledge of the category", or "checked with a search" when a search in this session returned the products. The final response does not repeat these lines.
 
@@ -26,9 +41,9 @@ Each field, entity and permission is then created under the rules that already g
 
 ## Order of a build
 
-`preflight.md` runs first (`SKILL.md` → "Environment Setup"). Steps 1 to 4 need only this file, plus `entity-families.md` when the outline contains an `is_a` / `has_a` family, and `data-modeling.md` → "Choosing the key type" for step 1 and "Choosing the Right Format" for step 3; read nothing else before them, and do not run `lucide-icon-finder.ts`: icons are chosen in step 5, from the confirmed model.
+`preflight.md` runs first (`SKILL.md` → "Environment Setup"). Steps 1 to 4 need only this file, with its "Decide per entity", plus `entity-families.md` when the outline contains an `is_a` / `has_a` family, and `data-modeling.md` → "Choosing the Right Format" for step 3; read nothing else before them, and do not run `lucide-icon-finder.ts`: icons are chosen in step 5, from the confirmed model.
 
-1. Outline the entities, after taking the shape of the leading products when the domain is well known, and compare the outline with the instance (`SKILL.md` → "Before any new entity: compare it with the instance"). Also take the key prefix of every new entity that takes `typeid` or `is_a`, its singular (`data-modeling.md` → "Choosing the key type"), and read the prefixes in use with one `read_entity` (`id_prefix=in.(<the chosen prefixes>)`); an entity with an `auto_increment` key has no prefix.
+1. Outline the entities, after taking the shape of the leading products when the domain is well known, and compare the outline with the instance (`SKILL.md` → "Before any new entity: compare it with the instance"). Decide each entity's key type and prefix, attachments and multi-references by "Decide per entity" below, and read the prefixes in use with one `read_entity` (`type_prefix=in.(<the chosen prefixes>)`); an entity with an `auto_increment` key has no prefix.
 2. Settle what the comparison found, including a key prefix that is already taken (asked like a name clash), then any choice locked at creation (next section).
 3. Confirm the entity list (after that), in a message that opens with what the module is based on (above).
 4. Ask nothing more before the first write. Every question of steps 1 to 3 is asked on its own, one at a time, and the build waits for each answer. The sample-data question comes only with the final response (step 6).
@@ -42,11 +57,13 @@ Each field, entity and permission is then created under the rules that already g
       bun "<skill-folder>/references/module-rbac-setup.ts" --name "<Module Name>" --slug <module-slug> --description "<at most 60 characters>" --icon <icon-name>
       ```
       Take `module_id` from the first line of its output. On a non-zero exit, do what the last line it prints says; exit 1 means stop and tell the user, and only exit 3, a write the platform keeps refusing, can end in manual calls, after telling the user.
-   3. **Now read** `data-modeling.md`, `rbac.md` as far as the heading "Adding permissions and roles to an existing module", and any other reference whose condition in the Quick Decision Guide holds for the confirmed scope.
-   4. **Run the pass** in `data-modeling.md` → "Fields that apply only to some enum or boolean values" on every entity with an enum or a boolean, and read `jsonlogic.md` when it finds one. Then **write the access record** (`rbac.md` → "Restricted steps (gates)" → "The access record"): who does the everyday work, every other kind of person who uses the module in the leading products, for each new entity with a `workflow_state` the person who moves a record into each of its states, and whom each user field names. Its answers are the ones "Work out who takes each step" works out, on every build: before the list ("Confirm the entity list"), or, when no list was shown, now. It goes in the builder's `writeModel` call (step 7), which refuses a lifecycle the record does not cover, and so does `call-file.ts`.
+   3. **Now read** `data-modeling.md`, `fields.md`, `rbac.md` as far as the heading "Controls on a gate", `multi-reference-and-filters.md` when the model has a multi-reference or a filter field, and any other reference whose condition in the Quick Decision Guide holds for the confirmed scope, except `rbac.md` and `jsonlogic.md`: read the rest of those two only as the next two points say.
+      - Read `rbac.md` from "Controls on a gate" as far as "A gate in a `raci` module" only when "Work out who takes each step" gives a role other than the everyday person an approval (a step where one person authorizes what someone else prepared, and the record waits for it, as a purchase request does), a step the user asked four eyes for, or a step the leading products assign to one person per record (the hiring manager named on a job opening). When no entity list was shown, work out who takes each step now. A new module is never `raci`, so a build never reads "A gate in a `raci` module".
+      - Read `jsonlogic.md` only when the pass of step 5.4 finds a field that applies only to some enum or boolean values, or when the model needs a rule that the kit functions of `data-modeling.md` → "Mandatory Creation Order" do not build.
+   4. **Run the pass** in `fields.md` → "Fields that apply only to some enum or boolean values" on every entity with an enum or a boolean, and read `jsonlogic.md` when it finds one. Then **write the access record** (`rbac.md` → "Restricted steps (gates)" → "The access record"): who does the everyday work, every other kind of person who uses the module in the leading products, for each new entity with a `workflow_state` the person who moves a record into each of its states, and whom each user field names. Its answers are the ones "Work out who takes each step" works out, on every build: before the list ("Confirm the entity list"), or, when no list was shown, now. It goes in the builder's `writeModel` call (step 7), which refuses a lifecycle the record does not cover, and so does `call-file.ts`.
 
       No gate, bundle, role, grant, gate rule, control, stamp, named-person field or `select_rule` of a role is written by hand, and no `create_entity` payload carries one: step 8 writes them from the record, with each affected entity's class and `edit_permission`. A new entity gets its class from `data-modeling.md` → "Classifying an entity"; step 8 makes an entity with a gate `operational_workflow`.
-   5. **Finish the icons.** An enum entry takes its icon from the "Enum icons" table (`data-modeling.md` → "Enum values and labels"). When the table does not cover some entries, make one more `--batch -` call with all of them. Write no icon from memory: `call-file.ts` and `writeModel` refuse a name that is not a Lucide icon.
+   5. **Finish the icons.** An enum entry takes its icon from the "Enum icons" table (`fields.md` → "Enum values and labels"). When the table does not cover some entries, make one more `--batch -` call with all of them. Write no icon from memory: `call-file.ts` and `writeModel` refuse a name that is not a Lucide icon.
    6. **Write down every relationship field.** Before the first `create_entity`, write the relationship record: one entry for every `reference` and `parent` field, keyed `<table>.<field>`, with the facts the three questions of `data-modeling.md` → "Choosing the Right Format" turn on, taken from how the leading products handle these records. It goes in the builder's `writeModel` call as `relationships`, which writes `.tmp_deploy/relationships.json`; a build without a builder writes that file itself, beside its payloads. Each person is the everyday person, a role or a key of `people` in the access record of step 5.4:
       - `format` and `delete`: the field's format and delete mode, from the same section.
       - `savedWithout` (question 1): true when any way of saving the child (a form, a draft, an import, an integration) saves it without its parent, or when it must outlive its parent.
@@ -71,6 +88,36 @@ Each field, entity and permission is then created under the rules that already g
 
 No write happens before step 5. From the first write of step 5 to the final response, every response carries the next tool call, unless a problem only the user can resolve stops the build: a line of text sent alone ends the turn and leaves the build half done (`SKILL.md` → Golden Rule 12). The same holds for the seed, from the user's yes to the response after the seed.
 
+## Decide per entity
+
+Modeled, never asked: decide these for each new entity of the outline, from what its records are. A reused entity keeps what it has.
+
+**Key type** (`data-modeling.md` → "Choosing the key type" has the full rules):
+
+| The records | `id_type` | `type_prefix` |
+|---|---|---|
+| Are quoted by number: tickets, incidents, cases, requests, orders, invoices, purchase orders | `typenumber` (`INC-1`) | 2 to 5 uppercase letters for the plural: `INC`, `REQ`, `PO` |
+| Are a family base (`entity-families.md`) | `typenumber` when quoted by number, otherwise `typeid` | as above, or the singular (`vendor_contract`) |
+| Are an `is_a` subtype | `is_a` | its own, by its root's kind: the singular, or uppercase letters (`BUG` under `TASK`) |
+| Anything else | leave it out (`auto_increment`); `typeid` only when the user asked for ids that leave Semantius | none, or the singular for `typeid` |
+
+**Attachments** (`attachables_set`; `attachments-and-files.md` → "Which entities get tasks, files and comments"):
+
+| Switch on | When the entity's records |
+|---|---|
+| `files` | are records people collect documents, emails or photos for. A file with a fixed role (a contract's signed PDF) is a `file` field instead |
+| `comments` | are discussed by people over their life |
+| `tasks` | lead to work that is not the record itself (a contract to renew); never on records that are units of work with their own status and assignee |
+| none | junctions, `catalog` and `computed` entities, `parent` children shown on their parent's page, records a system writes |
+
+A kind of the platform's tasks, files or comments (an `is_a` subtype, such as project tasks) belongs to records of one entity, the one its records are made for (a project task to its project): an entity of the module, which switches the platform's entity on, or an entity the build reuses that has it switched on already. Each record names its record in `attached_to`, which gives it that record's access, and the kind takes no `reference` or `parent` field to that entity. A field to another entity stays (a project task's goal): it relates a record and gives it no access (`attachments-and-files.md` → "Records").
+
+**Multi-references:** on each pure junction (only its two `parent` fields), one `multi-reference` on the entity whose form people pick from (a project picks its skills); none when the junction has fields of its own or the entity is in a family (`multi-reference-and-filters.md`).
+
+**References to users:** `users:is_active` when a person picks the user (owner, assignee, approver); `users` when a rule or the platform fills it (`data-modeling.md` → "Relationships to users").
+
+**Long text** a person writes as prose is `markdown` with `searchable: true` (`fields.md` → "Choosing a text format").
+
 ## Settle matches and choices locked at creation
 
 Each match from the comparison is settled first, as `SKILL.md` → "Before any new entity: compare it with the instance" says.
@@ -85,7 +132,7 @@ Every build confirms its entity list before the first write, whatever its size. 
 
 The list and its choice go in one message with no tool call, which ends the turn. Never ask this with `AskUserQuestion` or a picker, on any host: text sent beside a tool call can be hidden from the user, and a dialog cannot show the list the user reads to choose.
 
-- Show one bullet per entity, with its plural label, a one-line purpose and its key relationships, including those to entities of other modules ("Contracts: what each vendor has signed; each belongs to a Vendor"; "Vendors: existing, in Procurement; view only"). A reused entity that will get its own view permission says so on its line.
+- Show one bullet per entity, with its plural label, a one-line purpose, its key relationships, including those to entities of other modules, and the tasks, files and comments it gets ("Contracts: what each vendor has signed; each belongs to a Vendor; with tasks, files and comments"; "Vendors: existing, in Procurement; view only"). A reused entity that will get its own view permission says so on its line.
 - **Work out who takes each step, without showing it.** This is the test in `rbac.md` → "Restricted steps (gates)":
   1. Work out the answers of the module's access record (step 5.4, `rbac.md` → "The access record"), taken from how the leading products split the work: who does the everyday work (they hold the module's Manager role, `<slug with - as _>_manager`), every other kind of person who uses the module, and, for each state of each new entity, the person who changes a record into it. A state another person moves records into is a gate for that person. Points 2 to 7 say what that means. The answers go in the access record, and the final response shows the access as built ("Final response").
   2. A state another role usually moves records into is a gate for that role (a Hiring Manager who approves offers, an Approver who approves purchase requests, a Buyer who issues orders). Each such role gets its own bundle.
@@ -112,7 +159,7 @@ The list and its choice go in one message with no tool call, which ends the turn
 
 ## The sample-data question
 
-Ask it once the module is verified (step 5.9), as the last part of the final response ("Final response"), so the user decides with the module's UI link and the rest of the final response in front of them. Ask it as plain text in this form, never with `AskUserQuestion` or a picker, on any host: a question dialog covers the text sent before it, and the final response stands before the question. Give the exact total and the tables this build created. The total is the sum of the rows you plan for each table, counting each record of a family once. The consent rules below hold on every host.
+Ask it once the module is verified (step 5.9), as the last part of the final response ("Final response"), so the user decides with the module's UI link and the rest of the final response in front of them. Ask it as plain text in this form, never with `AskUserQuestion` or a picker, on any host: a question dialog covers the text sent before it, and the final response stands before the question. Give the exact total and the tables the seed writes: those this build created, and the platform's tasks, comments and files it attaches to their records. The total is the sum of the rows you plan for each table, counting each record of a family once. The consent rules below hold on every host.
 
 > Should I add a small demo dataset so you can review the module, or leave the tables empty for your real data?
 >
@@ -139,6 +186,7 @@ Consent rules. Sample data is never written without an explicit yes to this ques
 | Child entities (lines, seats, licenses, renewals) | about 3 per parent row, at most 20 per entity |
 | Connecting records (junctions) | at most 20 |
 | People rosters | at most 10 |
+| Tasks, comments and files on records | on about half the records of an entity that switches them on: 1 to 3 tasks or comments, 1 or 2 files; at most 20 per table |
 
 - Five parents give 15 to 20 children, not one child per real-world item. A 500-seat company still gets about 20 rows.
 - A parent's stored figure that its children itemize stays at the scale of the seeded records, between their number and twice it: 3 to 6 seats purchased over 3 seat records, never 120.
@@ -148,15 +196,15 @@ Consent rules. Sample data is never written without an explicit yes to this ques
 
 Which tables get rows:
 
-- Only entities this build created. Never write sample rows into an existing entity.
-- Never into built-in tables: `users`, `roles`, `permissions`, `permission_hierarchy`, `role_permissions`, `user_roles`, `modules`, `entities`, `fields`, `webhook_receivers`, `webhook_receiver_logs`. Sample users cannot sign in and pollute the audit trail.
-- A required relationship into an existing entity takes a real record of that entity, named by its stored id; a user is named by the `external_id` that `seed-lib.ts --describe` lists. Never an invented record. When the entity has no records, skip the field if it is optional, or seed fewer records with a stated reason.
+- Only entities this build created, and the platform's tasks, comments and files attached to their records (`seed-data.md` → "Tasks, comments and files"). Never write sample rows into an existing entity.
+- Never into the other built-in tables: `users`, `roles`, `permissions`, `permission_hierarchy`, `role_permissions`, `user_roles`, `modules`, `entities`, `fields`, `webhook_receivers`, `webhook_receiver_logs`. Sample users cannot sign in and pollute the audit trail.
+- A required relationship into an existing entity takes a real record of that entity, named by its stored id; a user, a role or a module is named by the `external_id`, `slug` or `module_name` that `seed-lib.ts --describe` lists. Never an invented record. When the entity has no records, skip the field if it is optional, or seed fewer records with a stated reason.
 
 How to write them: read `seed-data.md` and follow it. In short:
 
-- One records file, `.tmp_deploy/seed_<module_slug>.json`, loaded by the CLI's import, is the only write path. One command checks its email addresses, checks its records against the catalog and lists every problem in one answer, imports it, and reports. No probe or test inserts. If a record violates a rule, fix the record, not the rule, except for an approval stamp on a state the gate's `after` leaves out, which is fixed in the access record (`seed-data.md` → "Approval stamps"). The same problem on five runs in a row ends the seed (`seed-data.md` → "Run").
-- A record of an entity with a TypeID key names itself `<prefix>_sr<n>` (`vendor_contract_sr1`), a record of an entity with an `auto_increment` key takes the number 1, 2, 3, …, and a relationship column holds the id of the record it means, as that record writes it. Tables go in any order: the import writes parents first.
-- `bun "<skill-folder>/references/seed-lib.ts" --describe <tables>` prints the file's skeleton and what a record of each table carries. Never add a field to the schema to ease a seed.
+- One records file, `.tmp_deploy/seed_<module_slug>.json`, loaded by the CLI's import, is the only write path. One command checks its email addresses and sample files, checks its records against the catalog and lists every problem in one answer, imports it, and reports. No probe or test inserts. If a record violates a rule, fix the record, not the rule, except for an approval stamp on a state the gate's `after` leaves out, which is fixed in the access record (`seed-data.md` → "Approval stamps"). The same problem on five runs in a row ends the seed (`seed-data.md` → "Run").
+- A record of an entity with a Typed Id key names itself `<prefix>_sr<n>` (`vendor_contract_sr1`), a record of an entity with a Typed Number key takes its number as the key prints it (`INC-1`, `INC-2`), a record of an entity with an `auto_increment` key takes the number 1, 2, 3, …, and a relationship column holds the id of the record it means, as that record writes it. Tables go in any order: the import writes parents first.
+- `bun "<skill-folder>/references/seed-lib.ts" --describe <tables>` prints the file's skeleton and what a record of each table carries, with the tasks, comments and files the tables switch on. Each of those is attached to a record of the file, and a file field takes one of the sample files it lists. Never add a field to the schema to ease a seed.
 - Where each chain of records stands is decided first: a parent's state and its children's states. `--describe` lists the tables whose states must agree. Each record's dates and notes follow from its state. A terminal state never carries an ongoing note ("seat still billing").
 - A `computed` or `rollup` column is never written, except an approval stamp on a record seeded past its step. The report reads each of them back and names one that holds a single value on every record.
 - An entity whose key type is `bigint` or `text` needs its own `id` on every record; the records of an entity with an `auto_increment` key take the numbers 1, 2, 3.
@@ -166,7 +214,7 @@ How to write them: read `seed-data.md` and follow it. In short:
 Verify once: the module with the run of step 5.9, before any sample record, and the sample data with the seed's report. No `module-rbac-setup.ts` run follows the seed: seeding writes no schema, so a run after it repeats the report of step 5.9. The checks catch the mistakes that matter: an entity left `unclassified`, a missing permission, a rule that checks a name that is not a permission, and, in sample data, a record that names no record, a record of the file that is not on the host, and a computed column with one value on every record.
 
 - **The module's setup and access:** the run of step 5.9, `bun "<skill-folder>/references/module-rbac-setup.ts" --slug <module-slug> --access .tmp_deploy/access.json`, must end `Nothing created or changed.` (without `--access` when the build has no access record: no lifecycle and no role beyond viewer, manager and admin). It compares the module with the record itself: if it filled anything, the build had missed it, it is repaired now, and the final response names it. A run that ends `Not verified` is not a verification: do what each `warning:` says and run it again. This one run is the whole read of the verification: send no other `read_entity`, `read_permission_hierarchy`, `read_role` or `read_role_permission` for it.
-- **The module's entities:** the `report` lines of that same run: the module's `access_scope`, one per entity (its class, key type and prefix, view and edit permission, the names of its validation rules and computed fields, and whether it has a `select_rule`), one per hierarchy row whose including permission is `<slug>:*`, and one per role of the module with its grants. No entity is `unclassified`, and each class fits its write tier (`rbac.md` → "Choosing an entity's permissions"). Fix what it shows and run the same command again.
+- **The module's entities:** the `report` lines of that same run: the module's `access_scope`, one per entity (its class, key type and prefix, attachments, view and edit permission, the names of its validation rules and computed fields, and whether it has a `select_rule`), one per hierarchy row whose including permission is `<slug>:*`, and one per role of the module with its grants. No entity is `unclassified`, each class fits its write tier (`rbac.md` → "Choosing an entity's permissions"), and each entity has the attachments "Decide per entity" gave it. A `report note` line names a choice to fix by those rules (a picked user without `:is_active`, attachments on a junction). Fix what it shows and run the same command again.
 - **Only when sample data was seeded:** the output of the seed command, run through to its last step. It prints `Report finished: <n> record(s) in <k> table(s) on the host.`, and shows a `✓ <table>: <n> records` line for each table, a line for each computed or rollup column with its number of distinct values, and, for each parent table and child table that both carry `workflow_state`, each parent state with the states of its child records. Read those state lines: a parent state its children contradict is fixed in the file and imported again. A command that stopped before the report is not verified: fix what it named and run it again, or, when the same problem keeps coming back, end the seed (`seed-data.md` → "Run"). A `✗` line or a line under `Look at` goes in the response after the seed. An empty module has no records to check.
 
 Then stop adding value.
@@ -187,14 +235,15 @@ When the user did ask for one, produce exactly that, with the built-in tool (`SK
 
 The build's last message, sent once step 5.9 has verified the module and before any sample record. When the user says no to its question, or does not answer, nothing follows it.
 
-It says what exists, each thing once. An item below that starts with "When" appears only when its condition holds; otherwise it is left out, with no line saying so. Nothing is said about what the build did not do or what the module does not have, beyond what an item below asks for; the access summary stays as the verification run prints it.
+It says what exists, each thing once. An item below that starts with "When" appears only when its condition holds; otherwise it is left out, with no line saying so. Nothing is said about what the build did not do or what the module does not have, beyond what an item below asks for; the first sentence and the access summary stay as the verification run prints them.
 
-- One line: what was built. The products, their source, the mechanism and any deliberate difference were said in the message confirming the entity list and are not repeated.
+- First, one line: what was built, then what it is for. Its first sentence is the `first line:` line the verification run prints after its `report` lines, without that prefix and otherwise unchanged; a second sentence says what the module is for: "Built your Vendor Contracts module with 5 entities, 48 fields, 12 rules and 19 relationships. One place for every contract and its renewals." Never count anything for it by hand: when the run printed no `first line:` line, the first sentence is "Built your <Module Name> module." with no counts. The products, their source, the mechanism and any deliberate difference were said in the message confirming the entity list and are not repeated.
 - The module's UI link (`{ui_baseurl}/{module_slug}`), and no link to an entity list or a record. Take `ui_baseurl` from `getCurrentUser`, never hardcode the host (`SKILL.md` → "Linking to the web UI").
 - When the build reused entities from other modules: one line naming them, any view permission added to one (`rbac.md` → "Viewing an entity of another module"), and anything left out because a match or a field question went unanswered.
 - When the build set `include_hidden_rows` on a rollup (the `access rollups:` line of step 5.8, a reused entity's rollups, or a rollup created with it): one line naming each, saying that every reader of its entity sees its total, also over records they cannot open (`rollup-fields.md` → "Hidden child rows").
-- The access summary, always: the lines the verification run prints between `access summary:` and `end of access summary`, unchanged, which say what was built, never what was planned. A build without an access record writes it in the form of `rbac.md` → "The access summary": the access level, the table of what each role does and sees, the entities only an admin can change, each restricted step with who takes it, any named person, an approval gate's controls and a payout gate's requester check, and the entities with a `workflow_state` and no restricted step. The user can name another role for a step (`rbac.md` → "Restricted steps (gates)" → "Another role for a step, or none").
+- The access summary, always: the lines the verification run prints between `access summary:` and `end of access summary`, unchanged, which say what was built, never what was planned. A build without an access record writes it in the form of `rbac.md` → "The access summary": the access level, the table of what each role does and sees, the entities only an admin can change, each restricted step with who takes it, any named person, an approval's controls with its four-eyes rule or that it has none, the four-eyes rule of any other step that has one, and the entities with a `workflow_state` and no restricted step. The user can name another role for a step (`rbac.md` → "Restricted steps (gates)" → "Another role for a step, or none").
 - When the module has a role that takes gates or does part of the work: one line listing those roles by their `role_name`, to assign to people.
+- When entities have tasks, files or comments switched on: one line naming which, by plural label ("Contracts and Customers take tasks, files and comments").
 - When the verification run filled anything, or the setup was finished by hand after exit 3: one line naming it.
 - Two or three next steps, including any entities left out of the confirmed scope and each record the products agree on that the outline left out, with its reason, such as "Add your first record", "Import a CSV", "Assign roles", "Ask me for a reminder when you want one".
 - Last, the sample-data question, as plain text in the form "The sample-data question" gives.
@@ -206,7 +255,7 @@ The response to the user's yes, sent once the seed command has run through to it
 
 - The module's UI link again, the same `{ui_baseurl}/{module_slug}` the final response gave.
 - When sample data was seeded: the sample-data line the report's last line gives, `Generated <n> sample records.`, as it is written there and with no count per table; then every line the report put under `Look at`.
-- When the module has an approval gate: that the user who seeded is the requester of every sample record and cannot approve one, and, when no sample record could be seeded past the approval (the instance has only that one user, or that user is not the module's admin), that none was and why.
+- When an approval's four-eyes rule bars the person who created the record (`"notBy"` with `created_by`): that the user who seeded created every sample record and cannot approve one. When the module has an approval and no sample record could be seeded past it (the instance has only that one user, or that user is not the module's admin): that none was and why.
 - When the seed moved a state from a gate's `notAfter` to its `after` (`seed-data.md` → "Approval stamps"): the problem, in plain words, because the access summary of the final response listed the step without that state. The step did not cover the state, so a record could reach it without passing the step and, on an approval, without its locks and stamps; the import showed this by refusing the approval stamp of a sample record in that state. Say which step and which state, and that the step now covers the state.
 - When the seed ended before its report: one line saying the module is built but its sample data is incomplete, which step stopped and what it named (or that the seed command stopped itself after ten runs, `SEED STOPPED`), in plain words, and which tables hold records, or that none was written; the user can ask to try again.
 - No "what the data says" section, unless the user asked for analytics.

@@ -30,22 +30,25 @@
  *          type and prefix, view and edit permission, the names of its validation rules and computed fields, whether it has a
  *          select_rule), one `report hierarchy` line per row whose
  *          including permission is `<slug>:*`, and one `report role` line per role of the
- *          module with its grants. With --access, `access …` lines say what was created, set or kept, and
+ *          module with its grants, then the `first line:` line, the first sentence of the final response: "Built your
+ *          <Module Name> module with" the module's entities, fields, rules and relationships (`moduleCounts`, `builtLine`). With --access, `access …` lines say what was created, set or kept, and
  *          the lines between `access summary:` and `end of access summary` are the module's access in plain
  *          words, as markdown, for the final response. A run that changed
  *          nothing ends `Nothing created or changed.`; a run with --access that wrote ends `Done. Run this once
- *          more: that run is the verification.`; a run with --access that printed a `warning:` ends
+ *          more: that run is the verification.`; a run with --access that printed a `warning:`, and any run
+ *          that warns about a kind of tasks, files or comments belonging to no record of the module, ends
  *          `Not verified: <n> problem(s) above; fix them and run this again.`
  * Exit:    0 done; 1 a conflict, named, that the user has to settle; 2 bad flags, a bad access
  *          record (nothing written), or the instance cannot be read; 3 a write was rejected, named;
- *          4 with --access, not verified: the warnings above name what to fix
+ *          4 not verified: the warnings above name what to fix
  */
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { checkedPermissions, closest } from "./permission-names";
-import { PREFIX_RULE, prefixRuleProblem, singularsOf } from "./call-file";
+import { NUMBER_PREFIX_RULE, PREFIX_RULE, numberPrefixProblem, prefixRuleProblem, singularsOf } from "./call-file";
+import { tableOf } from "./relationship-rules";
 import { planAccess, sameJson } from "./access-rules";
 
 type Row = Record<string, any>;
@@ -57,9 +60,9 @@ const USAGE = 'Usage: bun module-rbac-setup.ts --name "<Module Name>" --slug <mo
 const NOTHING = "Nothing created or changed.";
 // With --access, the run after one that wrote is the verification; a run that changed nothing needs no other.
 const DONE_ACCESS = "Done. Run this once more: that run is the verification.";
-const FIELD_COLUMNS = "table_name,field_name,title,format,enum_values,reference_table,reference_delete_mode,input_type,ctype,rollup,field_order,default_value";
-const ENTITY_COLUMNS = "table_name,singular,singular_label,plural_label,label_column,entity_type,id_type,id_prefix,view_permission,edit_permission,computed_fields,validation_rules,select_rule";
-const MODULE_COLUMNS = "id,module_name,module_slug,description,icon_name,logo_color,domain_code,access_scope,view_permission,manage_permission,admin_permission,default_viewer_role_id,default_manager_role_id,default_admin_role_id";
+const FIELD_COLUMNS = "table_name,field_name,title,format,enum_values,reference_table,reference_delete_mode,input_type,input_type_rule,filter,ctype,rollup,field_order,default_value";
+const ENTITY_COLUMNS = "table_name,singular,singular_label,plural_label,label_column,entity_type,id_type,type_prefix,type_digits,id_refentity,view_permission,edit_permission,computed_fields,validation_rules,select_rule,attachable,attachables_get";
+const MODULE_COLUMNS = "id,module_name,module_slug,description,icon_name,logo_color,domain_code,access_scope,view_permission,manage_permission,admin_permission,default_viewer_role_id,default_manager_role_id,default_admin_role_id,created_at";
 const NEXT: Record<1 | 2 | 3, string> = {
   1: "Stop and tell the user what is named above; do not edit those rows. Never create these records by hand.",
   2: "Fix the flags, or make the instance readable, and run this again. Never create these records by hand.",
@@ -140,6 +143,56 @@ const spawnTransport: Transport = async (tool, args) => {
 /** A value for a PostgREST `in.()` list: plain when safe, else double-quoted with `\` and `"` escaped. */
 const pgValue = (s: string): string => (/^[A-Za-z0-9_$.\-:@]+$/.test(s) ? s : `"${s.replace(/[\\"]/g, "\\$&")}"`);
 
+/** A JsonLogic block that is set: not empty and not `{}`. */
+const ruleSet = (r: unknown): boolean => !isEmpty(r) && !(typeof r === "object" && !Array.isArray(r) && Object.keys(r as object).length === 0);
+const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const RELATIONSHIP_FORMATS = new Set(["reference", "parent", "multi-reference", "reference-polymorph"]);
+
+/**
+ * The size of a module, from its entities and their fields:
+ * - fields: every field, apart from the key and the four audit fields every entity gets (`ctype` `id` and `audit`);
+ * - rules: one per JsonLogic block, so each validation rule, each computed field, a `select_rule`, and each field's
+ *   `input_type_rule`, `filter` and `rollup`;
+ * - relationships: one per `reference`, `parent`, `multi-reference` and `reference-polymorph` field (the audit fields
+ *   `created_by` and `updated_by` left out), one per `is_a` / `has_a` entity to its base, and one per attachable entity
+ *   an entity takes (tasks, files, comments).
+ * `added` holds the fields of other modules' entities created since the module was. Those on an entity the module
+ * relates to (or is based on) are the fields the build added to an entity it reuses: each counts as a field, as a
+ * relationship when it is one, and with its rules. What that entity had before the build stays out: it is older than
+ * the module, and a build adds no rule of the entity itself to an entity it reuses.
+ */
+export function moduleCounts(entities: Row[], fields: Row[], added: Row[] = []): { entities: number; fields: number; rules: number; relationships: number } {
+  const tables = new Set(entities.map((e) => String(e.table_name)));
+  const reused = new Set([
+    ...fields.filter((f) => tables.has(String(f.table_name)) && RELATIONSHIP_FORMATS.has(f.format)).map((f) => tableOf(String(f.reference_table ?? ""))),
+    ...entities.map((e) => String(e.id_refentity ?? "")),
+  ].filter((t) => t && !tables.has(t)));
+  const counted = (f: Row) => f.ctype !== "id" && f.ctype !== "audit";
+  const own = [
+    ...fields.filter((f) => tables.has(String(f.table_name)) && counted(f)),
+    ...added.filter((f) => reused.has(String(f.table_name)) && counted(f)),
+  ];
+  const fieldRules = own.reduce((n, f) => n + [f.input_type_rule, f.filter, f.rollup].filter(ruleSet).length, 0);
+  const entityRules = entities.reduce((n, e) => n + listOf(e.validation_rules).length + listOf(e.computed_fields).length + (ruleSet(e.select_rule) ? 1 : 0), 0);
+  const attached = entities.reduce((n, e) => n + listOf(e.attachables_get).length, 0);
+  const based = entities.filter((e) => (e.id_type === "is_a" || e.id_type === "has_a") && !isEmpty(e.id_refentity)).length;
+  return { entities: entities.length, fields: own.length, rules: entityRules + fieldRules, relationships: own.filter((f) => RELATIONSHIP_FORMATS.has(f.format)).length + based + attached };
+}
+
+/**
+ * `first line: Built your Vendor Contracts module with 5 entities, 48 fields, 12 rules and 19 relationships.`: the first
+ * sentence of a build's final response, which the agent copies without the prefix, so it never counts by hand. A count
+ * of 0 is left out; a name that already ends in "module" takes no second one.
+ */
+export function builtLine(moduleName: string, c: ReturnType<typeof moduleCounts>): string {
+  const parts = ([[c.entities, "entity", "entities"], [c.fields, "field", "fields"], [c.rules, "rule", "rules"], [c.relationships, "relationship", "relationships"]] as const)
+    .filter(([n]) => n > 0)
+    .map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
+  const last = parts.pop()!;
+  const called = /\bmodule$/i.test(moduleName.trim()) ? moduleName.trim() : `${moduleName.trim()} module`;
+  return `first line: Built your ${called} with ${parts.length ? `${parts.join(", ")} and ${last}` : last}.`;
+}
+
 /** `created a, b; kept c`, with `to create` in a dry run. */
 const summary = (dryRun: boolean, created: string[], kept: string[]): string =>
   [created.length ? `${dryRun ? "to create" : "created"} ${created.join(", ")}` : "", kept.length ? `kept ${kept.join(", ")}` : ""].filter(Boolean).join("; ") || "none";
@@ -188,12 +241,15 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
   }
 
   const name: string = o.name ?? live!.module_name;
-  const [firstEntities, firstModuleRoles] = live
+  // The family roots of the host, for the prefix rule of an is_a entity, and the fields that name a user, for the report's notes.
+  const [firstEntities, firstModuleRoles, keyedEntities, userFields] = live
     ? await Promise.all([
       read("read_entity", { filters: `module_id=eq.${live.id}`, select: ENTITY_COLUMNS }),
       read("read_role", { filters: `module_id=eq.${live.id}`, select: "id,slug,module_id" }),
+      read("read_entity", { filters: "id_type=in.(typeid,typenumber,is_a)", select: "table_name,id_type,id_refentity,attachable", limit: 10000 }),
+      read("read_field", { filters: "format=eq.reference&reference_table=eq.users", select: "table_name,field_name,reference_table,input_type,default_value,ctype", limit: 10000 }),
     ])
-    : [[] as Row[], [] as Row[]];
+    : [[] as Row[], [] as Row[], [] as Row[], [] as Row[]];
   let moduleHierarchy = firstHierarchy;
   let moduleRoles = firstModuleRoles;
   let entities = firstEntities;
@@ -250,12 +306,19 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
   const missingHierarchy = hierarchy.filter(([a, b]) => !heldHierarchy.has(`${a}>${b}`));
   const missingRoles = TIERS.filter((t) => !roleBySlug(roleSlugOf(t.tier)));
   const grantRoleIds = [...new Set([...liveRoles, ...moduleRoles].map((r) => r.id))];
-  const accessTables = entities.map((e) => e.table_name);
-  // With --access the module's fields are read in the same round trip as the grants: neither needs the other.
-  const [firstGrants, accessFields] = await Promise.all([
+  const entityTables = entities.map((e) => e.table_name);
+  const fieldColumns = { filters: `table_name=in.(${entityTables.join(",")})`, select: FIELD_COLUMNS, limit: 10000 };
+  // For the counts, the fields of other entities created since the module was: among them, those the build added to an
+  // entity it reuses (moduleCounts). The time goes out as UTC with a Z, so the filter holds no "+".
+  const created = live && !isEmpty(live.created_at) ? new Date(String(live.created_at)) : undefined;
+  const since = created && !Number.isNaN(created.getTime()) ? created.toISOString() : "";
+  // The module's fields, for --access and the counts, are read in the same round trip as the grants: neither needs the other.
+  const [firstGrants, firstFields, addedFields] = await Promise.all([
     grantRoleIds.length ? read("read_role_permission", { filters: `role_id=in.(${grantRoleIds.join(",")})`, select: "role_id,permission_name" }) : Promise.resolve([] as Row[]),
-    o.access && live && accessTables.length ? read("read_field", { filters: `table_name=in.(${accessTables.join(",")})`, select: FIELD_COLUMNS }) : Promise.resolve([] as Row[]),
+    live && entityTables.length ? read("read_field", fieldColumns) : Promise.resolve([] as Row[]),
+    since && entityTables.length ? read("read_field", { filters: `table_name=not.in.(${entityTables.join(",")})&created_at=gte.${since}`, select: FIELD_COLUMNS, limit: 10000 }) : Promise.resolve([] as Row[]),
   ]);
+  let moduleFields = firstFields;
   let liveGrants = firstGrants;
   const heldGrants = new Set(liveGrants.map((g) => `${g.role_id}>${g.permission_name}`));
   const grantHeld = (t: (typeof TIERS)[number]) => {
@@ -321,7 +384,7 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     } catch (e) {
       throw new Exit(2, `${o.access} is not a readable JSON access record: ${e instanceof Error ? e.message : e}`);
     }
-    const plan = planAccess({ slug, moduleName: name, record, entities: entities as any, fields: accessFields as any, otherRollups: rollupRows as any });
+    const plan = planAccess({ slug, moduleName: name, record, entities: entities as any, fields: moduleFields as any, otherRollups: rollupRows as any });
     if (plan.problems.length) throw new Exit(2, `${o.access}: nothing was written; fix the access record and run this again:\n${plan.problems.map((p) => `  - ${p}`).join("\n")}`);
 
     const wantedPermissions = plan.permissions.map((p) => p.permission_name);
@@ -388,14 +451,16 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     if (accessChanged) changed = true;
     if (accessChanged && !o.dryRun) {
       // The report and the checks below read the module as these writes left it.
-      const [again, moduleNow, hierarchyNow, rolesNow, rolesBySlug] = await Promise.all([
+      const [again, moduleNow, hierarchyNow, rolesNow, rolesBySlug, fieldsNow] = await Promise.all([
         read("read_entity", { filters: `module_id=eq.${live.id}`, select: ENTITY_COLUMNS }),
         read("read_module", { filters: `module_slug=eq.${slug}`, select: "access_scope" }),
         read("read_permission_hierarchy", { filters: `including_permission_name=ilike.${slug}:*`, select: "including_permission_name,included_permission_name" }),
         read("read_role", { filters: `module_id=eq.${live.id}`, select: "id,slug,module_id" }),
         read("read_role", roleColumns),
+        read("read_field", fieldColumns),
       ]);
       entities = again;
+      moduleFields = fieldsNow;
       scope = moduleNow[0]?.access_scope ?? scope;
       moduleHierarchy = hierarchyNow;
       moduleRoles = rolesNow;
@@ -426,15 +491,59 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
       print(`warning: ${c.where} checks "${c.name}", which is not a permission, so the check is false for every caller${near ? ` (did you mean "${near}"?)` : ""}: fix the name or create the permission (rbac.md, "Restricted steps (gates)"). The tiers are ${permissionNames.join(", ")}; viewer, manager and admin are role names.`);
     }
   }
-  // A key prefix call-file.ts would have refused: an entity created past it, or before the rule.
-  for (const e of entities.filter((x) => ["typeid", "is_a"].includes(x.id_type))) {
+  // A key prefix call-file.ts would have refused: an entity created past it, or before the rule. An is_a entity follows its root's kind.
+  const keyed = new Map<string, Row>([...keyedEntities, ...entities].map((e) => [String(e.table_name), e]));
+  const kindOf = (t: string, seen = new Set<string>()): string => {
+    const e = keyed.get(t);
+    if (!e || seen.has(t)) return "";
+    seen.add(t);
+    return e.id_type === "is_a" ? kindOf(String(e.id_refentity ?? ""), seen) : String(e.id_type);
+  };
+  for (const e of entities.filter((x) => ["typeid", "typenumber", "is_a"].includes(x.id_type))) {
+    const kind = kindOf(String(e.table_name));
     const singulars = singularsOf(e);
-    const wrong = prefixRuleProblem(e.id_prefix, singulars);
+    const wrong = kind === "typeid" ? prefixRuleProblem(e.type_prefix, singulars) : kind === "typenumber" ? numberPrefixProblem(e.type_prefix) : "";
     if (!wrong) continue;
     const what = e.id_type === "is_a"
       ? "An is_a prefix never changes (90245): leave it."
       : "Change it with update_entity only on an entity this build created that has no records yet; leave any other entity's prefix as it is, because its records keep the old one.";
-    print(`warning: ${e.table_name}: id_prefix "${e.id_prefix}" ${wrong}; a key prefix is ${PREFIX_RULE}, here "${singulars[0]}" (data-modeling.md, "Choosing the key type"). ${what}`);
+    const rule = kind === "typeid" ? `a Typed Id prefix is ${PREFIX_RULE}, here "${singulars[0]}"` : `a Typed Number prefix is ${NUMBER_PREFIX_RULE}`;
+    print(`warning: ${e.table_name}: type_prefix "${e.type_prefix}" ${wrong}; ${rule} (data-modeling.md, "Choosing the key type"). ${what}`);
+  }
+  // A kind of tasks, files or comments, or the module's own attachable entity, belongs to records of one entity through
+  // attached_to, which gives a record that record's access (attachments-and-files.md, "Records"): an entity of the
+  // module, or one of another module that the module relates to. Its records cannot be seen otherwise, so these
+  // warnings make every run unverified, with --access or without.
+  const attachableRoot = (t: string, seen = new Set<string>()): string => {
+    const e = keyed.get(t);
+    if (!e || seen.has(t)) return "";
+    seen.add(t);
+    if (e.id_type === "is_a") return attachableRoot(String(e.id_refentity ?? ""), seen);
+    return e.attachable === true ? String(e.table_name) : "";
+  };
+  let unseen = 0;
+  const switchesOn = (e: Row, root: string) => Array.isArray(e.attachables_get) && e.attachables_get.includes(root);
+  const relationshipFields = moduleFields.filter((x) => (x.format === "reference" || x.format === "parent") && x.ctype !== "audit");
+  const holders = entities.filter((e) => attachableRoot(String(e.table_name)));
+  // The entities of other modules the module relates to, read only for a module that holds a kind of one.
+  const relatedTables = [...new Set(relationshipFields.map((f) => tableOf(String(f.reference_table ?? ""))))].filter((t) => t && !entityTables.includes(t));
+  const related: Row[] = holders.length && relatedTables.length
+    ? await read("read_entity", { filters: `table_name=in.(${relatedTables.map(pgValue).join(",")})`, select: "table_name,attachables_get" })
+    : [];
+  const owners = [...entities, ...related];
+  for (const e of holders) {
+    const root = attachableRoot(String(e.table_name));
+    if (root === e.table_name) continue;
+    if (owners.some((x) => x.table_name !== e.table_name && switchesOn(x, root))) continue;
+    unseen++;
+    print(`warning: ${e.table_name}: a kind of ${root}, but no entity of the module, and none of another module it relates to, switches ${root} on, so its records belong to no record and only their creator, their assignees and the holders of ${root}:view_all see them. Switch ${root} on (attachables_set) for the entity of the module whose records these belong to, set attached_to on each record, and delete a reference or parent field to that entity (attachments-and-files.md, "Records").`);
+  }
+  for (const f of relationshipFields) {
+    const root = attachableRoot(String(f.table_name));
+    const target = owners.find((x) => x.table_name === tableOf(String(f.reference_table ?? "")));
+    if (!root || !target || !switchesOn(target, root)) continue;
+    unseen++;
+    print(`warning: ${f.table_name}.${f.field_name}: ${f.table_name} ${root === f.table_name ? "is an attachable entity" : `is a kind of ${root}`}, and ${target.table_name} switches ${root} on, so a record belongs to a ${target.table_name} record through attached_to, which gives it that record's access; a ${f.format} field gives none. Delete the field and set attached_to ("${target.table_name}:<id>") on each record (attachments-and-files.md, "Records").`);
   }
   // The verify report of a module that has entities: what a build checks, read in the same run.
   if (live && entities.length) {
@@ -443,7 +552,23 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     if (changed && !reread) print("report: read before this run's writes");
     print(`report module ${slug}: access_scope ${scope}`);
     for (const e of entities) {
-      print(`report entity ${e.table_name}: ${e.entity_type}, key ${e.id_type}${e.id_prefix ? ` ${e.id_prefix}` : ""}, view ${e.view_permission}, edit ${e.edit_permission}; validation rules: ${names(e.validation_rules)}; computed fields: ${names(e.computed_fields)}; ${hasRule(e.select_rule) ? "a select_rule" : "no select_rule"}`);
+      const attached = Array.isArray(e.attachables_get) ? e.attachables_get : [];
+      print(`report entity ${e.table_name}: ${e.entity_type}, key ${e.id_type}${e.type_prefix ? ` ${e.type_prefix}` : ""}${e.type_digits ? ` (${e.type_digits} digits)` : ""}, attachments: ${attached.length ? attached.join(", ") : "none"}, view ${e.view_permission}, edit ${e.edit_permission}; validation rules: ${names(e.validation_rules)}; computed fields: ${names(e.computed_fields)}; ${hasRule(e.select_rule) ? "a select_rule" : "no select_rule"}`);
+    }
+    // Notes, not warnings: choices of the model that a build makes by rule (attachments-and-files.md; data-modeling.md, "Relationships to users").
+    for (const e of entities) {
+      const attached = Array.isArray(e.attachables_get) ? e.attachables_get : [];
+      if (attached.length && ["junction", "catalog", "computed"].includes(e.entity_type)) {
+        print(`report note ${e.table_name}: a ${e.entity_type} entity has ${attached.join(", ")} switched on; they go on the records people work on (attachments-and-files.md, "Which entities get tasks, files and comments")`);
+      }
+    }
+    const moduleTables = new Set(entities.map((e) => String(e.table_name)));
+    for (const f of userFields.filter((x) => moduleTables.has(String(x.table_name)) && tableOf(x.reference_table ?? "users") === "users" && !String(x.reference_table ?? "").includes(":"))) {
+      const e = entities.find((x) => x.table_name === f.table_name);
+      const ruled = (Array.isArray(e?.computed_fields) ? e!.computed_fields : []).some((r: Row) => r?.name === f.field_name);
+      // A field that starts with the signed-in user is picked too: the writer can name another.
+      const picked = ["default", "required", "", undefined, null].includes(f.input_type) && !ruled && f.ctype !== "audit";
+      if (picked) print(`report note ${f.table_name}.${f.field_name}: a person picks this user, so its reference_table is users:is_active, which leaves disabled users out of the pick list (data-modeling.md, "Relationships to users")`);
     }
     for (const h of moduleHierarchy) print(`report hierarchy: ${h.including_permission_name} includes ${h.included_permission_name}`);
     const roles = [...new Map([...liveRoles, ...moduleRoles].filter((r) => r.module_id === live.id).map((r) => [r.id, r])).values()];
@@ -451,10 +576,11 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
       const held = liveGrants.filter((g) => g.role_id === r.id).map((g) => g.permission_name);
       print(`report role ${r.slug}: holds ${held.length ? held.join(", ") : "nothing"}`);
     }
+    print(builtLine(name, moduleCounts(entities, moduleFields, addedFields)));
   }
   if (accessSummary) print(`access summary:\n${accessSummary}\nend of access summary`);
   // With --access, a warning means the module does not match its record yet: the run is not a verification.
-  if (o.access && warned) {
+  if ((o.access && warned) || unseen) {
     print(`Not verified: ${warned} problem(s) above; fix them and run this again.`);
     return 4;
   }

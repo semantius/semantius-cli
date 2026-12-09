@@ -8,15 +8,23 @@
  * The record says who does the everyday work (`everyday`), the other people who use the module (`roles`), and, for
  * each entity with a `workflow_state`, who moves a record into each state: the everyday person, or another person,
  * which makes the move a gate for that person's role (rbac.md's test, applied here). A role-change state given to the
- * everyday person needs a `because`, and every user field that names a person is accounted for (`userFields`).
+ * everyday person needs a `because`, and every user field that names a person is accounted for (`userFields`). A step
+ * is an approval only when the record marks it (`"approval": true`), and it bars a person from the step only when the
+ * record names them (`"notBy"`, a four-eyes rule); a state's name decides neither.
  * Everything else is derived: names, rules and messages follow `rbac.md`, whose complete rules are this file's output
  * for their examples (`scripts/access-rules.test.ts` compares the two).
  */
+
+import { tableOf } from "./relationship-rules";
 
 export type NamedPerson = true | { via: string | string[]; field?: string; on?: string } | { field: string };
 export type GateSpec = {
   takenBy: string[]; verb: string; after: string[]; waiting?: string; namedPerson?: NamedPerson;
   filledLater?: string[]; covers?: string[];
+  /** The step is an approval: one person authorizes what someone else prepared, and the record waits for it (controls 2 to 5). */
+  approval?: boolean;
+  /** A four-eyes rule: the fields that name the people who may not take the step (`created_by`, or a user field of the entity). */
+  notBy?: string[];
   /**
    * States later in the order that a record can also reach without the gate, each with the state it is reached from
    * (`{ "canceled": "draft" }`); with `after`, every later state is decided.
@@ -58,25 +66,28 @@ export type FieldRow = {
   ctype?: string | null; rollup?: any; field_order?: number | null; default_value?: unknown;
 };
 
-/** Formats that stay out of a rule's emptiness test (data-modeling.md → "Fields that apply only to some enum or boolean values"). */
-const UNTESTED_FORMATS = new Set(["duration", "binary", "json", "object", "array", "jsonlogic"]);
+/** Formats that stay out of a rule's emptiness test (fields.md → "Fields that apply only to some enum or boolean values"). */
+const UNTESTED_FORMATS = new Set([
+  "duration", "binary", "json", "object", "array", "jsonlogic", "file", "multi-reference", "filter", "reference-polymorph",
+  "jsonlogic-select", "jsonlogic-filter", "jsonlogic-validation", "jsonlogic-computed", "jsonlogic-input-type", "jsonlogic-rollup",
+]);
 /** A field's `default_value` as text, without the quotes a reader may have kept around it. */
 const defaultOf = (f: FieldRow): string => (f.default_value === undefined || f.default_value === null ? "" : String(f.default_value).replace(/^['"]|['"]$/g, "").trim());
-/** A relative day or moment on a date, date-time or time field (data-modeling.md → "Computed defaults"). */
+/** A relative day or moment on a date, date-time or time field (fields.md → "Computed defaults"). */
 const DAY_OR_MOMENT = /^(today|tomorrow|yesterday|now|\$today|\$now|current_timestamp|current_date|current_time|localtimestamp|localtime|now\(\)|clock_timestamp\(\)|statement_timestamp\(\)|transaction_timestamp\(\))$/i;
-/** The signed-in user on a reference or parent field to users (data-modeling.md → "Computed defaults"). */
+/** The signed-in user on a reference or parent field to users (fields.md → "Computed defaults"). */
 const SIGNED_IN_USER = /^(current_user|\$user_id)$/i;
 /** Whether the database works the default out when the record is written, so the stored value is not the text. */
 const computedDefault = (f: FieldRow): boolean => {
   const d = defaultOf(f);
   if (["date", "date-time", "time"].includes(f.format ?? "")) return DAY_OR_MOMENT.test(d);
   if (f.format === "uuid") return /^gen_random_uuid\(\)$/i.test(d);
-  if (f.format === "reference" || f.format === "parent") return f.reference_table === "users" && SIGNED_IN_USER.test(d);
+  if (f.format === "reference" || f.format === "parent") return tableOf(f.reference_table) === "users" && SIGNED_IN_USER.test(d);
   // On a text field the database stores its role name for these, the same for every user.
   return /^(current_user|session_user)$/i.test(d);
 };
-/** The field that records who opened a record: a reference or parent to users whose default is the signed-in user. */
-const opensRecord = (f: FieldRow): boolean => (f.format === "reference" || f.format === "parent") && f.reference_table === "users" && SIGNED_IN_USER.test(defaultOf(f));
+/** A reference or parent to users whose default is the signed-in user: it names whoever writes the record, unless the writer names another. */
+const opensRecord =(f: FieldRow): boolean => (f.format === "reference" || f.format === "parent") && tableOf(f.reference_table) === "users" && SIGNED_IN_USER.test(defaultOf(f));
 const NUMBER_FORMATS = new Set(["number", "float", "double", "integer", "int32", "int64", "rating"]);
 
 export type AccessPlan = {
@@ -113,18 +124,8 @@ const WS = "workflow_state";
 const OLD_WS = V("$old.workflow_state");
 const changedTo = (state: string): L => AND(CHANGED(WS), EQ(V(WS), state));
 const isOneOf = (value: L, list: string[]): L => (list.length === 1 ? EQ(value, list[0]) : IN(value, list));
-const REQ = "requested_by_user_id";
-/**
- * The field that names a table's requester: `requested_by_user_id` when the table has it, else its one field that
- * records who opened a record (data-modeling.md → "Computed defaults"), else `requested_by_user_id`, which the
- * command adds.
- */
-const requesterOf = (fieldsOf: ReadonlyMap<string, ReadonlyArray<FieldRow>>, table: string): string => {
-  const fs = fieldsOf.get(table) ?? [];
-  if (fs.some((f) => f.field_name === REQ)) return REQ;
-  const openers = fs.filter(opensRecord);
-  return openers.length === 1 ? openers[0].field_name : REQ;
-};
+/** The audit field that holds the user who created a record; the database fills it on every entity. */
+const CREATOR = "created_by";
 
 // ---------- words ----------
 const article = (phrase: string) => (/^[aeiou]/i.test(phrase) ? "an" : "a");
@@ -142,16 +143,14 @@ const third = (verb: string) => {
 };
 const bindingOf = (fk: string) => (fk.endsWith("_id") ? fk.slice(0, -3) : `${fk}_record`);
 
-/** The kind of gate a move into `state` is (`rbac.md` → "Controls on a gate"). */
-export function gateKind(state: string): "approval" | "payout" | "transition" {
-  if (["approved", "signed", "posted", "released", "verified"].includes(state)) return "approval";
-  if (["paid", "reimbursed", "disbursed"].includes(state)) return "payout";
-  return "transition";
+/** The kind of gate a step is: an approval only when the record marks it (`rbac.md` → "Controls on a gate"). */
+export function gateKind(spec: { approval?: unknown } | null | undefined): "approval" | "transition" {
+  return spec?.approval === true ? "approval" : "transition";
 }
 
 const ROLE_KEY = /^[a-z][a-z0-9_]*$/;
 const RESERVED = new Set(["viewer", "manager", "admin", "read", "manage"]);
-const GATE_KEYS = new Set(["by", "takenBy", "because", "verb", "after", "notAfter", "waiting", "namedPerson", "filledLater", "covers"]);
+const GATE_KEYS = new Set(["by", "takenBy", "because", "verb", "after", "notAfter", "waiting", "namedPerson", "filledLater", "covers", "approval", "notBy"]);
 const ROLE_KEYS = new Set(["title", "seesOnlyNamed", "writes", "limitedTo", "hidden", "leaves", "sees", "fills"]);
 const RECORD_KEYS = new Set(["products", "people", "everyday", "roles", "entities", "userFields", "onlyEveryday", "nobodyDoesPart"]);
 /** User-field names that say what a person did or holds, not which kind of person they are. */
@@ -181,38 +180,68 @@ export const verbOf = (state: string): string | undefined => VERBS[state];
 
 /** Problems in the record's own shape, before it is compared with a model. */
 export function shapeProblems(record: unknown): string[] {
+  return shapeParts(record).all;
+}
+
+/**
+ * The record's own problems, in order (`all`), and those that keep it from being compared with a model (`blocking`).
+ * The rest are open answers about who uses the module (`products`, `people`, `onlyEveryday`, `nobodyDoesPart`): a
+ * record with only those is still compared with the model, so one run names every problem.
+ */
+function shapeParts(record: unknown): { all: string[]; blocking: string[] } {
   const out: string[] = [];
+  const open = new Set<string>();
+  const ask = (message: string) => { out.push(message); open.add(message); };
+  const isList = (x: unknown) => Array.isArray(x) && x.every((v) => typeof v === "string");
+  const isMap = (x: unknown) => !!x && typeof x === "object" && !Array.isArray(x);
   const example = '{ "everyday": "<person>", "roles": { … }, "entities": { "<table>": { "states": { "<state>": "<person>" } } } }';
-  if (!record || typeof record !== "object" || Array.isArray(record)) return [`the access record is an object: ${example}`];
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    const only = [`the access record is an object: ${example}`];
+    return { all: only, blocking: only };
+  }
   const r = record as AccessRecord;
   for (const k of Object.keys(r)) if (!RECORD_KEYS.has(k)) out.push(`the access record has an unknown key "${k}" (the keys are ${[...RECORD_KEYS].join(", ")})`);
-  if (!r.entities || typeof r.entities !== "object") out.push(`the access record has no "entities": list each entity with a workflow_state and who moves a record into each of its states: ${example}`);
+  if (!isMap(r.entities)) out.push(`the access record has no "entities": list each entity with a workflow_state and who moves a record into each of its states: ${example}`);
   if (r.everyday !== undefined && (typeof r.everyday !== "string" || !ROLE_KEY.test(r.everyday))) out.push('"everyday" names, in snake_case, the person who does the module\'s everyday work ("recruiter", "agent", "employee")');
+  if (r.userFields !== undefined && !isMap(r.userFields)) out.push('"userFields" is an object: { "<table>.<field>": "<person>" }');
   const roles = r.roles ?? {};
   // Who uses the module comes from the products it follows, a fact to recall, never a default.
   if (!Array.isArray(r.products) || !r.products.some((p) => typeof p === "string" && p.trim())) {
-    out.push('"products" names the leading products the module follows (build-module.md, "Model it like the leading products"), such as ["Greenhouse", "Lever"]');
+    ask('"products" names the leading products the module follows (build-module.md, "Model it like the leading products"), such as ["Greenhouse", "Lever"]');
   }
   const people = r.people && typeof r.people === "object" && !Array.isArray(r.people) ? r.people : null;
-  if (!people || Object.keys(people).length < 2) {
-    out.push('"people" lists every kind of person who uses those products, each with who they are here: { "<person>": "<the everyday person, a key of roles, or outside>" }. List them as the products do (their user types and seats), including the people who only take a step and the people who only write their own records; "outside" is someone who never signs in, such as a candidate or an outside customer');
-  } else {
+  const listed = people ? Object.keys(people).length : 0;
+  if (listed < 2) {
+    const everydayName = typeof r.everyday === "string" && r.everyday ? r.everyday : "<everyday>";
+    const noRoles = roles && typeof roles === "object" && !Array.isArray(roles) && !Object.keys(roles).length;
+    ask(
+      `"people" lists every kind of person who uses those products, at least two kinds, each with who they are here: { "<person>": "<the everyday person, a key of roles, or outside>" }${listed === 1 ? "; it lists one" : ""}. ` +
+      "List them as the products do (their user types and seats), including the people who only take a step and the people who only write their own records; \"outside\" is someone who never signs in, such as a candidate or an outside customer" +
+      (noRoles
+        ? `. With "roles" empty, the second kind is a person who never signs in ({ "<person>": "outside" }), or a kind of person the products count as the everyday person ({ "<person>": { "by": "${everydayName}", "because": "<why the products count it as the everyday person>" } })`
+        : ""),
+    );
+  }
+  if (people) {
     const everydayKey = r.everyday ?? "manager";
+    // An "everyday" that is no person's key is named above; the people are not compared with it.
+    const everydayOk = r.everyday === undefined || (typeof r.everyday === "string" && ROLE_KEY.test(r.everyday));
     for (const [person, value] of Object.entries(people)) {
       const by = typeof value === "string" ? value : (value as any)?.by;
       const because = typeof value === "object" && typeof (value as any)?.because === "string" ? (value as any).because.trim() : "";
-      if (!ROLE_KEY.test(person)) out.push(`people: "${person}" is snake_case`);
-      if (by !== everydayKey && by !== "manager" && by !== "outside" && !roles[by]) out.push(`people: ${person} is "${by}", which is neither the everyday person ("${everydayKey}"), a key of "roles", nor "outside"`);
+      if (!ROLE_KEY.test(person)) ask(`people: "${person}" is snake_case`);
+      if (!everydayOk) continue;
+      if (by !== everydayKey && by !== "manager" && by !== "outside" && !(roles as any)[by]) ask(`people: ${person} is "${by}", which is neither the everyday person ("${everydayKey}"), a key of "roles", nor "outside"`);
       else if ((by === everydayKey || by === "manager") && person !== everydayKey && because.length < 12) {
-        out.push(`people: ${person} is a kind of person of its own in the products. Give it its role in "roles" (the steps it takes, or the records it writes), or write { "by": "${everydayKey}", "because": "<why the products count it as the everyday person>" }`);
+        ask(`people: ${person} is a kind of person of its own in the products. Give it its role in "roles" (the steps it takes, or the records it writes), or write { "by": "${everydayKey}", "because": "<why the products count it as the everyday person>" }`);
       }
     }
-    for (const key of Object.keys(roles)) if (!Object.entries(people).some(([p, v]) => p === key || (typeof v === "string" ? v : (v as any)?.by) === key)) out.push(`role "${key}" is not among "people": list the kind of person it is`);
+    for (const key of Object.keys(roles)) if (!Object.entries(people).some(([p, v]) => p === key || (typeof v === "string" ? v : (v as any)?.by) === key)) ask(`role "${key}" is not among "people": list the kind of person it is`);
   }
   if (roles && typeof roles === "object" && !Object.keys(roles).length && !(typeof r.onlyEveryday === "string" && r.onlyEveryday.trim().length >= 12)) {
-    out.push('who else uses the module in the leading products? Add each kind of person to "roles": a person who takes some steps, or one who does only part of the work (rbac.md, "Roles that do part of the work" lists common ones). When nobody but the everyday person does, write "onlyEveryday": "<why, in the leading products>"');
+    ask('who else uses the module in the leading products? Add each kind of person to "roles": a person who takes some steps, or one who does only part of the work (rbac.md, "Roles that do part of the work" lists common ones). When nobody but the everyday person does, write "onlyEveryday": "<why, in the leading products>"');
   } else if (roles && typeof roles === "object" && Object.keys(roles).length && !Object.values(roles).some((x: any) => Array.isArray(x?.writes) && x.writes.length) && !(typeof r.nobodyDoesPart === "string" && r.nobodyDoesPart.trim().length >= 12)) {
-    out.push('does anyone use the module in the leading products without doing its everyday work, writing only their own records (a requester\'s tickets, a technician\'s service reports, an employee\'s expense reports, an interviewer\'s feedback)? Add each as a role that does part of the work ("writes", "limitedTo", "sees", "fills"). When nobody does, write "nobodyDoesPart": "<why, in the leading products>"');
+    ask('does anyone use the module in the leading products without doing its everyday work, writing only their own records (a requester\'s tickets, a technician\'s service reports, an employee\'s expense reports, an interviewer\'s feedback)? Add each as a role that does part of the work ("writes", "limitedTo", "sees", "fills"). When nobody does, write "nobodyDoesPart": "<why, in the leading products>"');
   }
   if (typeof roles !== "object" || Array.isArray(roles)) out.push('"roles" is an object keyed by role key');
   for (const [key, role] of Object.entries(roles)) {
@@ -222,11 +251,14 @@ export function shapeProblems(record: unknown): string[] {
     if (!role || typeof role !== "object") { out.push(`role "${key}" is { "title": "…" }`); continue; }
     for (const k of Object.keys(role)) if (!ROLE_KEYS.has(k)) out.push(`role "${key}": unknown key "${k}" (the keys are ${[...ROLE_KEYS].join(", ")})`);
     if (typeof role.title !== "string" || !role.title.trim()) out.push(`role "${key}" needs a "title", such as "Hiring Manager"`);
+    for (const k of ["writes", "sees", "hidden"] as const) if (role[k] !== undefined && !isList(role[k])) out.push(`role "${key}": "${k}" lists tables: ["<table>", …]`);
+    for (const k of ["limitedTo", "fills", "leaves"] as const) if (role[k] !== undefined && !isMap(role[k])) out.push(`role "${key}": "${k}" is an object keyed by table`);
   }
-  for (const [table, entity] of Object.entries(r.entities ?? {})) {
+  for (const [table, entity] of Object.entries(isMap(r.entities) ? r.entities : {})) {
     if (!entity || typeof entity !== "object") { out.push(`${table}: { "states": { … } }`); continue; }
     for (const k of Object.keys(entity)) if (!["states", "create"].includes(k)) out.push(`${table}: unknown key "${k}" (the keys are states and create)`);
-    if (entity.create !== undefined && (!Array.isArray(entity.create) || !entity.create.length)) out.push(`${table}: "create" lists the roles that may create a record`);
+    if (entity.create !== undefined && (!isList(entity.create) || !entity.create.length)) out.push(`${table}: "create" lists the roles that may create a record`);
+    if (entity.states !== undefined && !isMap(entity.states)) { out.push(`${table}: "states" is an object: { "<state>": "<person>" }`); continue; }
     for (const [state, value] of Object.entries(entity.states ?? {})) {
       const where = `${table}.${state}`;
       if (typeof value === "string") {
@@ -238,14 +270,18 @@ export function shapeProblems(record: unknown): string[] {
       const by = value.by ?? value.takenBy;
       if (!(typeof by === "string" && by) && !(Array.isArray(by) && by.length)) out.push(`${where}: "by" names the person who moves a record into it`);
       if (value.verb !== undefined && (typeof value.verb !== "string" || !ROLE_KEY.test(value.verb))) out.push(`${where}: "verb" names the step in snake_case ("approve", "hire"); the gate is <slug>:<verb>_<singular>`);
-      if (value.after !== undefined && !Array.isArray(value.after)) out.push(`${where}: "after" lists the states a record reaches only after this one`);
+      if (value.after !== undefined && !isList(value.after)) out.push(`${where}: "after" lists the states a record reaches only after this one`);
       const notAfter: unknown = value.notAfter;
       if (notAfter !== undefined && (!notAfter || typeof notAfter !== "object" || Array.isArray(notAfter) || Object.values(notAfter).some((v) => typeof v !== "string"))) {
         out.push(`${where}: "notAfter" gives each state after this one that a record can also reach without it the state it is reached from: { "canceled": "draft" }`);
       }
+      if (value.filledLater !== undefined && !isList(value.filledLater)) out.push(`${where}: "filledLater" lists the fields a later step fills: ["<field>", …]`);
+      if (value.covers !== undefined && !isList(value.covers)) out.push(`${where}: "covers" lists the child tables whose rows the approval covers: ["<table>", …]`);
+      if (value.approval !== undefined && typeof value.approval !== "boolean") out.push(`${where}: "approval" is true when the step is an approval: one person authorizes what someone else prepared, and the record waits for it`);
+      if (value.notBy !== undefined && (!isList(value.notBy) || !(value.notBy as unknown[]).length)) out.push(`${where}: "notBy" lists the fields that name the people who may not take the step: ["created_by"], or with a user field of the entity, ["created_by", "<field>"]`);
     }
   }
-  return out;
+  return { all: out, blocking: out.filter((m) => !open.has(m)) };
 }
 
 /**
@@ -263,7 +299,8 @@ function normalizeRecord(record: AccessRecord, fieldsOf: Map<string, FieldRow[]>
     const order = values.length ? values : Object.keys(entity.states ?? {});
     const states: Record<string, StateSpec> = {};
     // An approval gate's own takers also decide its rejection, so the rejection is no gate of its own.
-    const approvers = new Set(order.filter((s) => gateKind(s) === "approval").flatMap((s) => persons(entity.states?.[s])));
+    const specOf = (s: string) => { const v = entity.states?.[s]; return typeof v === "object" && v ? v : undefined; };
+    const approvers = new Set(order.filter((s) => gateKind(specOf(s)) === "approval").flatMap((s) => persons(entity.states?.[s])));
     for (const state of Object.keys(entity.states ?? {})) {
       const value = entity.states![state];
       const where = `${table}.${state}`;
@@ -279,18 +316,19 @@ function normalizeRecord(record: AccessRecord, fieldsOf: Map<string, FieldRow[]>
         if (ROLE_CHANGE_STATES.has(state) && because.length < 12) {
           problems.push(`${where}: in the leading products the move into "${state}" usually belongs to a role other than the one doing the everyday work. Give it to that role (a key of "roles"), or write { "by": "${everyday}", "because": "<who takes this step in the leading products, and why it is the everyday work here>" }`);
         }
+        if (spec.approval !== undefined || spec.notBy !== undefined) problems.push(`${where}: "approval" and "notBy" belong to a step another role takes (a gate); the everyday person's step has no controls`);
         states[state] = "manager";
         continue;
       }
       if (state === "rejected" && who.length && who.every((p) => approvers.has(p))) { states[state] = "manager"; continue; }
-      const kind = gateKind(state);
+      const kind = gateKind(spec);
       const verb = spec.verb ?? verbOf(state);
       if (!verb) problems.push(`${where}: give the step a "verb" in snake_case ({ "by": "${who[0] ?? "<role>"}", "verb": "<verb>" }); the gate is <slug>:<verb>_<singular>`);
       const at = order.indexOf(state);
       const waiting = spec.waiting ?? (kind === "approval" && at >= 2 ? order[at - 1] : undefined);
       const gate: GateSpec = { takenBy: who, verb: verb ?? state, after: spec.after ?? [] };
       if (waiting) gate.waiting = waiting;
-      for (const k of ["namedPerson", "filledLater", "covers", "notAfter"] as const) if (spec[k] !== undefined) (gate as any)[k] = spec[k];
+      for (const k of ["namedPerson", "filledLater", "covers", "notAfter", "approval", "notBy"] as const) if (spec[k] !== undefined) (gate as any)[k] = spec[k];
       states[state] = gate;
     }
     out.entities[table] = { ...entity, states };
@@ -320,11 +358,13 @@ function normalizeRoles(record: AccessRecord, byTable: Map<string, EntityRow>, f
       for (const t of writes) {
         const e = byTable.get(t);
         const computedNames = new Set((e?.computed_fields ?? []).map((x: any) => String(x?.name ?? "").split(".")[0]));
+        // The stamps the record's approvals write on this entity (control 5): a rule fills them, never a person.
+        const stamped = new Set(Object.entries(record.entities?.[t]?.states ?? {}).filter(([, s]) => isGate(s) && gateKind(s) === "approval").flatMap(([state]) => [`${state}_by_user_id`, `${state}_at`]));
         const own = r.limitedTo?.[t];
-        const up = new Set((fieldsOf.get(t) ?? []).filter((f) => isRelationship(f) && f.reference_table && (writes.includes(f.reference_table) || Object.keys(r.limitedTo ?? {}).includes(f.reference_table))).map((f) => f.field_name));
-        const kept = (fieldsOf.get(t) ?? []).filter((f) => !["id", "created_at", "updated_at", WS, requesterOf(fieldsOf, t)].includes(f.field_name) && !["id", "audit", "rollup", "computed"].includes(String(f.ctype ?? ""))
+        const up = new Set((fieldsOf.get(t) ?? []).filter((f) => isRelationship(f) && tableOf(f.reference_table) && (writes.includes(tableOf(f.reference_table)) || Object.keys(r.limitedTo ?? {}).includes(tableOf(f.reference_table)))).map((f) => f.field_name));
+        const kept = (fieldsOf.get(t) ?? []).filter((f) => !["id", "created_at", "updated_at", WS].includes(f.field_name) && !["id", "audit", "rollup", "computed"].includes(String(f.ctype ?? ""))
           && !f.rollup?.link_field && !computedNames.has(f.field_name) && f.field_name !== own && !up.has(f.field_name) && !(fills[t] ?? []).includes(f.field_name)
-          && !/_by_user_id$/.test(f.field_name) && !(f.field_name === e?.label_column && computedNames.has(f.field_name)));
+          && !stamped.has(f.field_name) && !(f.field_name === e?.label_column && computedNames.has(f.field_name)));
         if (kept.length) leaves[t] = kept.map((f) => f.field_name);
       }
       r.leaves = leaves;
@@ -336,7 +376,7 @@ function normalizeRoles(record: AccessRecord, byTable: Map<string, EntityRow>, f
 
 /**
  * A lifecycle under another name: an enum named `status`, `state` or `stage`, or `<its entity's singular>_status`,
- * `_state` or `_stage`. An entity's lifecycle is its `workflow_state` (`data-modeling.md` → "`default_value`"), which
+ * `_state` or `_stage`. An entity's lifecycle is its `workflow_state` (`fields.md` → "`default_value`"), which
  * the access record covers; an enum about something else keeps its domain name (`marital_status` on employees).
  */
 export function lifecycleNameProblems(fields: ReadonlyArray<{ table_name?: string; field_name?: string; format?: string; enum_values?: unknown }>): string[] {
@@ -355,14 +395,6 @@ export function lifecycleNameProblems(fields: ReadonlyArray<{ table_name?: strin
     if (own) out.push(`${t}.${f.field_name}: an entity's lifecycle is its enum workflow_state (data-modeling.md, "default_value"). Name this field workflow_state, and say in the access record who moves a record into each of its states (rbac.md, "The access record"); an enum about something else is named for what it is about`);
   }
   return out;
-}
-
-/** A table with more than one field that records who opened a record: an entity has one (`data-modeling.md` → "Computed defaults"). */
-export function openerProblems(fields: ReadonlyArray<FieldRow>): string[] {
-  const byTable = new Map<string, string[]>();
-  for (const f of fields.filter(opensRecord)) byTable.set(f.table_name, [...(byTable.get(f.table_name) ?? []), f.field_name]);
-  return [...byTable].filter(([, fs]) => fs.length > 1).map(([t, fs]) =>
-    `${t}: ${fs.join(", ")} all default to the signed-in user (CURRENT_USER); only the field that records who opened a record takes it (data-modeling.md, "Computed defaults"). Clear the default of the others`);
 }
 
 /** A label column that is a lifecycle: the label holds a name, title or number people call the record by (`data-modeling.md` → "Choosing the label"). */
@@ -412,6 +444,16 @@ const sequenceSentence = (c: Ctx, table: string, state: string, after: string[])
   `${cap(a(singularOf(c, table)))} must be ${stateLabel(c, table, state)} before it is ${listOf(after.map((s) => stateLabel(c, table, s)))}.`;
 const roleTitle = (c: Ctx, key: string) => (key === "admin" ? "admin" : c.record.roles?.[key]?.title ?? key);
 const takerPhrase = (c: Ctx, keys: string[]) => listOf(keys.map((k) => a(roleTitle(c, k))));
+/**
+ * The person a field a four-eyes rule names, in a message: `created_by` → "the person who created it",
+ * `submitted_by_user_id` → "the person who submitted it", any other field → "the <its title>".
+ */
+const personIn = (c: Ctx, table: string, field: string): string => {
+  const done = field.match(/^([a-z]+)_by(?:_user)?(?:_id)?$/);
+  if (done) return `the person who ${done[1]} it`;
+  const title = fieldOf(c, table, field)?.title ?? field.replace(/(_user)?_id$/, "").replace(/_/g, " ");
+  return `the ${title.toLowerCase()}`;
+};
 
 type Gate = {
   table: string; state: string; spec: GateSpec; kind: ReturnType<typeof gateKind>; perm: string;
@@ -423,7 +465,7 @@ function childrenOf(c: Ctx, table: string): Array<{ table: string; fk: string }>
   const out: Array<{ table: string; fk: string }> = [];
   for (const [t, fs] of c.fieldsOf) {
     if (t === table || !c.byTable.has(t)) continue;
-    const f = fs.find((x) => x.reference_table === table && (x.format === "parent" || (x.format === "reference" && x.input_type === "required")));
+    const f = fs.find((x) => tableOf(x.reference_table) === table && (x.format === "parent" || (x.format === "reference" && x.input_type === "required")));
     if (f) out.push({ table: t, fk: f.field_name });
   }
   return out;
@@ -454,8 +496,14 @@ function resolveGates(c: Ctx): Gate[] {
       const spec = entity.states?.[state];
       if (!isGate(spec)) continue;
       const where = `${table}.${state}`;
-      const kind = gateKind(state);
+      const kind = gateKind(spec);
       for (const s of spec.after ?? []) if (!values.includes(s) || s === state) c.problems.push(`${where}: "after" names ${s}, which is not another state of ${table}`);
+      for (const f of spec.notBy ?? []) {
+        if (f === CREATOR) continue;
+        const live = fieldOf(c, table, f);
+        if (!live) c.problems.push(`${where}: "notBy" names ${f}, which is not a field of ${table}; name "${CREATOR}" (the user who created the record) or a user field the entity has`);
+        else if (!(isRelationship(live) && tableOf(live.reference_table) === "users")) c.problems.push(`${where}: "notBy" names ${table}.${f}, which is not a reference to users`);
+      }
       // Every state after the gate in the order is decided: reached only through it ("after"), or also without it ("notAfter").
       // An approval's own rejection is reached from the waiting state, and its controls already decide it.
       const later = values.slice(values.indexOf(state) + 1);
@@ -495,11 +543,11 @@ function resolveGates(c: Ctx): Gate[] {
         approvals++;
         if (!spec.waiting || !values.includes(spec.waiting) || spec.waiting === state) c.problems.push(`${where}: an approval gate names "waiting", the state a record waits in for the approval (it defaults to the state before this one, when a state comes before that)`);
         else if (values.indexOf(spec.waiting) < 1) c.problems.push(`${where}: "waiting" (${spec.waiting}) needs a state before it, where the record is prepared`);
-      } else if (spec.waiting) c.problems.push(`${where}: "waiting" applies only to an approval gate (a move into approved, signed, posted, released or verified)`);
+      } else if (spec.waiting) c.problems.push(`${where}: "waiting" applies only to an approval (a step marked "approval": true)`);
       for (const f of spec.filledLater ?? []) if (!fieldOf(c, table, f)) c.problems.push(`${where}: "filledLater" names ${f}, which is not a field of ${table}`);
       for (const child of spec.covers ?? []) {
         if (kind !== "approval") c.problems.push(`${where}: "covers" applies only to an approval gate`);
-        else if (!(c.fieldsOf.get(child) ?? []).some((f) => isRelationship(f) && f.reference_table === table)) c.problems.push(`${where}: "covers" names ${child}, which has no relationship field to ${table}`);
+        else if (!(c.fieldsOf.get(child) ?? []).some((f) => isRelationship(f) && tableOf(f.reference_table) === table)) c.problems.push(`${where}: "covers" names ${child}, which has no relationship field to ${table}`);
       }
       const gate: Gate = { table, state, spec, kind, perm: `${c.slug}:${spec.verb}_${snake(c.byTable.get(table)?.singular_label ?? table)}` };
       const np = spec.namedPerson;
@@ -513,9 +561,9 @@ function resolveGates(c: Ctx): Gate[] {
           let at = table;
           for (const fk of [np.via].flat()) {
             const f = fieldOf(c, at, fk);
-            if (!f || !isRelationship(f) || !f.reference_table) { c.problems.push(`${where}: "namedPerson.via" names ${fk}, which is not a relationship field of ${at}`); break; }
-            chain.push({ fk, table: f.reference_table });
-            at = f.reference_table;
+            if (!f || !isRelationship(f) || !tableOf(f.reference_table)) { c.problems.push(`${where}: "namedPerson.via" names ${fk}, which is not a relationship field of ${at}`); break; }
+            chain.push({ fk, table: tableOf(f.reference_table) });
+            at = tableOf(f.reference_table);
           }
           if (np.on && np.on !== at) c.problems.push(`${where}: "namedPerson.via" ends at ${at}, not ${np.on}`);
           if (!c.byTable.has(at)) c.problems.push(`${where}: the named person sits on ${at}, which is not an entity of this module`);
@@ -523,7 +571,7 @@ function resolveGates(c: Ctx): Gate[] {
         } else c.problems.push(`${where}: "namedPerson" is true, { "via": "<relationship field>" } or { "field": "<user field>" }`);
         if (gate.named) {
           const f = fieldOf(c, gate.named.table, gate.named.field);
-          if (f && !(f.format === "reference" && f.reference_table === "users")) c.problems.push(`${where}: ${gate.named.table}.${gate.named.field} is not a reference to users`);
+          if (f && !(f.format === "reference" && tableOf(f.reference_table) === "users")) c.problems.push(`${where}: ${gate.named.table}.${gate.named.field} is not a reference to users`);
         }
       }
       gates.push(gate);
@@ -541,12 +589,10 @@ function resolveGates(c: Ctx): Gate[] {
       if (!c.byTable.has(t)) c.problems.push(`role ${key}: "limitedTo" names ${t}, which is not an entity of this module`);
       if (!/_user_id$/.test(f)) c.problems.push(`role ${key}: "limitedTo" names ${t}.${f}; the field that names the person is <part>_user_id, such as requested_by_user_id or interviewer_user_id`);
       const live = fieldOf(c, t, f);
-      if (live && !(live.format === "reference" && live.reference_table === "users")) c.problems.push(`role ${key}: ${t}.${f} is not a reference to users`);
-      const opener = requesterOf(c.fieldsOf, t);
-      if (f === REQ && opener !== REQ) c.problems.push(`role ${key}: "limitedTo" names ${t}.${REQ}, but ${t}.${opener} records who opened a ${singularOf(c, t)}: name ${opener}`);
+      if (live && !(live.format === "reference" && tableOf(live.reference_table) === "users")) c.problems.push(`role ${key}: ${t}.${f} is not a reference to users`);
       // The entity a role is limited to is that role's own list across the records above it, which a parent child cannot have.
       for (const p of (c.fieldsOf.get(t) ?? []).filter((x) => x.format === "parent")) {
-        c.problems.push(`role ${key}: "limitedTo" gives the ${role.title.toLowerCase()} a list of their own ${pluralOf(c, t)} across ${pluralOf(c, String(p.reference_table))}, and a parent child has no list or menu entry of its own. Make ${t}.${p.field_name} a reference (data-modeling.md, "Choosing the Right Format", question 3)`);
+        c.problems.push(`role ${key}: "limitedTo" gives the ${role.title.toLowerCase()} a list of their own ${pluralOf(c, t)} across ${pluralOf(c, String(tableOf(p.reference_table)))}, and a parent child has no list or menu entry of its own. Make ${t}.${p.field_name} a reference (data-modeling.md, "Choosing the Right Format", question 3)`);
       }
     }
     if ((role.limitedTo || role.hidden || role.leaves) && !part) c.problems.push(`role ${key}: "limitedTo", "hidden" and "leaves" belong to a role that does part of the work, which "writes" entities`);
@@ -567,8 +613,10 @@ function resolveGates(c: Ctx): Gate[] {
 
 /**
  * Every user field of the module that names a person is accounted for: a gate's named person, a role's `limitedTo`
- * field, the stamps the gates write, or a `userFields` entry saying whom it names. A field that names a role's
- * person is used by that role; one given to the everyday person under another person's name says `because`.
+ * field, a field a four-eyes rule names (`notBy`), the stamps the approvals write, or a `userFields` entry saying whom
+ * it names. The audit fields `created_by` and `updated_by` (`ctype` `audit`), a field a rule writes (`ctype`
+ * `computed`) and a field that defaults to the signed-in user need none. A field that names a role's person is used by
+ * that role; one given to the everyday person under another person's name says `because`.
  */
 function userFieldProblems(c: Ctx, raw: AccessRecord, gates: Gate[]): string[] {
   const out: string[] = [];
@@ -576,16 +624,18 @@ function userFieldProblems(c: Ctx, raw: AccessRecord, gates: Gate[]): string[] {
   const roles = raw.roles ?? {};
   const used = new Set([
     ...gates.filter((g) => g.named).map((g) => `${g.named!.table}.${g.named!.field}`),
+    ...gates.flatMap((g) => (g.spec.notBy ?? []).map((f) => `${g.table}.${f}`)),
     ...Object.values(roles).flatMap((r) => Object.entries(r.limitedTo ?? {}).map(([t, f]) => `${t}.${f}`)),
   ]);
-  const stamps = new Set([REQ, ...gates.map((g) => `${g.state}_by_user_id`)]);
+  const stamps = new Set(gates.filter((g) => g.kind === "approval").map((g) => `${g.table}.${g.state}_by_user_id`));
   for (const [table, fs] of c.fieldsOf) {
     if (!c.byTable.has(table)) continue;
     for (const f of fs) {
-      if (f.reference_table !== "users" || !isRelationship(f)) continue;
+      // The audit fields created_by and updated_by name whoever wrote the record; the database fills them.
+      if (tableOf(f.reference_table) !== "users" || !isRelationship(f) || f.ctype === "audit") continue;
       const id = `${table}.${f.field_name}`;
-      // The field that records who opened a record names whoever wrote it, not a person of the access record.
-      if (used.has(id) || stamps.has(f.field_name) || f.field_name === requesterOf(c.fieldsOf, table) || opensRecord(f)) continue;
+      // A field a rule writes names whoever the rule says; one that defaults to the signed-in user names whoever writes the record.
+      if (used.has(id) || stamps.has(id) || f.ctype === "computed" || opensRecord(f)) continue;
       const entry = raw.userFields?.[id];
       if (entry === undefined) {
         out.push(`${id} names a person. Say whom in "userFields": { "${id}": "<person>" }, the everyday person ("${everyday}") or a key of "roles"; a role's person is used in that role's "limitedTo" or as a gate's "namedPerson"`);
@@ -612,13 +662,36 @@ function userFieldProblems(c: Ctx, raw: AccessRecord, gates: Gate[]): string[] {
 }
 
 /**
+ * A field a role that does part of the work leaves to others (`leaves`) never defaults to the signed-in user: every
+ * record a holder of the role creates would then name them there, and the role's rule cannot test a default the
+ * database works out when the record is written (`fields.md` → "Computed defaults").
+ */
+function leftDefaultProblems(c: Ctx): string[] {
+  const out: string[] = [];
+  for (const [key, role] of Object.entries(c.record.roles ?? {})) {
+    for (const [t, names] of Object.entries(role.leaves ?? {})) {
+      for (const name of names) {
+        const f = fieldOf(c, t, name);
+        if (!f || !opensRecord(f)) continue;
+        const title = (role.title ?? key).toLowerCase();
+        out.push(`role ${key}: ${t}.${name} defaults to the signed-in user, but the ${title} leaves it to others, so every ${singularOf(c, t)} ${a(title)} creates would name them there. Clear its default (fields.md, "Computed defaults"), or let the ${title} fill it in ("fills")`);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * The module's access as the record says it should be, against the module's entities and fields (live, or a new
  * model). `problems` lists what is wrong with the record; when there is any, nothing else is filled in.
  */
 export function planAccess(input: { slug: string; moduleName: string; record: unknown; entities: ReadonlyArray<EntityRow>; fields: ReadonlyArray<FieldRow>; otherRollups?: ReadonlyArray<{ id: string; table_name: string; rollup: any }> }): AccessPlan {
   const plan: AccessPlan = { problems: [], warnings: [], notes: [], permissions: [], hierarchy: [], roles: [], gated: false, fields: [], rollups: [], entities: new Map(), accessSummary: "", takers: [] };
-  plan.problems.push(...shapeProblems(input.record));
-  if (plan.problems.length) return plan;
+  const shape = shapeParts(input.record);
+  plan.problems.push(...shape.all);
+  // A record whose only problems of shape are open answers (who uses the module) is still checked against the model,
+  // so one run names every problem; one with any other problem of shape is not, since its checks would mislead.
+  if (shape.blocking.length) return plan;
   const raw = input.record as AccessRecord;
   const byTable = new Map(input.entities.map((e) => [e.table_name, e]));
   const fieldsOf = new Map<string, FieldRow[]>();
@@ -628,12 +701,12 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
   }
   for (const fs of fieldsOf.values()) fs.sort((x, y) => (x.field_order ?? 0) - (y.field_order ?? 0));
   const ownFields = input.fields.filter((f) => byTable.has(f.table_name));
-  plan.problems.push(...lifecycleNameProblems(ownFields), ...openerProblems(ownFields), ...labelColumnProblems(input.entities));
+  plan.problems.push(...lifecycleNameProblems(ownFields), ...labelColumnProblems(input.entities));
   const record = normalizeRoles(normalizeRecord(raw, fieldsOf, plan.problems), byTable, fieldsOf);
   const c: Ctx = { slug: input.slug, moduleName: input.moduleName, record, byTable, fieldsOf, problems: plan.problems };
   plan.problems.push(...coverageProblems(record, lifecyclesOf(input.fields).filter((l) => byTable.has(l.table))));
   const gates = resolveGates(c);
-  plan.problems.push(...userFieldProblems(c, raw, gates));
+  plan.problems.push(...userFieldProblems(c, raw, gates), ...leftDefaultProblems(c));
   if (plan.problems.length) return plan;
 
   const { slug } = c;
@@ -651,20 +724,15 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     const orders = [...own, ...plan.fields.filter((x) => x.table_name === f.table_name)].map((x) => x.field_order ?? 0).filter((n) => n < 900000);
     plan.fields.push({ ...f, field_order: Math.max(0, ...orders) + 10 });
   };
-  const userField = (table: string, field: string, title: string, label: string, input_type?: string) =>
-    addField({ table_name: table, field_name: field, title, format: "reference", reference_table: "users", reference_delete_mode: "clear", ...(input_type ? { input_type } : {}), relationship_label: label });
+  const userField = (table: string, field: string, title: string, label: string, input_type?: string, extra: Partial<FieldRow> = {}) =>
+    // A person a user picks takes the active users as its pick list; a stamp a rule writes (readonly) names whoever wrote it (data-modeling.md, "Relationships to users").
+    addField({ table_name: table, field_name: field, title, format: "reference", reference_table: input_type === "readonly" ? "users" : "users:is_active", reference_delete_mode: "clear", ...(input_type ? { input_type } : {}), relationship_label: label, ...extra });
   const stampsOf = new Map<string, any[]>();
   const stamp = (table: string, entry: any) => {
     if (!stampsOf.has(table)) stampsOf.set(table, []);
     if (!stampsOf.get(table)!.some((x) => x.name === entry.name)) stampsOf.get(table)!.push(entry);
   };
-  const requesterStamp = (table: string) => {
-    const req = requesterOf(fieldsOf, table);
-    userField(table, req, "Requested By", "requests", "readonly");
-    stamp(table, { name: req, jsonlogic: IF(MODE("insert"), USER, V(`$old.${req}`)) });
-  };
   for (const g of gates) {
-    if (g.kind !== "transition") requesterStamp(g.table);
     if (g.named) userField(g.named.table, g.named.field, roleTitle(c, g.spec.takenBy[0]), `is the ${roleTitle(c, g.spec.takenBy[0]).toLowerCase()} of`);
     if (g.kind === "approval") {
       const label = stateLabel(c, g.table, g.state);
@@ -678,12 +746,12 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       stamp(g.table, { name: at, jsonlogic: IF(keep(at), V(at), IF(entered, V("$now"), V(`$old.${at}`))) });
     }
   }
-  for (const [key, role] of partRoles) {
+  for (const [, role] of partRoles) {
     for (const [t, f] of Object.entries(role.limitedTo ?? {})) {
-      if (f === requesterOf(fieldsOf, t)) requesterStamp(t);
-      else userField(t, f, role.title, `is the ${role.title.toLowerCase()} of`);
+      // A record the role creates must name its writer (its own write rule), so the field starts with the signed-in user.
+      const creates = (role.writes ?? []).includes(t);
+      userField(t, f, role.title, `is the ${role.title.toLowerCase()} of`, undefined, creates ? { default_value: "CURRENT_USER" } : {});
     }
-    void key;
   }
   const allFields = (table: string) => [...(fieldsOf.get(table) ?? []), ...plan.fields.filter((f) => f.table_name === table)];
 
@@ -702,14 +770,24 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
   const namedPath = (g: Gate, from: string) => (g.named!.chain.length ? `${bindingOf(g.named!.chain[g.named!.chain.length - 1].fk)}.${g.named!.field}` : from ? `${from}.${g.named!.field}` : `$old.${g.named!.field}`);
   const namedOr = (g: Gate, from: string) => OR(EQ(V(namedPath(g, from)), null), EQ(USER, V(namedPath(g, from))));
   const who = (g: Gate, from = ""): L => (g.named ? viaNamed(g, from, OR(HAS(admin), AND(HAS(g.perm), namedOr(g, from)))) : HAS(g.perm));
-  const notRequester = (table: string): L => IF(MODE("insert"), HAS(admin), NE(V(`$old.${requesterOf(fieldsOf, table)}`), USER));
-  const checkParts = (g: Gate): L[] => (g.kind === "transition" ? [who(g)] : [who(g), notRequester(g.table)]);
-  const check = (g: Gate): L => (g.kind === "transition" ? who(g) : AND(...checkParts(g)));
+  /** The four-eyes rule (control 1): each field it names, read from `from` (a binding) or from the stored record, does not name the user. */
+  const barred = (g: Gate, from = ""): L[] => (g.spec.notBy ?? []).map((f) => NE(V(`${from || "$old"}.${f}`), USER));
+  /** An approval or a gate with a four-eyes rule: only an admin creates a record past it (an import or a seed), and no other write is by a person the rule names. */
+  const guarded = (g: Gate) => g.kind === "approval" || !!g.spec.notBy?.length;
+  const guard = (g: Gate): L => {
+    const b = barred(g);
+    return IF(MODE("insert"), HAS(admin), !b.length ? true : b.length === 1 ? b[0] : AND(...b));
+  };
+  const checkParts = (g: Gate): L[] => (guarded(g) ? [who(g), guard(g)] : [who(g)]);
+  const check = (g: Gate): L => (guarded(g) ? AND(...checkParts(g)) : who(g));
   const lockCheck = (g: Gate, from = ""): L => {
-    const req = `${from || "$old"}.${requesterOf(fieldsOf, g.table)}`;
-    const inner = AND(HAS(g.perm), ...(g.named ? [namedOr(g, from)] : []), NE(V(req), USER));
+    const parts = [HAS(g.perm), ...(g.named ? [namedOr(g, from)] : []), ...barred(g, from)];
+    const inner = parts.length === 1 ? parts[0] : AND(...parts);
     return OR(HAS(admin), g.named?.chain.length ? viaNamed(g, from, inner) : inner);
   };
+  /** The people a gate's four-eyes rule names, in words, and the clause a rule's message ends with. */
+  const barredPeople = (g: Gate): string[] => (g.spec.notBy ?? []).map((f) => personIn(c, g.table, f));
+  const never = (g: Gate) => (g.spec.notBy?.length ? `, and never ${listOf(barredPeople(g))}` : "");
   const whoPhrase = (g: Gate) => {
     const takers = takerPhrase(c, g.spec.takenBy);
     if (!g.named) return takers;
@@ -736,21 +814,25 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       if (g.kind === "approval") {
         const w = g.spec.waiting!;
         add(table, `${g.spec.verb}_${singSnake}`,
-          `Only ${who_} can ${verb} ${a(`${stateLabel(c, table, w)} ${sing}`)}, and never the person who requested it.`,
+          `Only ${who_} can ${verb} ${a(`${stateLabel(c, table, w)} ${sing}`)}${never(g)}.`,
           IF(changedTo(g.state), AND(OR(MODE("insert"), IN(OLD_WS, [w, ...g.spec.after])), ...checkParts(g)), true));
         if (values.includes("rejected")) {
           add(table, `reject_${singSnake}`,
-            `Only ${who_} can reject ${a(`${stateLabel(c, table, w)} ${sing}`)}, and never the person who requested it.`,
+            `Only ${who_} can reject ${a(`${stateLabel(c, table, w)} ${sing}`)}${never(g)}.`,
             IF(AND(CHANGED(WS), EQ(V(WS), "rejected"), EQ(OLD_WS, w)), check(g), true));
         }
-        const prepared = values[values.indexOf(w) - 1];
-        const from = values.includes("rejected") ? [w, "rejected"] : [w];
-        add(table, `recall_${singSnake}`,
-          `Only the person who requested it, or an admin, can move ${a(`${listOf(from.map((s) => stateLabel(c, table, s)))} ${sing}`)} back to ${stateLabel(c, table, prepared)}.`,
-          IF(AND(CHANGED(WS), IN(OLD_WS, from), EQ(V(WS), prepared)), OR(HAS(admin), AND(NE(V(`$old.${requesterOf(fieldsOf, table)}`), null), EQ(V(`$old.${requesterOf(fieldsOf, table)}`), USER))), true));
+        // With a four-eyes rule, only the people it names, or an admin, move a waiting record back; without one, anyone who may edit it does.
+        if (g.spec.notBy?.length) {
+          const prepared = values[values.indexOf(w) - 1];
+          const from = values.includes("rejected") ? [w, "rejected"] : [w];
+          const theirs = g.spec.notBy.map((f) => AND(NE(V(`$old.${f}`), null), EQ(V(`$old.${f}`), USER)));
+          add(table, `recall_${singSnake}`,
+            `Only ${listOf(barredPeople(g))}, or an admin, can move ${a(`${listOf(from.map((s) => stateLabel(c, table, s)))} ${sing}`)} back to ${stateLabel(c, table, prepared)}.`,
+            IF(AND(CHANGED(WS), IN(OLD_WS, from), EQ(V(WS), prepared)), OR(HAS(admin), ...theirs), true));
+        }
       } else {
         add(table, `${g.spec.verb}_${singSnake}`,
-          `Only ${who_} can ${verb} ${a(sing)}${g.kind === "payout" ? ", and never the person who requested it" : ""}.`,
+          `Only ${who_} can ${verb} ${a(sing)}${never(g)}.`,
           IF(changedTo(g.state), check(g), true));
       }
     }
@@ -765,7 +847,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     for (const g of gatesOn(table).filter((x) => x.kind === "approval")) {
       const second = [g.state, ...g.spec.after];
       add(table, `${g.state}_stays_${g.state}`,
-        `Only ${whoPhrase(g)} can move ${a(`${listOf(second.map((s) => stateLabel(c, table, s)))} ${sing}`)} back, and never the person who requested it.`,
+        `Only ${whoPhrase(g)} can move ${a(`${listOf(second.map((s) => stateLabel(c, table, s)))} ${sing}`)} back${never(g)}.`,
         IF(AND(CHANGED(WS), IN(OLD_WS, second), NOT(IN(V(WS), second))), check(g), true));
     }
     for (const g of gatesOn(table).filter((x) => x.kind === "approval")) {
@@ -773,13 +855,14 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       const computedNames = new Set([...(byTable.get(table)?.computed_fields ?? []).map((x: any) => String(x?.name ?? "").split(".")[0]), ...(stampsOf.get(table) ?? []).map((x) => x.name)]);
       const locked = allFields(table).filter((f) => !["id", "created_at", "updated_at", WS].includes(f.field_name) && f.ctype !== "rollup" && !f.rollup?.link_field
         && !computedNames.has(f.field_name) && !(g.spec.filledLater ?? []).includes(f.field_name) && f.ctype !== "audit" && f.ctype !== "id");
+      const recaller = g.spec.notBy?.length ? listOf(barredPeople(g)) : `anyone who may edit ${pluralOf(c, table)}`;
       add(table, `lock_${g.spec.waiting}_${singSnake}`,
-        `Only an admin, or someone who may ${words(g.spec.verb)} it, can change or delete ${a(`${listOf(lock.map((s) => stateLabel(c, table, s)))} ${sing}`)}; its requester can move ${a(stateLabel(c, table, g.spec.waiting!))} one back to ${stateLabel(c, table, values[values.indexOf(g.spec.waiting!) - 1])} to change it.`,
+        `Only an admin, or someone who may ${words(g.spec.verb)} it, can change or delete ${a(`${listOf(lock.map((s) => stateLabel(c, table, s)))} ${sing}`)}; ${recaller} can move ${a(stateLabel(c, table, g.spec.waiting!))} one back to ${stateLabel(c, table, values[values.indexOf(g.spec.waiting!) - 1])} to change it.`,
         IF(AND(IN(OLD_WS, lock), OR(MODE("delete"), ...locked.map((f) => CHANGED(f.field_name)))), lockCheck(g), true));
     }
     // Line locks: this table is a child an approval gate covers.
     for (const g of gates.filter((x) => (x.spec.covers ?? []).includes(table))) {
-      const fk = allFields(table).find((f) => isRelationship(f) && f.reference_table === g.table)!.field_name;
+      const fk = allFields(table).find((f) => isRelationship(f) && tableOf(f.reference_table) === g.table)!.field_name;
       const b = bindingOf(fk), ob = `old_${b}`;
       const lock = [g.spec.waiting!, g.state, ...g.spec.after];
       const computedNames = new Set((byTable.get(table)?.computed_fields ?? []).map((x: any) => String(x?.name ?? "").split(".")[0]));
@@ -849,6 +932,37 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     }
   }
 
+  // ---------- a live module keeps its controls until the record says otherwise (rbac.md, "Controls on a gate") ----------
+  // A generated rule is replaced by its name and a rule the record does not write is kept, so a control the record
+  // leaves out would be replaced without its check, or stay in force beside rules that do not match it. Both are refused.
+  const barsIn = (jsonlogic: unknown): string[] =>
+    [...JSON.stringify(jsonlogic ?? null).matchAll(/\{"!=":\[\{"var":"[a-z_$]+\.([a-z_]+)"\},\{"var":"\$user_id"\}\]\}/g)].map((m) => m[1]);
+  const recallsIn = (jsonlogic: unknown): string[] =>
+    [...JSON.stringify(jsonlogic ?? null).matchAll(/\{"==":\[\{"var":"\$old\.([a-z_]+)"\},\{"var":"\$user_id"\}\]\}/g)].map((m) => m[1]);
+  const notByOf = (fields: string[]) => `"notBy": [${fields.map((f) => `"${f}"`).join(", ")}]`;
+  for (const table of tables) {
+    const mine = generated.get(table) ?? [];
+    const singSnake = snake(byTable.get(table)?.singular_label ?? table);
+    const values = enumValues(fieldOf(c, table, WS));
+    const controls = new Set([`recall_${singSnake}`, ...values.map((s) => `lock_${s}_${singSnake}`), ...values.map((s) => `${s}_stays_${s}`)]);
+    for (const r of byTable.get(table)?.validation_rules ?? []) {
+      const name = String(r?.name ?? "");
+      const written = mine.find((x) => x.name === name);
+      const isRecall = name === `recall_${singSnake}`;
+      const people = [...new Set([...barsIn(r?.jsonlogic), ...(isRecall ? recallsIn(r?.jsonlogic) : [])])];
+      if (!written && (controls.has(name) || name.startsWith(`lock_${table}_of_`))) {
+        plan.problems.push(`${table}: the live rule ${name} is a control of an approval that this record does not write. To keep it, mark the step "approval": true${people.length ? `, with ${notByOf(people)}` : ""}; to drop it, delete the rule first (rbac.md, "Controls on a gate")`);
+        continue;
+      }
+      if (!written) continue;
+      const kept = [...barsIn(written.jsonlogic), ...(isRecall ? recallsIn(written.jsonlogic) : [])];
+      const lost = people.filter((f) => !kept.includes(f));
+      if (lost.length) {
+        plan.problems.push(`${table}: the live rule ${name} keeps the user named in ${listOf(lost, "and")} from the step, and this record's step does not. To keep that check, add ${notByOf(lost)} to the step; to drop it, delete the rule first, and this run writes it again without the check (rbac.md, "Controls on a gate")`);
+      }
+    }
+  }
+
   // ---------- codes: an existing rule keeps its code, a new one continues after the module's highest ----------
   const codeOf = (r: any) => (/^99\d{3}$/.test(String(r?.code)) ? Number(r.code) : 0);
   let next = Math.max(99000, ...input.entities.flatMap((e) => (e.validation_rules ?? []).map(codeOf)));
@@ -903,9 +1017,8 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     if (role.seesOnlyNamed) {
       for (const g of gates.filter((x) => x.named && x.spec.takenBy[0] === key)) {
         if (holders.some((h) => h.table === g.named!.table)) continue;
-        const req = requesterOf(fieldsOf, g.named!.table);
-        const reqClause = allFields(g.named!.table).some((f) => f.field_name === req) ? [EQ(V(req), USER)] : [];
-        holders.push({ table: g.named!.table, field: g.named!.field, open: admin, extra: reqClause });
+        // A holder still sees the records they created.
+        holders.push({ table: g.named!.table, field: g.named!.field, open: admin, extra: [EQ(V(CREATOR), USER)] });
       }
     }
     for (const [t, f] of Object.entries(role.limitedTo ?? {})) holders.push({ table: t, field: f, open: manage, extra: [] });
@@ -989,11 +1102,11 @@ function namingPath(c: Ctx, role: RoleSpec, table: string): Array<{ table: strin
   const seen = new Set([table]);
   const walk = (t: string): Array<{ table: string; fk: string }> | null => {
     for (const f of c.fieldsOf.get(t) ?? []) {
-      if (!(f.format === "parent" || (f.format === "reference" && f.input_type === "required")) || !f.reference_table || seen.has(f.reference_table) || !c.byTable.has(f.reference_table)) continue;
-      seen.add(f.reference_table);
-      if (role.limitedTo?.[f.reference_table]) return [{ table: f.reference_table, fk: f.field_name }];
-      const up = walk(f.reference_table);
-      if (up) return [{ table: f.reference_table, fk: f.field_name }, ...up];
+      if (!(f.format === "parent" || (f.format === "reference" && f.input_type === "required")) || !tableOf(f.reference_table) || seen.has(tableOf(f.reference_table)) || !c.byTable.has(tableOf(f.reference_table))) continue;
+      seen.add(tableOf(f.reference_table));
+      if (role.limitedTo?.[tableOf(f.reference_table)]) return [{ table: tableOf(f.reference_table), fk: f.field_name }];
+      const up = walk(tableOf(f.reference_table));
+      if (up) return [{ table: tableOf(f.reference_table), fk: f.field_name }, ...up];
     }
     return null;
   };
@@ -1060,9 +1173,12 @@ function accessSummary(c: Ctx, gates: Gate[], plan: AccessPlan): string {
       ? ` When the ${(c.byTable.get(g.named.table)?.singular_label ?? g.named.table).toLowerCase()} names ${a(roleTitle(c, g.spec.takenBy[0]).toLowerCase())}, only that person or an admin.`
       : "";
     const waiting = g.spec.waiting ? stateLabel(c, g.table, g.spec.waiting) : "";
+    const verb = words(g.spec.verb);
+    const people = (g.spec.notBy ?? []).map((f) => personIn(c, g.table, f));
+    const fourEyes = people.length ? `${cap(listOf(people))} may not ${verb} it` : `It has no four-eyes rule: whoever may ${verb} it may ${verb} their own`;
     const controls = g.kind === "approval"
-      ? ` The requester may not approve it; only ${a(waiting)} one is approved; what it covers is locked from ${waiting} on; only the requester recalls it; only the approver rejects it or moves it back; who approved it and when is recorded.`
-      : g.kind === "payout" ? " The requester may not take it." : "";
+      ? ` ${fourEyes}; only ${a(waiting)} one is approved; what it covers is locked from ${waiting} on; ${people.length ? `only ${listOf(people)} recalls it; ` : ""}only the approver rejects it or moves it back; who approved it and when is recorded.`
+      : people.length ? ` ${fourEyes}.` : "";
     const sequence = g.spec.after.length ? ` ${sequenceSentence(c, g.table, g.state, g.spec.after)}` : "";
     restricted.push(`- ${plural(g.table)} → ${cap(stateLabel(c, g.table, g.state))}: ${listOf(g.spec.takenBy.map(title), "or")}.${sequence}${named}${controls}`);
   }

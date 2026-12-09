@@ -43,7 +43,11 @@ The importer's writing conventions apply unchanged ([`../semantius-importer/SKIL
 
 Scope is a **module** (`export_module`, by `module_name`) or a **table list** (`export_entities`, comma-separated `table_name`s). Content is schema and records (default), schema only (`exclude_data: true`, either tool), or records only (`exclude_schema: true`, tables only; the target must already have the tables). A module's name comes from `semantius call crud read_module '{"select":"module_name,module_slug"}'`; when the user gives a slug, map it to the name.
 
-Backup file names: `<module_slug>-<YYYYMMDD-HHMMSS>.json` (or `<first_table>-…` for a table list) in the cwd, unless the user names a path. "Back up everything" is one `read_module` sweep and one `export_module` per module; there is no export-all tool.
+File fields travel with their bytes (base64 in the file) unless `exclude_files: true`. `include_attachments: true` (either tool) adds the tasks, files and comments attached to the exported records, with their own attachments and the further records each is attached to: use it for a backup, and for a transfer when the user wants the records' tasks, files and comments along. Only records whose parent is an exported record are taken; the result's `attachments_skipped` counts those attached to one only as a further record.
+
+A multi-reference's values are the records of its junction, not of the record: a table list carries the junction of every multi-reference of its entities, or those values do not travel. A module export holds its junctions already.
+
+Backup file names: `<module_slug>-<YYYYMMDD-HHMMSS>.json` (or `<first_table>-…` for a table list) in the cwd, unless the user names a path. "Back up everything" is one `read_module` sweep and one `export_module` per module, each with `include_attachments: true`; there is no export-all tool.
 
 ## Workflow
 
@@ -71,7 +75,7 @@ semantius --host <source> call utils/export_module '{"name":"CRM","path":"crm-20
 semantius --host <source> call utils/export_entities '{"names":"accounts,contacts","path":"accounts.json"}'
 ```
 
-The result names the path and, per entity, the number of fields and records written. Keep those numbers; Stage 3 shows them and Stage 5 compares against them. An export holds only the rows this user can see, and is not a snapshot of a source that is written to meanwhile; say so when the source is live production. **A backup ends here**: report the file, its size, the per-entity counts, and that webhook receivers are not carried.
+The result names the path and, per entity, the number of fields and records written. Keep those numbers; Stage 3 shows them and Stage 5 compares against them. An export holds only the rows this user can see, and is not a snapshot of a source that is written to meanwhile; say so when the source is live production. A result with a `warning` (an `export_module` by a user without `admin`) may lack entities the user cannot view: quote it. **A backup ends here**: report the file, its size, the per-entity counts, `attachments_skipped` when present, and what a backup cannot bring back: webhook receivers, users and their roles, API keys, audit logs, who created or last changed a record (`created_by`, `updated_by`, `updated_at`).
 
 ### Stage 3 — The gate
 
@@ -79,7 +83,7 @@ One `AskUserQuestion`, standalone, naming exactly what will happen:
 
 - the **target host** (from its `whoami`), and the file;
 - each entity with its record count;
-- what the import does: records are upserted by id and **overwrite target rows with the same id**; for a module, its permissions, permission hierarchy, roles and grants are written, and hierarchy rows that reach into other modules need those permissions on the target; users are matched by `external_id`, and an unknown one stops the import; nothing is deleted; there is no transaction across requests.
+- what the import does: records are upserted by id and **overwrite target rows with the same id**; for a module, its permissions, permission hierarchy, roles and grants are written, and hierarchy rows that reach into other modules need those permissions on the target; a record's references to users, roles and modules are matched by the user's `external_id`, the role's `slug` and the module's `module_name`, and one the target lacks stops the import; the target records the importing user as the creator of each record the import creates and as the last editor of each record it writes, never the source's (`created_by`, `updated_by`); nothing is deleted; there is no transaction across requests.
 
 Options: **Import** (Recommended) / **Stop**. A restore onto the source host uses the same gate, with the overwrite line stated first.
 
@@ -99,9 +103,14 @@ semantius --host <target> call utils/import_entities '{"path":"accounts.json"}'
 | `PGRST202` on `fix_id_sequence` | the target database lacks the `fix_id_sequence` RPC | it must be rebuilt or upgraded; the import stopped before writing any record |
 | a validation rule's error on a record | rules are written **before** records, so every record must pass the target's rules | fix the data at the source or the rule, then re-export. **Not transient: a retry fails the same way** |
 | unknown `external_id` | a referenced user does not exist on the target | create or invite that user on the target, then re-run |
+| unknown role `slug` | a record names a role the target lacks. A module file carries only its own module's roles, an entities file carries none, and a role that belongs to no module travels in no file | import the module the role belongs to, or create the role on the target; then re-run |
+| unknown `module_name` | a record names a module the target lacks | import that module first, then re-run |
 | a missing module (`import_entities` from a module file) | the entities' module is not on the target | use `import_module`, or create the module first |
 | exit `4` mentioning JWT or authorization | the session expired mid-run, or a static `SEMANTIUS_JWT` ran out | sign the user in again as in Stage 1, step 2; then re-run |
 | exit `3` | network, after the CLI's own retries | re-run: every step reads the target first, so a re-run resumes |
+| "the target already holds records under keys of the file's attached records" | an attached record's key (a counter key such as `TASK-7`) names a different record on the target; nothing was written | import onto a host without those records, or export again without `include_attachments` |
+| `90237` / `90287` on a record's key | the key carries another prefix or digit count than the target's entity; keys spelled before a prefix or digits change cannot be inserted again | report the records; this is a platform rule, not transient |
+| `413`, "too large" | a file field's bytes exceed what the host accepts in one request | export again with `exclude_files: true` and move those files apart |
 
 ### Stage 5 — Verify and report
 
@@ -112,6 +121,7 @@ semantius --host <target> call utils/import_entities '{"path":"accounts.json"}'
 ## Resident rules
 
 - Metadata travels by name (`module_name`, role `slug`, `permission_name`), never by a host's ids; never hand-edit ids in a transfer file.
+- The attachment tables `<entity>_links` are the platform's: never export one by name. Which further records an attachable record is attached to travels with that record.
 - `id_type` (an entity's key type) and `id_refentity` (the entity it is based on) are set only when the import creates the entity; an existing entity keeps its own.
 - The transfer tools always talk to the host's PostgREST: `--crud-mcp` and a `crud.postgrest` override do not apply.
 - A table with several hundred columns can exceed a proxy's URL limit; report the error, do not split the file by hand.

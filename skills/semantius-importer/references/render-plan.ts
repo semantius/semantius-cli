@@ -78,7 +78,8 @@ function extras(c: ColumnSpec): string {
   }
   if (c.bool_pair) parts.push(`pair ${c.bool_pair.true}/${c.bool_pair.false}`);
   if (c.input_type && c.input_type !== "default") parts.push(c.input_type);
-  if (c.reference_table) parts.push(`→ ${c.reference_table} (${c.reference_delete_mode ?? "restrict"})`);
+  // The entity before the colon; the field after it narrows the pick list only.
+  if (c.reference_table) parts.push(`→ ${c.reference_table.split(":")[0]}${c.reference_table.includes(":") ? ` where ${c.reference_table.split(":")[1]}` : ""} (${c.reference_delete_mode || "restrict"})`);
   if (c.unique_value) parts.push("unique");
   if (c.searchable) parts.push("searchable");
   if (c.default_value !== undefined) parts.push(`default ${JSON.stringify(c.default_value)}`);

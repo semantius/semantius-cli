@@ -6,6 +6,18 @@ Entries below are newest first.
 
 ---
 
+## Attachments in attach words, junctions in a table list, and what a backup cannot bring back
+
+2026-12-07. Asked for by Martin Amm, with the platform changes of Semantius core 0.5.0. The skill calls the records on a record "attached" records, in the words Martin Amm decided for the platform's `<entity>_links`. A table list carries the junction of every multi-reference of its entities, whose values are that junction's records. A backup also cannot bring back API keys and audit logs. The file format is unchanged; `version` stays `3.1`.
+
+## The gate says the target records the importing user
+
+2026-11-29. Asked for by Martin Amm, with the platform change that use-semantius follows from the same day: every entity has the audit fields `created_by` and `updated_by`, references to `users` that the database records. The transfer tools never write the audit fields, so they are not matched by `external_id` like other references to users. Stage 3's gate says that the target records the importing user as the creator of each new record and the last editor of each record it writes. The file format is unchanged; `version` stays `3.1`.
+
+## A record's references to roles and modules travel by name
+
+2026-11-28. Asked for by Martin Amm: the CLI's transfer tools write a record's reference to a role as `{"slug": …}` and to a module as `{"module_name": …}`, as they write one to a user as `{"external_id": …}`, and the import matches each on the target. Stage 3's gate says so, and the failure table gains a row for an unknown role `slug` (with where a role can come from: its module's file, or created on the target) and one for an unknown `module_name`. The file format is unchanged; `version` stays `3.1`.
+
 ## A missing `fix_id_sequence` is named without a database version
 
 2026-11-21. Asked for by Martin Amm: a skill describes current behavior only. The failure table's `PGRST202` row says the target database lacks the `fix_id_sequence` RPC instead of naming the version that lacked it.

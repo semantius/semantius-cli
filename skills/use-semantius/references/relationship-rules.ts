@@ -18,6 +18,21 @@
  */
 import type { AccessRecord } from "./access-rules";
 
+/**
+ * A field's `reference_table` split at its colon: the entity, and the field after the colon, "" when there is none.
+ * On a `reference` or `parent` field the field is the target's boolean or filter field that narrows the pick list
+ * (`users:is_active`); on a `multi-reference` the table is the junction and the field its parent field that holds the
+ * values (`role_permissions:permission_name`).
+ */
+export function splitReferenceTable(rt: unknown): { table: string; field: string } {
+  const s = typeof rt === "string" ? rt : "";
+  const i = s.indexOf(":");
+  return i < 0 ? { table: s, field: "" } : { table: s.slice(0, i), field: s.slice(i + 1) };
+}
+
+/** The entity a `reference_table` names, without the field after the colon. */
+export const tableOf = (rt: unknown): string => splitReferenceTable(rt).table;
+
 export type RelationshipEntry = {
   format: string;
   delete?: string;
@@ -66,14 +81,14 @@ const idOf = (f: { table_name: string; field_name: string }) => `${f.table_name}
 function longChains(fields: ReadonlyArray<any>, host: ReadonlyArray<any>): Array<{ chain: string[]; between: any[] }> {
   const usable = (f: any) => f && typeof f.table_name === "string" && typeof f.field_name === "string";
   const written = new Set(fields.filter(usable).map((f) => `${f.table_name}.${f.field_name}`));
-  const isParent = (f: any) => usable(f) && f.format === "parent" && typeof f.reference_table === "string" && f.reference_table !== f.table_name;
+  const isParent = (f: any) => usable(f) && f.format === "parent" && typeof f.reference_table === "string" && tableOf(f.reference_table) !== f.table_name;
   const own = fields.filter(isParent);
   const all = [...own, ...host.filter((f) => isParent(f) && !written.has(`${f.table_name}.${f.field_name}`))];
   const childrenOf = new Map<string, string[]>();
   for (const f of all) {
-    const children = childrenOf.get(f.reference_table) ?? [];
+    const children = childrenOf.get(tableOf(f.reference_table)) ?? [];
     if (!children.includes(f.table_name)) children.push(f.table_name);
-    childrenOf.set(f.reference_table, children);
+    childrenOf.set(tableOf(f.reference_table), children);
   }
   const hasParent = new Set(all.map((f) => f.table_name));
   const chains: string[][] = [];
@@ -84,7 +99,7 @@ function longChains(fields: ReadonlyArray<any>, host: ReadonlyArray<any>): Array
   };
   for (const top of childrenOf.keys()) if (!hasParent.has(top)) walk([top]);
   return chains
-    .map((chain) => ({ chain, between: chain.slice(1).flatMap((t, i) => all.filter((f) => f.table_name === t && f.reference_table === chain[i])) }))
+    .map((chain) => ({ chain, between: chain.slice(1).flatMap((t, i) => all.filter((f) => f.table_name === t && tableOf(f.reference_table) === chain[i])) }))
     .filter(({ between }) => between.some((f) => own.includes(f)));
 }
 

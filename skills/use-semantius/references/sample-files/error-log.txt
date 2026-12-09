@@ -1,0 +1,20 @@
+2026-11-12T16:02:11.482Z INFO  orders-api    request completed method=PUT path=/orders/SO-58213 status=200 duration_ms=184 user=dana.brooks
+2026-11-12T16:04:37.019Z INFO  orders-api    request completed method=GET path=/orders?status=ready status=200 duration_ms=96 user=tom.reyes
+2026-11-12T16:05:02.733Z WARN  db-pool       connection pool usage high in_use=46 max=50 waiting=3
+2026-11-12T16:05:09.118Z WARN  db-pool       connection pool usage high in_use=50 max=50 waiting=17
+2026-11-12T16:05:14.004Z ERROR orders-api    timed out waiting for a database connection after 5000 ms path=/orders/SO-58213 ref=7f3c-91ab
+2026-11-12T16:05:14.006Z INFO  orders-api    request completed method=PUT path=/orders/SO-58213 status=504 duration_ms=5021 user=dana.brooks
+2026-11-12T16:05:15.871Z ERROR orders-api    timed out waiting for a database connection after 5000 ms path=/shipments/SH-31902 ref=0b6d-44e2
+2026-11-12T16:05:16.240Z ERROR reports-job   nightly export failed: could not acquire a connection (pool exhausted) job=order-export attempt=1
+2026-11-12T16:05:18.502Z WARN  orders-api    slow query duration_ms=41870 query="UPDATE inventory_levels SET reserved = reserved + $1 WHERE sku = $2" holder=pid:28817
+2026-11-12T16:05:21.090Z ERROR orders-api    timed out waiting for a database connection after 5000 ms path=/orders/SO-58219 ref=a2e9-1f07
+2026-11-12T16:05:24.663Z INFO  alerting      alert fired name=orders-api-5xx-rate value=31% threshold=5% notify=on-call:platform
+2026-11-12T16:05:59.300Z INFO  on-call       alert acknowledged name=orders-api-5xx-rate by=marcus.chen
+2026-11-12T16:07:42.915Z INFO  db-admin      terminated backend pid=28817 reason="lock held 4m12s by stuck inventory sync" by=marcus.chen
+2026-11-12T16:07:43.208Z INFO  db-pool       connection pool recovered in_use=21 max=50 waiting=0
+2026-11-12T16:07:51.774Z INFO  orders-api    request completed method=PUT path=/orders/SO-58213 status=200 duration_ms=212 user=dana.brooks
+2026-11-12T16:08:30.000Z INFO  reports-job   nightly export retried job=order-export attempt=2
+2026-11-12T16:09:12.581Z INFO  reports-job   nightly export finished job=order-export rows=18342 duration_ms=41281
+2026-11-12T16:10:24.663Z INFO  alerting      alert resolved name=orders-api-5xx-rate value=0.4% duration=5m00s
+2026-11-12T16:12:05.140Z WARN  inventory-sync sync paused after a lock timeout; resumes at the next schedule run=2026-11-12T17:00:00Z
+# Sample document. Demo data; the companies and people are fictional.

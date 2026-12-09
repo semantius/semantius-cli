@@ -89,16 +89,16 @@ That file is the distilled subset of `use-semantius` this workflow needs: CLI fo
 
 | Trap | Right behavior | Authoritative source |
 |---|---|---|
-| Read response shape | `crud` reads return a JSON **array**; exit `0` + `[]` means "found nothing". Pass `--single` on unique-key reads: bare object, exit `1` = none, `2` = ambiguous | use-semantius SKILL.md → Response handling |
-| Mandatory fields | There is **no `required` column**: mandatory = `input_type: "required"`, unique = `unique_value: true`. Never send `is_nullable` | data-modeling.md → All Field Properties |
-| Nullability | Computed from `format`: only `reference`, `date`, `time`, `date-time` and `uuid` accept NULL; everything else is NOT NULL with an auto-default. Drives the empty-cell policy | data-modeling.md |
+| Read response shape | `crud` reads return a JSON **array**; exit `0` + `[]` means "found nothing". Pass `--single` on unique-key reads: bare object, exit `1` = none, `2` = ambiguous | use-semantius references/response-handling.md |
+| Mandatory fields | There is **no `required` column**: mandatory = `input_type: "required"`, unique = `unique_value: true`. Never send `is_nullable` | fields.md → All Field Properties |
+| Nullability | Computed from `format`: only `reference`, `date`, `time`, `date-time` and `uuid` accept NULL; everything else is NOT NULL with an auto-default. Drives the empty-cell policy | fields.md → `default_value` |
 | `postgrestRequest` payload | The record field is **`body`**, not `data`. Bulk insert = array body where **every object has the same keys** (else `PGRST102`; raw PostgREST, no `missing=default`). The typed `create_*` tools have no such constraint | crud-tools.md → Bulk insert / Bulk operations |
 | Several records of one kind | **One call, never a loop**: every typed `create_*` takes `data` as an array (items may differ in keys; one transaction, all-or-nothing; the response is always an array), `update_*` / `delete_*` take an `id` array. Every new field in one `create_field` (the copied runner does this). `--single` is rejected with an array | use-semantius SKILL.md → Golden Rules (batching); crud-tools.md → Bulk operations |
 | Create response ids | Never read the new row's id off the create response; re-read by the identifying field (`table_name`, `field_name`, ...) | use-semantius SKILL.md |
 | `update_field` identifier | Composite id string: `{"id": "<table>.<field>", "data": {...}}`; payload carries only the changing keys | data-modeling.md → Updating and Deleting |
 | `update_entity` identifier | Keyed by `table_name` at top level, not numeric id | data-modeling.md |
 | Big payloads | Pipe JSON via stdin (`... | semantius call crud postgrestRequest`); the CLI reads stdin when no JSON argument is given. The "always pass inline JSON" warning is about interactive shells with an empty stdin, not scripts that pipe | cli-usage.md → Passing Arguments |
-| Format vocabulary | `enum` (with `enum_values`), never `select`; monetary values are `number` + `precision`; a 0–5 judgment is `rating` | data-modeling.md |
+| Format vocabulary | `enum` (with `enum_values`), never `select`; monetary values are `number` + `precision`; a 0–5 judgment is `rating`; CSV text is `string` or `multiline`, never `markdown` | fields.md → Field Format Quick Reference |
 
 ---
 
@@ -140,7 +140,7 @@ Apply schema-mapping.md sections 2–7 to produce the proposed mapping:
 - **enum review** for every `enum` verdict (low-cardinality columns masquerade as enums; a count or measurement is offered as `integer` and a 1–5 rating column as `rating`; a date, a real number or an amount is never an enum and is not asked about);
 - **the id line** (schema-mapping.md section 4): `id_mode` applies to the **new-entity path only** — report the detection ("this file carries a usable primary key" / "the first column is an id candidate"), then apply the **classic policy**: id-named column renamed to `external_id` (offered as the unique key, below), an `id_move_column` kept as its own integer field. The import never writes source ids into a new entity's primary key: the platform assigns them. For an **existing target entity**, `id_mode` is ignored; the live `id_column` drives the collision policy and the payload guard;
 - **the unique-key question** (schema-mapping.md section 4): when the file carries a column that identifies each row (a source system id, a code, an external reference), ask **once**, in plain words, whether to **mark that field unique** so re-imports cannot create duplicates: *"`<Header>` looks like a unique id from the source. Mark `<field>` as unique so re-running this import skips rows that are already there?"* with two options — **Unique** (Recommended: `unique_value: true` on the field; the import skips rows whose value already exists) / **Not unique** (plain insert; re-running the file inserts every row again). Never say "natural key" to the user; that is only the internal `mapping.json` name (`natural_key`) for the field the script dedupes on. Never offer an "update existing rows" option: the import is insert-only;
-- field-name verification, digit-leading renames, and **reserved-column resolutions** (`created_at`, `updated_at`, `label`);
+- field-name verification, digit-leading renames, and **reserved-column resolutions** (`created_at`, `updated_at`, `created_by`, `updated_by`, `label`);
 - **FK candidates** (only with a live target and user confirmation);
 - **label column** proposal (new entities);
 - empty-cell policy per column; the util's `input_type` proposals (downgradeable).

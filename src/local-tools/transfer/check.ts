@@ -91,6 +91,108 @@ const NO_REQUIRED_TEST: ReadonlySet<string> = new Set([
   'duration',
 ]);
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Each of `formats` with `value`, as entries of an object. */
+const each = (formats: string[], value: string | null) =>
+  Object.fromEntries(formats.map((f) => [f, value]));
+
+/**
+ * The empty value of each field format, as a file writes it, for a field a record's state leaves empty. `null` marks a
+ * format with none: a parent and `attached_to` (`reference-polymorph`) always name a record, and a binary, duration,
+ * multi-reference or filter is never empty in a record. A format not listed has no empty value named. The use-semantius
+ * skill's seed script holds the same table (`semantius-plugin/skills/use-semantius/references/seed-lib.ts`,
+ * `EMPTY_VALUES`).
+ */
+const EMPTY_VALUES: Record<string, string | null> = {
+  ...each(['reference', 'date', 'time', 'date-time', 'uuid'], 'null'),
+  ...each(
+    [
+      'string',
+      'text',
+      'multiline',
+      'markdown',
+      'html',
+      'code',
+      'enum',
+      'color',
+      'icon',
+      'email',
+      'uri',
+      'url',
+      'jsonata',
+      'password',
+      'uri-reference',
+      'iri',
+      'iri-reference',
+      'uri-template',
+      'idn-email',
+      'hostname',
+      'idn-hostname',
+      'ipv4',
+      'ipv6',
+      'regex',
+      'json-pointer',
+      'json-pointer-uri-fragment',
+      'relative-json-pointer',
+      'byte',
+    ],
+    '""',
+  ),
+  ...each(
+    ['integer', 'int32', 'int64', 'number', 'float', 'double', 'rating'],
+    '0',
+  ),
+  boolean: 'false',
+  ...each(
+    [
+      'json',
+      'object',
+      'jsonlogic',
+      'jsonlogic-select',
+      'jsonlogic-filter',
+      'jsonlogic-validation',
+      'jsonlogic-computed',
+      'jsonlogic-input-type',
+      'jsonlogic-rollup',
+      'file',
+    ],
+    '{}',
+  ),
+  array: '[]',
+  ...each(
+    [
+      'parent',
+      'reference-polymorph',
+      'binary',
+      'duration',
+      'multi-reference',
+      'filter',
+    ],
+    null,
+  ),
+};
+
+/** The empty value of `format` (`EMPTY_VALUES`), or undefined for a format with none or not listed. */
+const emptyValueOf = (format: string): string | undefined =>
+  EMPTY_VALUES[format] ?? undefined;
+
+/** A field every record writes a value in: a parent, or a required field that no input_type_rule lifts. */
+const takesValue = (field: Row): boolean =>
+  field.format === 'parent' ||
+  (field.input_type === 'required' && emptyRule(field.input_type_rule));
+
+/** The empty value of a field that may be empty, or undefined for one that takes a value or has no empty value. */
+const emptyOf = (field: Row): string | undefined =>
+  takesValue(field) ? undefined : emptyValueOf(String(field.format ?? ''));
+
+/** `; an empty <format> field is <value>`, or nothing for a field with no empty value. */
+const emptyHint = (field: Row): string => {
+  const empty = emptyOf(field);
+  return empty === undefined
+    ? ''
+    : `; an empty ${String(field.format)} field is ${empty}`;
+};
+
 const SHOWN_RECORDS = 5;
 const SHOWN_VALUES = 12;
 
@@ -191,7 +293,7 @@ function valueProblem(field: Row, value: unknown): string | undefined {
       return 'is null; a parent field always names a record';
     }
     if (!NULLABLE.has(format)) {
-      return `is null; only ${NULLABLE_TEXT} takes null`;
+      return `is null; only ${NULLABLE_TEXT} takes null${emptyHint(field)}`;
     }
     return requiredApplies(field) ? 'is required and null' : undefined;
   }
@@ -235,16 +337,20 @@ function valueProblem(field: Row, value: unknown): string | undefined {
       ? undefined
       : 'is not a file: it has no "content" with its bytes (90294)';
   }
+  // A value written as "" where the field's empty value is another one gets that value named.
+  const asEmpty = value === '' ? emptyHint(field) : '';
   if (format === 'boolean') {
     return typeof value === 'boolean'
       ? undefined
-      : `${JSON.stringify(value)} is not true or false`;
+      : `${JSON.stringify(value)} is not true or false${asEmpty}`;
   }
   if (INTEGERS.has(format)) {
     const whole =
       (typeof value === 'number' && Number.isInteger(value)) ||
       (typeof value === 'string' && /^-?\d+$/.test(value));
-    if (!whole) return `${JSON.stringify(value)} is not a whole number`;
+    if (!whole) {
+      return `${JSON.stringify(value)} is not a whole number${asEmpty}`;
+    }
     if (format === 'rating' && (Number(value) < 0 || Number(value) > 5)) {
       return `${JSON.stringify(value)} is not a rating from 0 to 5`;
     }
@@ -256,7 +362,9 @@ function valueProblem(field: Row, value: unknown): string | undefined {
       (typeof value === 'string' &&
         value.trim() !== '' &&
         Number.isFinite(Number(value)));
-    return numeric ? undefined : `${JSON.stringify(value)} is not a number`;
+    return numeric
+      ? undefined
+      : `${JSON.stringify(value)} is not a number${asEmpty}`;
   }
   if (format === 'date') {
     const ok =
@@ -265,13 +373,16 @@ function valueProblem(field: Row, value: unknown): string | undefined {
       !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
     return ok
       ? undefined
-      : `${JSON.stringify(value)} is not a date such as 2026-09-15`;
+      : `${JSON.stringify(value)} is not a date such as 2026-09-15${asEmpty}`;
   }
   if (format === 'date-time') {
     const ok = typeof value === 'string' && !Number.isNaN(Date.parse(value));
     return ok
       ? undefined
-      : `${JSON.stringify(value)} is not a date and time such as 2026-09-15T14:30:00Z`;
+      : `${JSON.stringify(value)} is not a date and time such as 2026-09-15T14:30:00Z${asEmpty}`;
+  }
+  if ((format === 'time' || format === 'uuid') && value === '') {
+    return `"" is not a ${format}${asEmpty}`;
   }
   return undefined;
 }
@@ -701,7 +812,9 @@ export async function checkTransfer(
         if (!columns.includes(c)) {
           problems.add(
             `${info.table}.${c}`,
-            'is not a column of the first record, so the import would not write it; every record carries the same columns',
+            info.fields.has(c)
+              ? 'is not a column of the first record, so the import would not write it; every record carries the same columns: add it to the records that lack it, never take it out of the records that carry it'
+              : `${info.table} has no such column: take it out of the records that carry it`,
             record,
           );
         }
@@ -729,9 +842,10 @@ export async function checkTransfer(
         if (!field) continue;
         const where = `${info.table}.${c}`;
         if (!(c in row)) {
+          const empty = emptyOf(field);
           problems.add(
             where,
-            'is missing from the record; every record carries the same columns',
+            `is missing from the record; every record carries the same columns: write its value on the records that leave it out${empty === undefined ? '' : ` (${empty} where the record's state leaves it empty)`}, never take the column out of the other records`,
             record,
           );
           continue;

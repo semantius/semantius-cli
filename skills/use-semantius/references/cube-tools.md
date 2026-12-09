@@ -2,6 +2,13 @@
 
 The `cube` server exposes 4 tools implementing a **CubeJS-compatible API**. Queries follow the standard CubeJS JSON query format, measures, dimensions, filters, timeDimensions, and analysis modes (funnel, flow, retention). Always call `discover` first in every session to get the current schema and the authoritative query language reference.
 
+## Contents
+
+- [`discover`](#discover)
+- [`validate`](#validate)
+- [`load`](#load)
+- [`chart`](#chart)
+
 ---
 
 ## `discover`

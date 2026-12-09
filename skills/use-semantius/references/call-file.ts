@@ -16,18 +16,39 @@
  *     or a field must be a permission on the host (one read): the platform saves a misspelled
  *     name, and the step it guards is then closed to everyone; so must an entity's
  *     `view_permission` and `edit_permission`, which the platform refuses when missing;
- *   - a `create_field` row for a field `create_entity` already made (`id`, `created_at`,
- *     `updated_at`, the entity's label column read from the host), or for any field that already
+ *   - a `create_field` row for a field `create_entity` already made (`id`, `created_at`, `updated_at`,
+ *     `created_by`, `updated_by`, the entity's label column read from the host), or for any field that already
  *     exists on the host (a payload sent a second time), is refused (the platform's 23505);
  *   - a key the tool does not take (`required`, `data_type`, …) is refused with the key to write
  *     instead (PostgREST's PGRST204), and so is a value outside a key's list (`width`, `format`, …);
  *   - a new `table_name` that starts with "_" (90271) or is longer than 41 bytes (90273) is refused, and so is a new
  *     field whose table name (`<table>_ext` for an `is_a` / `has_a` entity), own name and 10 bytes do not fit in 63
  *     bytes (90276), `created_at`, `updated_at` and a new entity's label column included;
- *   - `label_parent` on `create_entity` (90226), an `id_prefix` that does not fit the `id_type`
- *     (23514), an `id_prefix` that is not the entity's singular without digits, one prefix on
- *     two entities of the payload, and an `id_prefix` another entity on the host already has
- *     (23505) are refused;
+ *   - `label_parent` on `create_entity` (90226), a `type_prefix` that does not fit the key type
+ *     (23514), a Typed Id prefix that is not the entity's singular without digits, a Typed Number prefix that is
+ *     not 2 to 5 uppercase letters (an `is_a` entity follows its root, read from the host when the payload lacks
+ *     it), `type_digits` on another key type, one prefix on two entities of the payload, and a `type_prefix`
+ *     another entity on the host already has (23505) are refused;
+ *   - a `ctype` other than "assignee" or "" is refused;
+ *   - reserved names: a table name that starts with is_, has_ or filter_, ends in _label, _url, _get, _blobs or
+ *     _links, or is an API function's name, a field name that ends in _get or _set, a filter field not named is_,
+ *     has_ or filter_ (90208, 90209, 90292, 23514, 91105, 90928);
+ *   - format rules (`formatProblems`): `reference_table` only with reference, parent or multi-reference and always
+ *     with them; the platform's own formats (`reference-polymorph`, `jsonlogic-*`); a `markdown` field without
+ *     `searchable`; a filter or multi-reference field with what has no column to hold it; a file field's default; a
+ *     reference filtered by, or a multi-reference resolved through, a field that comes later in the array;
+ *   - an `update_field` that changes a format into or out of reference / parent, the entity of a reference, a
+ *     multi-reference's `reference_table`, or the format of a filter, multi-reference or file field (90289, 90290);
+ *   - `attachables_set` naming an entity that is not attachable on the host or in the payload, or set on a junction,
+ *     catalog, computed or `has_a` entity; an attachable entity named longer than 22 bytes (91004);
+ *   - a `create_field` row with `format: reference` or `parent` on an attachable entity, or on a kind of one (an
+ *     `is_a` subtype of tasks, files or comments), that points at an entity switching that attachable on: its records
+ *     belong to such a record through `attached_to`, which gives them its access (`attachedRelationshipProblems`);
+ *   - a `create_entity` of a kind of tasks, files or comments when no entity, in the payload or on the host, switches
+ *     that attachable on: its records could belong to none (`attachedOwnerProblems`);
+ *   - a multi-reference whose junction's label field is required (90258 on every write), or on an is_a / has_a entity
+ *     or the base of one (91104);
+ *   - a `computed_fields` rule that writes a file field (90293);
  *   - a required `reference` with `reference_delete_mode: clear` is refused (the platform's 90257), and so is a
  *     `parent` field with it (90282); an update that does not carry the field's `format` reads it from the host;
  *   - a `default_value` of `SESSION_USER`, or of `CURRENT_USER` on a field that is not a `reference` or `parent`
@@ -67,23 +88,30 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { coverageProblems, labelColumnProblems, lifecycleNameProblems, planAccess, type AccessRecord } from "./access-rules";
 import { checkedPermissions, closest } from "./permission-names";
-import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems } from "./relationship-rules";
+import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, tableOf } from "./relationship-rules";
 
 /** Sends the payload to the tool and returns the CLI's exit code; `raw` prints the CLI's own output, otherwise a one-line summary of it. */
 export type Send = (tool: string, payload: string, raw?: boolean) => Promise<number>;
 /** The permissions on the host whose names are in `names`, or that start with one of `prefixes`; null when the read failed. */
 export type ReadPermissions = (names: ReadonlyArray<string>, prefixes: ReadonlyArray<string>) => Promise<string[] | null>;
 /** What the field checks need of an entity. */
-export type EntityInfo = { table_name: string; view_permission?: string; select_rule?: unknown; label_column?: string; id_type?: string };
+export type EntityInfo = {
+  table_name: string; view_permission?: string; select_rule?: unknown; label_column?: string; id_type?: string;
+  id_refentity?: string; entity_type?: string; attachable?: boolean; attachables_get?: string[]; module_id?: number | string;
+};
 /** The entities on the host named in `tables`; null when the read failed. */
 export type ReadEntities = (tables: ReadonlyArray<string>) => Promise<EntityInfo[] | null>;
+/** The entities on the host, of any module, that switch on one of `attachables`, with `attachables_get`; null when the read failed. */
+export type ReadAttachingEntities = (attachables: ReadonlyArray<string>) => Promise<EntityInfo[] | null>;
 /** The ids (`<table_name>.<field_name>`) among `ids` of the fields that exist on the host; null when the read failed. */
 export type ReadFields = (ids: ReadonlyArray<string>) => Promise<string[] | null>;
 /** The fields among `ids` (`<table_name>.<field_name>`) that exist on the host, with the relationship each holds; null when the read failed. */
 export type ReadFieldRefs = (ids: ReadonlyArray<string>) => Promise<FieldRef[] | null>;
 export type ReadParentFields = () => Promise<FieldRef[] | null>;
-/** The entities on the host whose `id_prefix` is one of `prefixes`; null when the read failed. */
-export type ReadPrefixes = (prefixes: ReadonlyArray<string>) => Promise<Array<{ table_name: string; id_prefix: string }> | null>;
+/** The tables among `tables` that an `is_a` / `has_a` entity on the host is based on; null when the read failed. */
+export type ReadBases = (tables: ReadonlyArray<string>) => Promise<string[] | null>;
+/** The entities on the host whose `type_prefix` is one of `prefixes`; null when the read failed. */
+export type ReadPrefixes = (prefixes: ReadonlyArray<string>) => Promise<Array<{ table_name: string; type_prefix: string }> | null>;
 
 const USAGE = "Usage: bun call-file.ts [--check] <tool> <file.json>";
 const PERMISSION_TOOLS = new Set(["create_entity", "update_entity", "create_field", "update_field"]);
@@ -120,23 +148,30 @@ export const FIELD_KEYS = new Set([
   "id", "table_name", "field_name", "title", "description", "format", "is_pk", "default_value", "field_order", "input_type",
   "width", "ctype", "searchable", "enum_values", "reference_table", "reference_delete_mode", "relationship_label",
   "singular_label_parent", "plural_label_parent", "precision", "unique_value", "cube_type", "input_type_rule",
-  "catalog_field_code", "rollup",
+  "catalog_field_code", "rollup", "filter",
 ]);
 export const ENTITY_KEYS = new Set([
   "table_name", "singular", "plural", "singular_label", "plural_label", "icon_name", "name_sort", "description", "module_id",
-  "view_permission", "edit_permission", "id_column", "id_type", "id_prefix", "id_refentity", "label_column",
+  "view_permission", "edit_permission", "id_column", "id_type", "type_prefix", "type_digits", "id_refentity", "label_column",
   "label_column_label", "label_parent", "order_column", "managed", "searchable", "is_child", "edit_mode", "cube_mode",
-  "audit_log", "computed_fields", "validation_rules", "select_rule", "entity_type", "catalog_entity_code",
-  "catalog_owner_module", "catalog_entity_aliases",
+  "audit_log", "computed_fields", "validation_rules", "select_rule", "entity_type", "attachable", "attach_permission",
+  "attach_on_target_delete", "attachables_set", "catalog_entity_code", "catalog_owner_module", "catalog_entity_aliases",
 ]);
-/** The formats a field takes (data-modeling.md → "Field Format Quick Reference"; the server's formats.json). */
+/** The formats a field takes (fields.md → "Field Format Quick Reference"; the server's formats.json). */
 export const FIELD_FORMATS = new Set([
   "string", "text", "multiline", "html", "code", "integer", "int32", "int64", "number", "float", "double", "date", "time",
   "date-time", "duration", "boolean", "enum", "color", "icon", "rating", "json", "object", "array", "jsonlogic", "uuid",
   "email", "uri", "url", "binary", "jsonata", "password", "uri-reference", "iri", "iri-reference", "uri-template",
   "idn-email", "hostname", "idn-hostname", "ipv4", "ipv6", "regex", "json-pointer", "json-pointer-uri-fragment",
-  "relative-json-pointer", "byte", "reference", "parent",
+  "relative-json-pointer", "byte", "reference", "parent", "file", "markdown", "reference-polymorph", "multi-reference", "filter",
+  "jsonlogic-select", "jsonlogic-filter", "jsonlogic-validation", "jsonlogic-computed", "jsonlogic-input-type", "jsonlogic-rollup",
 ]);
+/** The formats of the platform's own columns: its rule columns and the record reference `attached_to`. A model's field never takes one. */
+export const PLATFORM_FORMATS = new Set([
+  "reference-polymorph", "jsonlogic-select", "jsonlogic-filter", "jsonlogic-validation", "jsonlogic-computed", "jsonlogic-input-type", "jsonlogic-rollup",
+]);
+/** The formats whose field holds a `reference_table`. */
+export const REFERENCE_FORMATS = new Set(["reference", "parent", "multi-reference"]);
 const FIELD_VALUES: Record<string, ReadonlySet<string>> = {
   format: FIELD_FORMATS,
   width: new Set(["default", "s", "m", "w"]),
@@ -145,7 +180,9 @@ const FIELD_VALUES: Record<string, ReadonlySet<string>> = {
   cube_type: new Set(["disabled", "auto", "dimension", "measure"]),
 };
 const ENTITY_VALUES: Record<string, ReadonlySet<string>> = {
-  id_type: new Set(["auto_increment", "bigint", "text", "uuid", "typeid", "is_a", "has_a"]),
+  id_type: new Set(["auto_increment", "bigint", "text", "uuid", "typeid", "typenumber", "is_a", "has_a"]),
+  attach_permission: new Set(["", "view", "edit"]),
+  attach_on_target_delete: new Set(["", "cascade", "restrict"]),
   entity_type: new Set(["operational_workflow", "operational_record", "catalog", "junction", "computed", "unclassified"]),
   edit_mode: new Set(["auto", "sidebar", "modal", "page"]),
   cube_mode: new Set(["disabled", "auto"]),
@@ -164,10 +201,48 @@ const ENTITY_KEY_HINTS: Record<string, string> = {
   name: "write table_name, and singular_label and plural_label for the words people read", label: "write singular_label and plural_label",
   fields: "fields go in one create_field call after create_entity", workflow_state: "it is a field: create it with create_field",
   permissions: "write view_permission and edit_permission",
+  id_prefix: "write type_prefix", prefix: "write type_prefix", key_prefix: "write type_prefix", digits: "write type_digits",
+  attachables: "write attachables_set, the list of attachable entities to switch on",
 };
 
-/** The key prefix rule (data-modeling.md → "Choosing the key type"), as the messages name it. */
+/** The key prefix rule of a Typed Id (data-modeling.md → "Choosing the key type"), as the messages name it. */
 export const PREFIX_RULE = "the entity's singular, without digits";
+/** The key prefix rule of a Typed Number (data-modeling.md → "Choosing the key type"), as the messages name it. */
+export const NUMBER_PREFIX_RULE = "2 to 5 uppercase letters that abbreviate the entity's plural (INC for incidents, PO for purchase orders)";
+/** What is wrong with `prefix` as a Typed Number prefix, or "" when it follows `NUMBER_PREFIX_RULE`. */
+export function numberPrefixProblem(prefix: unknown): string {
+  return /^[A-Z]{2,5}$/.test(String(prefix)) ? "" : "is not 2 to 5 uppercase letters";
+}
+
+/** What the key checks know of an entity on the host: its key type, and the key kind of its family's root ("typeid", "typenumber", or "" for any other). */
+export type KeyInfo = { id_type?: string; kind?: string };
+
+/**
+ * The key kind of an entity item: "typeid" or "typenumber" for an entity whose keys carry a prefix (an `is_a` entity takes
+ * its root's kind), "" for any other key type, and undefined when an `is_a` root is neither in `items` nor in `host`.
+ * An update without `id_type` takes the host's.
+ */
+export function keyKindOf(it: any, items: ReadonlyArray<any>, host: ReadonlyMap<string, KeyInfo> = new Map()): string | undefined {
+  const type = String(it?.id_type ?? host.get(String(it?.table_name))?.id_type ?? "auto_increment");
+  if (type === "typeid" || type === "typenumber") return type;
+  if (type !== "is_a") return "";
+  const seen = new Set<string>();
+  let base = it?.id_refentity;
+  if (base === undefined) return host.get(String(it?.table_name))?.kind;
+  while (typeof base === "string" && !seen.has(base)) {
+    seen.add(base);
+    const inPayload = items.find((x) => x?.table_name === base);
+    if (inPayload) {
+      const t = String(inPayload.id_type ?? "auto_increment");
+      if (t === "typeid" || t === "typenumber") return t;
+      if (t !== "is_a") return "";
+      base = inPayload.id_refentity;
+      continue;
+    }
+    return host.get(base)?.kind;
+  }
+  return undefined;
+}
 
 /** A name as a key prefix: lowercase words joined by "_", digits left out ("Job Opening" and "job_opening" give "job_opening"). */
 const asPrefix = (name: unknown): string =>
@@ -192,12 +267,53 @@ export function prefixRuleProblem(prefix: unknown, singulars: ReadonlyArray<stri
 }
 
 /**
- * Keys `tool` does not take on its items, values outside a key's list, and the creation rules the platform refuses or
- * the key prefix rule asks: `label_parent` on `create_entity` (90226), an `id_prefix` that does not fit the `id_type`
- * (23514), an `id_prefix` that is not the entity's singular, and one prefix on two entities of the payload (23505).
- * `items` are the payload's field or entity items (`fieldItems`, `entityItems`).
+ * The key prefix and digits of one entity item (data-modeling.md → "Choosing the key type"). A prefix goes only with a key
+ * that carries one (23514), and such a key needs one: a Typed Id prefix is the entity's singular, a Typed Number prefix
+ * 2 to 5 uppercase letters; an `is_a` entity follows its root's kind (90288), and its prefix never changes (90245).
+ * `type_digits` goes only with `typenumber`, 0 to 18. `host` gives the key type of entities the payload does not carry.
  */
-export function keyProblems(tool: string, items: ReadonlyArray<any>): string[] {
+function prefixItemProblems(tool: string, it: any, items: ReadonlyArray<any>, host: ReadonlyMap<string, KeyInfo>): string[] {
+  const out: string[] = [];
+  const where = String(it.table_name);
+  const kind = keyKindOf(it, items, host);
+  const prefix = it.type_prefix;
+  const hasPrefix = typeof prefix === "string" && prefix !== "";
+  const SECTION = `(data-modeling.md, "Choosing the key type")`;
+  if (tool === "create_entity") {
+    if (hasPrefix && kind === "") out.push(`${where}: type_prefix is set but id_type is "${it.id_type ?? "auto_increment"}"; a prefix goes only with typeid, typenumber or is_a (23514) ${SECTION}`);
+    if (!hasPrefix && (kind === "typeid" || kind === "typenumber")) {
+      const example = kind === "typeid" ? `${PREFIX_RULE}, here "${singularsOf(it)[0] ?? ""}"` : NUMBER_PREFIX_RULE;
+      out.push(`${where}: id_type "${it.id_type}" needs a type_prefix: ${example} ${SECTION}`);
+    }
+  }
+  if (tool === "update_entity" && hasPrefix && String(it.id_type ?? host.get(where)?.id_type) === "is_a") {
+    out.push(`${where}: the type_prefix of an is_a entity never changes (90245) ${SECTION}`);
+  }
+  if (hasPrefix && kind === "typeid") {
+    const singulars = singularsOf(it);
+    const wrong = prefixRuleProblem(prefix, singulars);
+    if (wrong) out.push(`${where}: type_prefix "${prefix}" ${wrong}; a Typed Id prefix is ${PREFIX_RULE}, here "${singulars[0]}" ${SECTION}`);
+  }
+  if (hasPrefix && kind === "typenumber") {
+    const wrong = numberPrefixProblem(prefix);
+    if (wrong) out.push(`${where}: type_prefix "${prefix}" ${wrong}; a Typed Number prefix is ${NUMBER_PREFIX_RULE}${String(it.id_type) === "is_a" ? ", also for an is_a entity under a Typed Number root (90288)" : ""} ${SECTION}`);
+  }
+  if (it.type_digits !== undefined) {
+    const own = String(it.id_type ?? host.get(where)?.id_type ?? "");
+    if (own !== "typenumber") out.push(`${where}: type_digits goes only with id_type typenumber; an is_a entity takes its root's digits ${SECTION}`);
+    else if (!Number.isInteger(it.type_digits) || it.type_digits < 0 || it.type_digits > 18) out.push(`${where}: type_digits is a whole number from 0 to 18; leave it out (0, no padding) unless the user asked for padded numbers ${SECTION}`);
+  }
+  return out;
+}
+
+/**
+ * Keys `tool` does not take on its items, values outside a key's list, a `ctype` other than "assignee" or "", and the
+ * creation rules the platform refuses or the key prefix rules ask: `label_parent` on `create_entity` (90226), the
+ * prefix and digits of each entity (`prefixItemProblems`), and one prefix on two entities of the payload (23505).
+ * `items` are the payload's field or entity items (`fieldItems`, `entityItems`); `host` gives the key type of the
+ * entities and family roots the payload does not carry.
+ */
+export function keyProblems(tool: string, items: ReadonlyArray<any>, host: ReadonlyMap<string, KeyInfo> = new Map()): string[] {
   const isField = tool === "create_field" || tool === "update_field";
   const isEntity = tool === "create_entity" || tool === "update_entity";
   if (!isField && !isEntity) return [];
@@ -214,26 +330,19 @@ export function keyProblems(tool: string, items: ReadonlyArray<any>): string[] {
         out.push(`${where}: ${k} "${it[k]}" is not one of its values (${[...allowed].filter(Boolean).join(", ")})`);
       }
     }
-    if (isField && it.ctype !== undefined) out.push(`${where}: ctype is derived and never sent; leave it out (data-modeling.md, "Auto-Generated Fields")`);
+    if (isField && it.ctype !== undefined && it.ctype !== "assignee" && it.ctype !== "") {
+      out.push(`${where}: ctype is derived and never sent, except "assignee" (a reference to users or roles that makes an attachable record "mine", attachments-and-files.md) and "" to clear it; leave it out (data-modeling.md, "Auto-Generated Fields")`);
+    }
     if (tool === "create_entity" && it.label_parent) {
       out.push(`${where}: label_parent cannot go in create_entity, because the field it names does not exist yet (90226); set it with update_entity once the fields exist (data-modeling.md, "Mandatory Creation Order", step 8)`);
     }
-    const typed = ["typeid", "is_a"].includes(String(it.id_type));
-    if (tool === "create_entity") {
-      if (it.id_prefix && !typed) out.push(`${where}: id_prefix is set but id_type is "${it.id_type ?? "auto_increment"}"; a prefix goes only with typeid or is_a (23514). An entity takes typeid only in an is_a / has_a family or when the user asked for it (data-modeling.md, "Choosing the key type")`);
-      if (typed && !it.id_prefix) out.push(`${where}: id_type "${it.id_type}" needs an id_prefix: ${PREFIX_RULE}, here "${singularsOf(it)[0] ?? ""}" (data-modeling.md, "Choosing the key type")`);
-    }
-    if (isEntity && it.id_prefix && (typed || tool === "update_entity")) {
-      const singulars = singularsOf(it);
-      const wrong = prefixRuleProblem(it.id_prefix, singulars);
-      if (wrong) out.push(`${where}: id_prefix "${it.id_prefix}" ${wrong}; a key prefix is ${PREFIX_RULE}, here "${singulars[0]}" (data-modeling.md, "Choosing the key type")`);
-    }
+    if (isEntity) out.push(...prefixItemProblems(tool, it, items, host));
   }
   if (isEntity) {
     const tablesOf = new Map<string, string[]>();
-    for (const it of items) if (typeof it.id_prefix === "string" && it.id_prefix !== "") tablesOf.set(it.id_prefix, [...(tablesOf.get(it.id_prefix) ?? []), String(it.table_name)]);
+    for (const it of items) if (typeof it.type_prefix === "string" && it.type_prefix !== "") tablesOf.set(it.type_prefix, [...(tablesOf.get(it.type_prefix) ?? []), String(it.table_name)]);
     for (const [prefix, tables] of tablesOf) {
-      if (tables.length > 1) out.push(`${tables.join(", ")}: each has the id_prefix "${prefix}", but a key prefix is unique among entities (23505); entities with one singular are a name clash, so settle it with the user before anything is written (data-modeling.md, "Choosing the key type")`);
+      if (tables.length > 1) out.push(`${tables.join(", ")}: each has the type_prefix "${prefix}", but a key prefix is unique among entities (23505); entities with one singular or one abbreviation are a name clash, so settle it with the user before anything is written (data-modeling.md, "Choosing the key type")`);
     }
   }
   return out;
@@ -245,9 +354,12 @@ const bytesOf = (s: string): number => new TextEncoder().encode(s).length;
 const relationOf = (table: string, idType: unknown): string => (idType === "is_a" || idType === "has_a" ? `${table}_ext` : table);
 
 /**
- * New names the platform refuses (data-modeling.md → "Entity Naming Rules", "Reserved field names"): a `table_name`
- * that starts with "_" (90271) or is longer than 41 bytes (90273), and a field whose relation (its table, or
- * `<table>_ext` for an `is_a` / `has_a` entity), its own name and 10 bytes do not fit in 63 bytes (90276).
+ * New names the platform refuses (data-modeling.md → "Entity Naming Rules", fields.md → "Reserved field names"): a
+ * `table_name` that starts with "_" (90271), is longer than 41 bytes (90273), starts with is_, has_ or filter_ or ends in
+ * _label, _url or _get (90208), ends in _blobs (90292) or _links (23514), or is the name of an API function (90209); a field
+ * whose relation (its table, or `<table>_ext` for an `is_a` / `has_a` entity), its own name and 10 bytes do not fit
+ * in 63 bytes (90276), a field name that ends in _get or _set (91105), and a filter field that does not start with is_,
+ * has_ or filter_ (90928) or ends in _label or _url (90925).
  * `entities` are `create_entity` items: their `created_at`, `updated_at` and label column are fields of them too.
  * `fields` are `create_field` items, whose entity's `id_type` is taken from `info`; an entity missing there counts as a
  * plain table. Renames are left to the platform.
@@ -257,13 +369,17 @@ export function nameProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray
   const fieldFit = (table: string, relation: string, field: string, what = "the field name") => {
     const max = 53 - bytesOf(relation);
     if (bytesOf(field) <= max) return;
-    out.push(`${table}.${field}: ${what} is ${bytesOf(field)} bytes, and a field of ${relation} fits only up to ${max} (90276): the table name, the field name and 10 bytes must fit in 63. Shorten the field name (data-modeling.md, "Reserved field names")`);
+    out.push(`${table}.${field}: ${what} is ${bytesOf(field)} bytes, and a field of ${relation} fits only up to ${max} (90276): the table name, the field name and 10 bytes must fit in 63. Shorten the field name (fields.md, "Reserved field names")`);
   };
   for (const e of entities) {
     if (typeof e?.table_name !== "string" || !e.table_name) continue;
     const t = e.table_name;
     const relation = relationOf(t, e.id_type);
     if (t.startsWith("_")) out.push(`${t}: a table_name that starts with "_" marks an internal table and is refused (90271); choose another name (data-modeling.md, "Entity Naming Rules")`);
+    const generated = /^(is|has|filter)_/.test(t) ? "starts like a filter field" : /_(label|url|get)$/.test(t) ? "ends like a computed column" : "";
+    if (generated) out.push(`${t}: a table_name that ${generated} (is_, has_ or filter_ at the start; _label, _url or _get at the end) is refused (90208); choose another name (data-modeling.md, "Entity Naming Rules")`);
+    if (/_(blobs|links)$/.test(t)) out.push(`${t}: a table_name that ends in _blobs or _links is the platform's (the stored files of a file field, 90292; the attachments of an attachable entity, 23514) and is refused; choose another name (data-modeling.md, "Entity Naming Rules")`);
+    if (PUBLIC_FUNCTIONS.has(t)) out.push(`${t}: a table_name may not be the name of a function of the API (90209); choose another name (data-modeling.md, "Entity Naming Rules")`);
     if (bytesOf(t) > 41) {
       out.push(`${t}: the table_name is ${bytesOf(t)} bytes, and a table_name has at most 41 (90273), because the names generated from it would not fit in 63; shorten it (data-modeling.md, "Entity Naming Rules")`);
     } else if (bytesOf(relation) + bytesOf("created_at") > 53) {
@@ -274,9 +390,23 @@ export function nameProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray
   for (const f of fields) {
     if (typeof f?.table_name !== "string" || typeof f?.field_name !== "string") continue;
     fieldFit(f.table_name, relationOf(f.table_name, info.get(f.table_name)?.id_type), f.field_name);
+    const id = `${f.table_name}.${f.field_name}`;
+    if (/_(get|set)$/.test(f.field_name)) out.push(`${id}: a field name that ends in _get or _set is refused (91105): those are the read and the write of a multi-reference field (fields.md, "Reserved field names")`);
+    if (f.format === "filter" && !/^(is|has|filter)_/.test(f.field_name)) out.push(`${id}: a filter field's name starts with is_, has_ or filter_ (90928), such as is_overdue or has_open_tasks (multi-reference-and-filters.md, "Filter fields")`);
+    if (f.format === "filter" && /_(label|url)$/.test(f.field_name)) out.push(`${id}: a filter field's name may not end in _label or _url (90925) (multi-reference-and-filters.md, "Filter fields")`);
   }
   return out;
 }
+
+/**
+ * The functions of the API (`/rpc/<name>`): a table may not take one of their names (90209), because the API serves
+ * `GET /<name>` from a function of that name.
+ */
+export const PUBLIC_FUNCTIONS = new Set([
+  "delete_api_key", "evaluate_json_logic", "fix_id_sequence", "generate_api_key", "get_file", "get_file_content", "get_file_url",
+  "get_module_cubes", "get_record_by_id", "get_schema", "get_user_cubes", "get_userinfo", "has_consultation", "has_permission",
+  "is_raci_actor", "list_api_keys", "my_tasks", "queue_archive", "queue_delete", "queue_pop", "queue_read", "record_ref_canonical",
+]);
 
 /** The names a rule reads with `var`: `{"var": "a"}` and `{"var": ["a", fallback]}`; a name that is itself an expression is not one. */
 function varNames(logic: unknown, out: string[] = []): string[] {
@@ -323,7 +453,7 @@ export function labelReadProblems(entities: ReadonlyArray<any>, fields: Readonly
         }))];
         if (!reads.length) continue;
         const parts = [...new Set(reads.filter((p) => !p.includes(".") || p.startsWith("$old.")).map((p) => (p.split(".").pop() ?? "").slice(0, -"_label".length)).filter(Boolean))].map((via) => {
-          const table = own?.get(via)?.reference_table ?? "<table>";
+          const table = own?.get(via)?.reference_table ? tableOf(own.get(via).reference_table) : "<table>";
           return `{ via: "${via}", table: "${table}", column: "${labelColumnOf(table) ?? "<label column>"}" }`;
         });
         const call = parts.length ? `composedLabel("${rule?.name}", [${parts.join(", ")}])` : "composedLabel(field, [{ via, table, column }])";
@@ -377,7 +507,7 @@ export function existingFieldProblems(fields: ReadonlyArray<any>, existing: Read
   ];
 }
 
-/** A default that names a database role or the signed-in user: what it stores depends on the field (data-modeling.md, "Computed defaults"). */
+/** A default that names a database role or the signed-in user: what it stores depends on the field (fields.md, "Computed defaults"). */
 export const USER_DEFAULT = /^(current_user|session_user)$/i;
 
 /**
@@ -398,9 +528,9 @@ export function fieldProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<
       out.push(`${where}: a parent field cannot take reference_delete_mode clear: its column is NOT NULL, so every delete of a record it points at that has children would fail, and the platform refuses it (90282). Use restrict or cascade, or make it a reference with clear (data-modeling.md, "Choosing the Right Format").`);
     }
     const userDefault = typeof f.default_value === "string" ? f.default_value.trim() : "";
-    const toUsers = (f.format === "reference" || f.format === "parent") && f.reference_table === "users";
+    const toUsers = (f.format === "reference" || f.format === "parent") && tableOf(f.reference_table) === "users";
     if (/^session_user$/i.test(userDefault) || (/^current_user$/i.test(userDefault) && typeof f.format === "string" && !toUsers)) {
-      out.push(`${where}: default_value ${userDefault} stores the database role name, the same for every user, never a person. To record who writes a record, use a reference to users with default_value CURRENT_USER (data-modeling.md, "Computed defaults").`);
+      out.push(`${where}: default_value ${userDefault} stores the database role name, the same for every user, never a person. To record who writes a record, use a reference to users with default_value CURRENT_USER (fields.md, "Computed defaults").`);
     }
     const rollup = f.rollup;
     if (!rollup || typeof rollup !== "object" || typeof rollup.link_field !== "string" || rollup.include_hidden_rows === true) continue;
@@ -417,8 +547,204 @@ export function fieldProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<
   return out;
 }
 
+const isEmpty = (v: unknown): boolean => v === undefined || v === null || v === "" || (typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length === 0);
+
+/**
+ * The format rules of the fields being created (`create_field` items), each with its platform code:
+ *   - `reference_table` goes with `reference`, `parent` or `multi-reference`, and each of them needs one (Golden Rule 4);
+ *   - the platform's own formats (`reference-polymorph`, `jsonlogic-*`) never go on a model's field;
+ *   - a `markdown` field states `searchable` (fields.md, "Choosing a text format");
+ *   - a `filter` field carries `{"filter": <rule>}` and is never required, searchable, unique, defaulted or a rollup (90925),
+ *     and only a `filter` field carries the `filter` key;
+ *   - a `multi-reference` takes no required, default, searchable, unique, rollup or delete mode (91104);
+ *   - a `file` field takes no default (90294);
+ *   - order in the array: a reference whose filter names a field of the payload comes after that field, which is a boolean
+ *     or filter field (91101), and a multi-reference comes after the parent fields of its junction (91103).
+ */
+export function formatProblems(fields: ReadonlyArray<any>): string[] {
+  const out: string[] = [];
+  const at = new Map(fields.map((f, i) => [`${f?.table_name}.${f?.field_name}`, i] as [string, number]));
+  fields.forEach((f, i) => {
+    if (!f || typeof f.table_name !== "string" || typeof f.field_name !== "string") return;
+    const id = `${f.table_name}.${f.field_name}`;
+    const fmt = typeof f.format === "string" ? f.format : "";
+    if (PLATFORM_FORMATS.has(fmt)) out.push(`${id}: format ${fmt} belongs to the platform's own columns (its rule columns and attached_to); a model's field never takes it. A record that belongs to records of several entities is an attachable entity (attachments-and-files.md)`);
+    if (fmt && REFERENCE_FORMATS.has(fmt) && !f.reference_table) out.push(`${id}: a ${fmt} field needs its reference_table (SKILL.md, Golden Rule 4)`);
+    if (fmt && !REFERENCE_FORMATS.has(fmt) && f.reference_table) out.push(`${id}: a field with a reference_table is a reference, parent or multi-reference, not ${fmt} (SKILL.md, Golden Rule 4)`);
+    if (fmt === "markdown" && f.searchable === undefined) out.push(`${id}: a markdown field states searchable: true for prose people search for (a description, notes), false otherwise; only text and multiline default to true (fields.md, "Choosing a text format")`);
+    if (fmt === "filter") {
+      if (!f.filter || typeof f.filter !== "object" || Array.isArray(f.filter) || !("filter" in f.filter)) out.push(`${id}: a filter field carries its rule as "filter": {"filter": <JsonLogic>} (multi-reference-and-filters.md, "Filter fields")`);
+      const bad = [f.input_type === "required" && "required", f.searchable === true && "searchable", f.unique_value === true && "unique", !isEmpty(f.default_value) && "a default", f.rollup && "a rollup"].filter(Boolean);
+      if (bad.length) out.push(`${id}: a filter field has no column, so it takes no ${bad.join(", ")} (90925) (multi-reference-and-filters.md, "Filter fields")`);
+    } else if (!isEmpty(f.filter) && fmt) out.push(`${id}: only a field of format filter carries the "filter" key (multi-reference-and-filters.md, "Filter fields")`);
+    if (fmt === "multi-reference") {
+      const bad = [f.input_type === "required" && "required", !isEmpty(f.default_value) && "a default", f.searchable === true && "searchable", f.unique_value === true && "unique", f.rollup && "a rollup", f.reference_delete_mode && "a delete mode"].filter(Boolean);
+      if (bad.length) out.push(`${id}: a multi-reference has no column, so it takes no ${bad.join(", ")} (91104); its junction's parent fields decide what a delete does (multi-reference-and-filters.md, "Multi-reference fields")`);
+    }
+    if (fmt === "file" && !isEmpty(f.default_value)) out.push(`${id}: a file field takes no default_value (90294) (attachments-and-files.md, "File fields")`);
+    const { table, field } = splitReferenceTable(f.reference_table);
+    if ((fmt === "reference" || fmt === "parent") && field) {
+      const j = at.get(`${table}.${field}`);
+      const named = j === undefined ? undefined : fields[j];
+      if (named && typeof named.format === "string" && !["boolean", "filter"].includes(named.format)) out.push(`${id}: its reference_table filters ${table} by ${field}, a ${named.format} field; a filter names a boolean or filter field (91101) (multi-reference-and-filters.md, "Reference filters")`);
+      else if (j !== undefined && j > i) out.push(`${id}: its reference_table filters ${table} by ${field}, which comes later in this array; put ${table}.${field} before it, since a row is checked when it is written (data-modeling.md, "Mandatory Creation Order", step 7)`);
+    }
+    if (fmt === "multi-reference" && table) {
+      const later = fields.slice(i + 1).filter((x) => x?.table_name === table && x?.format === "parent").map((x) => `${table}.${x.field_name}`);
+      if (later.length) out.push(`${id}: the parent fields of its junction (${later.join(", ")}) come later in this array; a multi-reference goes after them, since it resolves through them when it is written (91103) (data-modeling.md, "Mandatory Creation Order", step 7)`);
+    }
+  });
+  return out;
+}
+
+/**
+ * The changes `update_field` items make that the platform refuses, against the fields as the host has them (`host`):
+ * a format changed into or out of `reference` / `parent` (90289), the entity of a reference's `reference_table` (90289; its
+ * filter part may change), a multi-reference's `reference_table` at all (90289), and the format of a `filter`,
+ * `multi-reference` or `file` field (written once; 90290 for a file).
+ */
+export function changeProblems(fields: ReadonlyArray<any>, host: ReadonlyArray<FieldRef>): string[] {
+  const out: string[] = [];
+  for (const f of fields) {
+    const id = `${f.table_name}.${f.field_name}`;
+    const was = host.find((h) => h.table_name === f.table_name && h.field_name === f.field_name);
+    if (!was) continue;
+    const relational = (x: unknown) => x === "reference" || x === "parent";
+    if (typeof f.format === "string" && f.format !== was.format) {
+      if (relational(f.format) !== relational(was.format)) out.push(`${id}: a field changes into or out of reference or parent only by being deleted and created again (90289) (fields.md, "Changing a field's format")`);
+      else if (["filter", "multi-reference", "file"].includes(String(was.format))) out.push(`${id}: the format of a ${was.format} field is set when it is created and never changes (${was.format === "file" ? "90290" : "90289"}) (fields.md, "Changing a field's format")`);
+    }
+    if (f.reference_table !== undefined && was.reference_table !== undefined && f.reference_table !== was.reference_table) {
+      if (was.format === "multi-reference") out.push(`${id}: a multi-reference's reference_table is set when it is created and never changes (90289); delete the field and create it again (multi-reference-and-filters.md, "Multi-reference fields")`);
+      else if (tableOf(f.reference_table) !== tableOf(was.reference_table)) out.push(`${id}: the entity a reference points at never changes (90289); only the filter after the colon may (multi-reference-and-filters.md, "Reference filters"). To point at another entity, delete the field and create it again`);
+    }
+  }
+  return out;
+}
+
+/** What the attachment checks know of an entity on the host. */
+export type AttachInfo = { table_name: string; attachable?: boolean; entity_type?: string; id_type?: string };
+
+/**
+ * `attachables_set` on entity items (attachments-and-files.md, "Which entities get tasks, files and comments"): each name
+ * is an attachable entity of the host or of the payload (91019), the entity is not a junction, a catalog or a computed
+ * entity, and not a `has_a` entity, which takes attachments at its base (91011). An attachable entity's own name has at
+ * most 22 bytes (91004). `host` holds the entities read from the host: the listed attachables, and an updated entity's class.
+ */
+export function attachProblems(entities: ReadonlyArray<any>, host: ReadonlyArray<AttachInfo>): string[] {
+  const out: string[] = [];
+  const hostOf = (t: unknown) => host.find((h) => h.table_name === t);
+  for (const e of entities) {
+    const where = String(e?.table_name);
+    if (e?.attachable === true && bytesOf(where) > 22) out.push(`${where}: an attachable entity's table_name has at most 22 bytes (91004); this one has ${bytesOf(where)}`);
+    const list = e?.attachables_set;
+    if (list === undefined || list === null) continue;
+    if (!Array.isArray(list) || list.some((x: unknown) => typeof x !== "string")) { out.push(`${where}: attachables_set is a list of attachable entities, such as ["tasks", "files", "comments"]`); continue; }
+    if (!list.length) continue;
+    const cls = String(e.entity_type ?? hostOf(where)?.entity_type ?? "");
+    const idType = String(e.id_type ?? hostOf(where)?.id_type ?? "");
+    if (["junction", "catalog", "computed"].includes(cls)) out.push(`${where}: a ${cls} entity takes no tasks, files or comments; they go on the records people work on (attachments-and-files.md, "Which entities get tasks, files and comments")`);
+    if (idType === "has_a") out.push(`${where}: a has_a entity takes its attachments from its base; switch them on there (91011)`);
+    const notAttachable = list.filter((x: string) => hostOf(x)?.attachable !== true && !entities.some((y) => y?.table_name === x && y?.attachable === true));
+    if (notAttachable.length) out.push(`${where}: ${notAttachable.join(", ")} ${notAttachable.length === 1 ? "is" : "are"} no attachable entity on this host (91019); the platform's are tasks, files and comments`);
+  }
+  return out;
+}
+
+/**
+ * A kind of an attachable entity (an `is_a` subtype of tasks, files or comments) on `create_entity`: its records belong
+ * to records of one entity through `attached_to`, which gives them that record's access, so some entity switches the
+ * attachable on (attachments-and-files.md, "Records"): one of its module, in the payload or on the host, or one of
+ * another module that the module reuses. The module's relationships are not written yet, so any entity on the host
+ * counts here; the module's verification (`module-rbac-setup.ts`) checks the entities the module relates to. Without
+ * one its records could belong to none, and a record without a parent is seen only by its creator, its assignees and
+ * the holders of `<attachable>:view_all`. `known` holds the bases up to their roots, `attaching` the host's entities
+ * that switch an attachable on.
+ */
+export function attachedOwnerProblems(items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>, attaching: ReadonlyArray<EntityInfo>): string[] {
+  const out: string[] = [];
+  const all = new Map<string, EntityInfo>(known);
+  for (const e of items) {
+    if (typeof e?.table_name !== "string") continue;
+    all.set(e.table_name, { table_name: e.table_name, id_type: e.id_type, id_refentity: e.id_refentity, attachable: e.attachable, attachables_get: Array.isArray(e.attachables_set) ? e.attachables_set : [], module_id: e.module_id });
+  }
+  const rootOf = (table: string): EntityInfo | undefined => {
+    let e = all.get(table);
+    const seen = new Set<string>();
+    while (e?.id_type === "is_a" && e.id_refentity && !seen.has(e.table_name)) {
+      seen.add(e.table_name);
+      e = all.get(e.id_refentity);
+    }
+    return e;
+  };
+  for (const e of items) {
+    if (e?.id_type !== "is_a" || typeof e.id_refentity !== "string" || !e.id_refentity) continue;
+    const root = rootOf(String(e.table_name));
+    if (!root || root.table_name === e.table_name || root.attachable !== true) continue;
+    const owners = [
+      ...items.filter((x) => Array.isArray(x?.attachables_set) && x.attachables_set.includes(root.table_name)).map((x) => all.get(String(x.table_name))!),
+      ...attaching.filter((x) => Array.isArray(x.attachables_get) && x.attachables_get.includes(root.table_name)),
+    ].filter((x) => x && x.table_name !== e.table_name);
+    if (owners.length) continue;
+    out.push(`${e.table_name}: a kind of ${root.table_name}, so each record belongs to a record through attached_to, which gives it that record's access; no entity switches ${root.table_name} on, so its records could belong to none, and a record without a parent is seen only by its creator, its assignees and the holders of ${root.table_name}:view_all. Switch ${root.table_name} on (attachables_set) for the entity of this module whose records these belong to, in this call or an earlier one, and give ${e.table_name} no reference or parent field to that entity; fields to other entities stay (attachments-and-files.md, "Records")`);
+  }
+  return out;
+}
+
+/**
+ * A `reference` or `parent` field on an attachable entity, or on a kind of one (an `is_a` subtype of tasks, files or
+ * comments), that points at an entity switching that attachable on (attachments-and-files.md, "Records"): a record of it
+ * belongs to such a record through `attached_to`, which gives it that record's access, and a relationship field grants
+ * none. `entities` holds the fields' entities, their bases up to the root, and the entities the fields point at, with
+ * the attachables each switches on (`attachables_get`, its base's included).
+ */
+export function attachedRelationshipProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<string, EntityInfo>): string[] {
+  const out: string[] = [];
+  const rootOf = (table: string): EntityInfo | undefined => {
+    let e = entities.get(table);
+    const seen = new Set<string>();
+    while (e?.id_refentity && !seen.has(e.table_name)) {
+      seen.add(e.table_name);
+      e = entities.get(e.id_refentity);
+    }
+    return e;
+  };
+  for (const f of fields) {
+    if ((f?.format !== "reference" && f?.format !== "parent") || !f.reference_table) continue;
+    const root = rootOf(String(f.table_name));
+    if (root?.attachable !== true) continue;
+    const target = tableOf(f.reference_table);
+    if (!entities.get(target)?.attachables_get?.includes(root.table_name)) continue;
+    const kind = root.table_name === f.table_name ? `${f.table_name} is an attachable entity` : `${f.table_name} is a kind of ${root.table_name}`;
+    out.push(`${f.table_name}.${f.field_name}: ${kind}, and ${target} switches ${root.table_name} on, so a ${f.table_name} record belongs to a ${target} record through attached_to, which gives it that record's access; a ${f.format} field grants none. Leave the field out, and set attached_to ("${target}:<id>") when a record is inserted (attachments-and-files.md, "Records")`);
+  }
+  return out;
+}
+
+/**
+ * Multi-references against their junction on the host (multi-reference-and-filters.md, "Multi-reference fields"): the
+ * junction's label field must not be required, or every write of the field is refused (90258); the field's own entity is
+ * a plain entity, not `is_a` / `has_a` and not the base of one (91104). `entities` holds the junctions and the fields'
+ * entities, `labels` the junctions' label fields, `bases` the tables an `is_a` / `has_a` entity is based on.
+ */
+export function multiReferenceProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<string, EntityInfo>, labels: ReadonlyArray<FieldRef>, bases: ReadonlyArray<string> = []): string[] {
+  const out: string[] = [];
+  for (const f of fields) {
+    if (f?.format !== "multi-reference") continue;
+    const id = `${f.table_name}.${f.field_name}`;
+    const junction = tableOf(f.reference_table);
+    const own = entities.get(f.table_name);
+    if (own && ["is_a", "has_a"].includes(String(own.id_type))) out.push(`${id}: a multi-reference goes only on a plain entity, not on an ${own.id_type} entity (91104)`);
+    if (bases.includes(f.table_name)) out.push(`${id}: a multi-reference goes only on a plain entity, not on the base of an is_a / has_a family (91104)`);
+    const j = entities.get(junction);
+    const labelField = labels.find((x) => x.table_name === junction && x.field_name === (j?.label_column || "label"));
+    if (labelField?.input_type === "required") out.push(`${id}: its junction ${junction} has its label field ${labelField.field_name} required, so every write of the field would be refused (90258). Make it optional first: update_field "${junction}.${labelField.field_name}" with input_type "default" (multi-reference-and-filters.md, "Multi-reference fields")`);
+  }
+  return out;
+}
+
 /** The relationship a field holds: what a rollup's `link_field` is checked against. */
-export type FieldRef = { table_name: string; field_name: string; format?: string; reference_table?: string };
+export type FieldRef = { table_name: string; field_name: string; format?: string; reference_table?: string; input_type?: string };
 
 /** The `link_field` of a rollup as `[child table, field]`, or null when the field has none. */
 export function rollupRelationshipOf(f: any): [string, string] | null {
@@ -455,11 +781,11 @@ export function rollupRelationshipProblems(fields: ReadonlyArray<any>, host: Rea
       out.push(`${where}: the rollup's link_field ${child}.${name} is a ${target.format} field, not a reference or parent field, so the platform refuses it (90262). It names the relationship field of ${child} that points at ${f.table_name} (rollup-fields.md, "The definition").`);
       continue;
     }
-    if (target.reference_table === f.table_name) continue;
-    const direct = [...new Set([...own, ...host].filter((x) => x.table_name === child && (x.format === "reference" || x.format === "parent") && x.reference_table === f.table_name).map((x) => `${child}.${x.field_name}`))];
-    const there = target.reference_table ? `on ${target.reference_table}` : "on the entity that field points at";
+    if (tableOf(target.reference_table) === f.table_name) continue;
+    const direct = [...new Set([...own, ...host].filter((x) => x.table_name === child && (x.format === "reference" || x.format === "parent") && tableOf(x.reference_table) === f.table_name).map((x) => `${child}.${x.field_name}`))];
+    const there = target.reference_table ? `on ${tableOf(target.reference_table)}` : "on the entity that field points at";
     out.push(
-      `${where}: the rollup's link_field ${child}.${name} points at ${target.reference_table || "no entity"}, not at ${f.table_name}, so the platform refuses it (90262). ` +
+      `${where}: the rollup's link_field ${child}.${name} points at ${tableOf(target.reference_table) || "no entity"}, not at ${f.table_name}, so the platform refuses it (90262). ` +
       `A rollup aggregates the child records that point straight at its own entity, and ` +
       (direct.length
         ? `${direct.join(", ")} ${direct.length === 1 ? "does" : "do"}. Name ${direct.length === 1 ? "it" : "one of them"} in link_field, or put the rollup ${there}`
@@ -471,11 +797,11 @@ export function rollupRelationshipProblems(fields: ReadonlyArray<any>, host: Rea
 }
 
 /** The fields `create_entity` makes on every entity it creates. */
-const MADE_BY_CREATE_ENTITY = new Set(["id", "created_at", "updated_at"]);
+const MADE_BY_CREATE_ENTITY = new Set(["id", "created_at", "updated_at", "created_by", "updated_by"]);
 
 /**
- * Every `create_field` item for a field `create_entity` already made: `id`, `created_at`, `updated_at`, and the label
- * column named in `entities`. One such row fails the whole call with `23505`, so nothing in it lands.
+ * Every `create_field` item for a field `create_entity` already made: `id`, the audit fields `created_at`, `updated_at`,
+ * `created_by` and `updated_by`, and the label column named in `entities`. One such row fails the whole call with `23505`, so nothing in it lands.
  */
 export function madeFieldProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<string, EntityInfo>): string[] {
   const out: string[] = [];
@@ -670,13 +996,23 @@ const spawnRead: ReadPermissions = async (names, prefixes) => {
 };
 
 const spawnReadEntities: ReadEntities = async (tables) => {
-  const args = JSON.stringify({ filters: `table_name=in.(${tables.map(pgValue).join(",")})`, select: "table_name,view_permission,select_rule,label_column,id_type", limit: 1000 });
+  const args = JSON.stringify({ filters: `table_name=in.(${tables.map(pgValue).join(",")})`, select: "table_name,view_permission,select_rule,label_column,id_type,id_refentity,entity_type,attachable,attachables_get", limit: 1000 });
   const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   proc.stdin.write(args);
   proc.stdin.end();
   const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
   if (code !== 0) return null;
   try { return JSON.parse(out) as EntityInfo[]; } catch { return null; }
+};
+
+const spawnReadAttachingEntities: ReadAttachingEntities = async (attachables) => {
+  const args = JSON.stringify({ select: "table_name,module_id,attachables_get", limit: 10000 });
+  const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  proc.stdin.write(args);
+  proc.stdin.end();
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) return null;
+  try { return (JSON.parse(out) as EntityInfo[]).filter((e) => Array.isArray(e.attachables_get) && e.attachables_get.some((a) => attachables.includes(a))); } catch { return null; }
 };
 
 const spawnReadFields: ReadFields = async (ids) => {
@@ -690,7 +1026,7 @@ const spawnReadFields: ReadFields = async (ids) => {
 };
 
 const spawnReadFieldRefs: ReadFieldRefs = async (ids) => {
-  const args = JSON.stringify({ filters: `id=in.(${ids.map(pgValue).join(",")})`, select: "table_name,field_name,format,reference_table", limit: 1000 });
+  const args = JSON.stringify({ filters: `id=in.(${ids.map(pgValue).join(",")})`, select: "table_name,field_name,format,reference_table,input_type", limit: 1000 });
   const proc = Bun.spawn(["semantius", "call", "crud", "read_field"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   proc.stdin.write(args);
   proc.stdin.end();
@@ -709,22 +1045,32 @@ const spawnReadParentFields: ReadParentFields = async () => {
   try { return JSON.parse(out) as FieldRef[]; } catch { return null; }
 };
 
-const spawnReadPrefixes: ReadPrefixes = async (prefixes) => {
-  const args = JSON.stringify({ filters: `id_prefix=in.(${prefixes.map(pgValue).join(",")})`, select: "table_name,id_prefix", limit: 1000 });
+const spawnReadBases: ReadBases = async (tables) => {
+  const args = JSON.stringify({ filters: `id_refentity=in.(${tables.map(pgValue).join(",")})`, select: "id_refentity", limit: 1000 });
   const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   proc.stdin.write(args);
   proc.stdin.end();
   const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
   if (code !== 0) return null;
-  try { return JSON.parse(out) as Array<{ table_name: string; id_prefix: string }>; } catch { return null; }
+  try { return [...new Set((JSON.parse(out) as Array<{ id_refentity: string }>).map((r) => r.id_refentity))]; } catch { return null; }
 };
 
-/** The entity items whose `id_prefix` another entity on the host already has (`taken`): the platform refuses the call with 23505. */
-export function prefixProblems(items: ReadonlyArray<any>, taken: ReadonlyArray<{ table_name: string; id_prefix: string }>): string[] {
+const spawnReadPrefixes: ReadPrefixes = async (prefixes) => {
+  const args = JSON.stringify({ filters: `type_prefix=in.(${prefixes.map(pgValue).join(",")})`, select: "table_name,type_prefix", limit: 1000 });
+  const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  proc.stdin.write(args);
+  proc.stdin.end();
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) return null;
+  try { return JSON.parse(out) as Array<{ table_name: string; type_prefix: string }>; } catch { return null; }
+};
+
+/** The entity items whose `type_prefix` another entity on the host already has (`taken`): the platform refuses the call with 23505. */
+export function prefixProblems(items: ReadonlyArray<any>, taken: ReadonlyArray<{ table_name: string; type_prefix: string }>): string[] {
   return items.flatMap((it) => {
-    const other = taken.find((t) => t.id_prefix === it.id_prefix && t.table_name !== it.table_name);
+    const other = taken.find((t) => t.type_prefix === it.type_prefix && t.table_name !== it.table_name);
     return other
-      ? [`${it.table_name}: id_prefix "${it.id_prefix}" is already the key prefix of ${other.table_name} on this host, so the platform would refuse the call with 23505 (unique_current_id_prefix). A prefix is ${PREFIX_RULE}, so this is a name clash: settle it with the user before anything is written (data-modeling.md, "Choosing the key type").`]
+      ? [`${it.table_name}: type_prefix "${it.type_prefix}" is already the key prefix of ${other.table_name} on this host, so the platform would refuse the call with 23505 (unique_current_type_prefix). A prefix names its entity, so this is a name clash: settle it with the user before anything is written (data-modeling.md, "Choosing the key type").`]
       : [];
   });
 }
@@ -739,7 +1085,7 @@ export function lifecycleProblems(file: string, fields: ReadonlyArray<any>, tool
   const lifecycles = fields
     .filter((f) => f?.field_name === "workflow_state" && Array.isArray(f.enum_values))
     .map((f) => ({ table: String(f.table_name), values: f.enum_values.map((x: any) => (typeof x === "string" ? x : x?.value)).filter((x: unknown) => typeof x === "string") }));
-  const people = fields.filter((f) => f?.reference_table === "users");
+  const people = fields.filter((f) => tableOf(f?.reference_table) === "users");
   if (!lifecycles.length && !people.length) return [];
   const path = join(dirname(file), "access.json");
   let record: AccessRecord | null = null;
@@ -785,12 +1131,55 @@ export function relationshipFileProblems(file: string, fields: ReadonlyArray<any
   return [...relationshipProblems(related, record, access, path), ...parentChainProblems(related, host), ...otherParentProblems(related, record, access, host, "the payload"), ...cascadeProblems(fields, host)];
 }
 
+/**
+ * The key information of the entities the prefix checks need from the host: the root of an `is_a` item whose base the
+ * payload does not carry, and an updated entity's own key type. Each `is_a` level is read in turn, up to five; null when
+ * a read failed.
+ */
+export async function keyInfoOf(items: ReadonlyArray<any>, readEntities: ReadEntities): Promise<Map<string, KeyInfo> | null> {
+  const need = new Set<string>();
+  for (const it of items) {
+    if (it?.id_type === "is_a" && typeof it.id_refentity === "string" && !items.some((x) => x?.table_name === it.id_refentity)) need.add(it.id_refentity);
+    if (it?.id_type === undefined && (it?.type_prefix !== undefined || it?.type_digits !== undefined) && typeof it?.table_name === "string") need.add(it.table_name);
+  }
+  const info = new Map<string, EntityInfo>();
+  let todo = [...need];
+  for (let round = 0; todo.length && round < 5; round++) {
+    const read = await readEntities(todo);
+    if (!read) return null;
+    for (const e of read) info.set(e.table_name, e);
+    todo = [...new Set(read.filter((e) => e.id_type === "is_a" && e.id_refentity && !info.has(e.id_refentity)).map((e) => e.id_refentity as string))];
+  }
+  const kindOf = (t: string, seen = new Set<string>()): string | undefined => {
+    const e = info.get(t);
+    if (!e || seen.has(t)) return undefined;
+    seen.add(t);
+    if (e.id_type === "typeid" || e.id_type === "typenumber") return e.id_type;
+    if (e.id_type === "is_a") return e.id_refentity ? kindOf(e.id_refentity, seen) : undefined;
+    return "";
+  };
+  return new Map([...info.keys()].map((t) => [t, { id_type: info.get(t)!.id_type, kind: kindOf(t) }]));
+}
+
+/** The `computed_fields` rules of `entities` that write a file field (90293); `fields` holds the fields of those entities that are known. */
+export function fileRuleProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<FieldRef>): string[] {
+  const out: string[] = [];
+  for (const e of entities) {
+    for (const rule of Array.isArray(e?.computed_fields) ? e.computed_fields : []) {
+      const f = fields.find((x) => x.table_name === e.table_name && x.field_name === rule?.name);
+      if (f?.format === "file") out.push(`${e.table_name}: the computed_fields rule ${rule.name} writes a file field, which no rule may compute (90293); a file is uploaded (attachments-and-files.md, "File fields")`);
+    }
+  }
+  return out;
+}
+
 /** Runs the script and returns its exit code. */
 export async function main(
   argv: string[], send: Send = spawnSend, printError: (line: string) => void = console.error,
   readPermissions: ReadPermissions = spawnRead, print: (line: string) => void = console.log,
   readEntities: ReadEntities = spawnReadEntities, readFields: ReadFields = spawnReadFields, readPrefixes: ReadPrefixes = spawnReadPrefixes,
   readFieldRefs: ReadFieldRefs = spawnReadFieldRefs, readParentFields: ReadParentFields = spawnReadParentFields,
+  readBases: ReadBases = spawnReadBases, readAttachingEntities: ReadAttachingEntities = spawnReadAttachingEntities,
 ): Promise<number> {
   // --check and --raw come first, in either order; the tool and the file follow.
   const afterFlags = argv.findIndex((a) => a !== "--check" && a !== "--raw");
@@ -831,12 +1220,16 @@ export async function main(
     );
   }
   const fields = fieldItems(tool, payload);
-  problems.push(...keyProblems(tool, [...fields, ...entityItems(tool, payload)]));
+  const entityList = entityItems(tool, payload);
+  // An is_a entity follows its root's key kind, and an update its own key type: read from the host when the payload lacks them.
+  const keyHost = await keyInfoOf(entityList, readEntities);
+  if (!keyHost) problems.push("the key types of the entities could not be read from the host, so their prefixes were not checked; check the connection and run it again.");
+  problems.push(...keyProblems(tool, [...fields, ...entityList], keyHost ?? new Map()));
   problems.push(...iconProblems(entityItems(tool, payload), fields));
   problems.push(...labelReadProblems(entityItems(tool, payload), fields), ...writeTierProblems(entityItems(tool, payload)));
-  const prefixed = entityItems(tool, payload).filter((e) => typeof e.id_prefix === "string" && e.id_prefix !== "");
+  const prefixed = entityItems(tool, payload).filter((e) => typeof e.type_prefix === "string" && e.type_prefix !== "");
   if (prefixed.length) {
-    const taken = await readPrefixes([...new Set(prefixed.map((e) => e.id_prefix as string))]);
+    const taken = await readPrefixes([...new Set(prefixed.map((e) => e.type_prefix as string))]);
     if (!taken) problems.push("the key prefixes in use could not be read from the host, so the entities were not checked for a taken prefix; check the connection and run it again.");
     else problems.push(...prefixProblems(prefixed, taken));
   }
@@ -844,13 +1237,103 @@ export async function main(
   const created = tool === "create_field" ? fields.filter((f) => typeof f.table_name === "string" && typeof f.field_name === "string") : [];
   const rollups = fields.filter((f) => typeof f.rollup?.link_field === "string" && f.rollup.include_hidden_rows !== true);
   let entities = new Map<string, EntityInfo>();
-  const tables = [...new Set([...created.map((f) => f.table_name), ...rollups.flatMap((f) => [f.table_name, f.rollup.link_field.split(".")[0]])])];
+  const junctions = created.filter((f) => f.format === "multi-reference" && f.reference_table).map((f) => tableOf(f.reference_table));
+  const tables = [...new Set([...created.map((f) => f.table_name), ...junctions, ...rollups.flatMap((f) => [f.table_name, f.rollup.link_field.split(".")[0]])])];
   if (tables.length) {
     const read = await readEntities(tables);
     if (!read) problems.push("the entities its fields belong to could not be read from the host, so the fields were not checked; check the connection and run it again.");
     else entities = new Map(read.map((e) => [e.table_name, e]));
   }
   problems.push(...madeFieldProblems(created, entities));
+  if (tool === "create_field") problems.push(...formatProblems(created));
+  // A relationship field on an attachable entity, or a kind of one, to an entity that switches it on: its family up to
+  // the root and the entities the fields point at are read, only for fields whose entity can be one.
+  const attachedCandidates = created.filter((f) => (f.format === "reference" || f.format === "parent") && f.reference_table
+    && (entities.get(f.table_name)?.attachable === true || entities.get(f.table_name)?.id_type === "is_a"));
+  if (attachedCandidates.length) {
+    const known = new Map(entities);
+    const asked = new Set(known.keys());
+    let wanted = attachedCandidates.map((f) => tableOf(f.reference_table));
+    let unread = false;
+    for (let round = 0; round < 10 && !unread; round++) {
+      const up = [...known.values()].map((e) => e.id_refentity).filter((t): t is string => typeof t === "string" && t !== "");
+      const ask = [...new Set([...wanted, ...up])].filter((t) => !asked.has(t));
+      if (!ask.length) break;
+      ask.forEach((t) => asked.add(t));
+      const read = await readEntities(ask);
+      if (!read) unread = true;
+      else for (const e of read) if (!known.has(e.table_name)) known.set(e.table_name, e);
+      wanted = [];
+    }
+    if (unread) problems.push("the entities its reference and parent fields point at could not be read from the host, so the fields were not checked against attached_to; check the connection and run it again.");
+    else problems.push(...attachedRelationshipProblems(attachedCandidates, known));
+  }
+  // A kind of tasks, files or comments needs an entity that switches it on: the bases up to their roots are read, then,
+  // only when a root is attachable, the entities of the host that switch it on.
+  const kinds = tool === "create_entity" ? entityList.filter((e) => e.id_type === "is_a" && typeof e.id_refentity === "string" && e.id_refentity) : [];
+  if (kinds.length) {
+    const known = new Map<string, EntityInfo>();
+    const inPayload = new Set(entityList.map((e) => String(e.table_name)));
+    let ask = [...new Set(kinds.map((e) => String(e.id_refentity)))].filter((t) => !inPayload.has(t));
+    let unread = false;
+    for (let round = 0; round < 10 && ask.length && !unread; round++) {
+      const read = await readEntities(ask);
+      if (!read) { unread = true; break; }
+      for (const e of read) known.set(e.table_name, e);
+      ask = [...new Set(read.map((e) => e.id_type === "is_a" ? e.id_refentity : undefined).filter((t): t is string => !!t))].filter((t) => !known.has(t) && !inPayload.has(t));
+    }
+    const roots = [...known.values(), ...entityList].filter((e: any) => e?.attachable === true).map((e: any) => String(e.table_name));
+    if (unread) problems.push("the bases of the is_a entities could not be read from the host, so a kind of tasks, files or comments was not checked for an entity that switches it on; check the connection and run it again.");
+    else if (roots.length) {
+      const attaching = await readAttachingEntities(roots);
+      if (!attaching) problems.push("the entities that switch tasks, files or comments on could not be read from the host, so a kind of one was not checked for an entity that switches it on; check the connection and run it again.");
+      else problems.push(...attachedOwnerProblems(entityList, known, attaching));
+    }
+  }
+  // A multi-reference writes rows of its junction, whose label field must not be required.
+  if (junctions.length) {
+    const labelIds = [...new Set(junctions.map((j) => `${j}.${entities.get(j)?.label_column || "label"}`))];
+    const labels = await readFieldRefs(labelIds);
+    if (!labels) problems.push("the label fields of the junctions could not be read from the host, so the multi-references were not checked; check the connection and run it again.");
+    else {
+      const owners = [...new Set(created.filter((f) => f.format === "multi-reference").map((f) => String(f.table_name)))];
+      const bases = await readBases(owners);
+      if (!bases) problems.push("the families of the multi-references' entities could not be read from the host, so they were not checked; check the connection and run it again.");
+      problems.push(...multiReferenceProblems(created, entities, labels, bases ?? []));
+    }
+  }
+  // A reference filtered by a field the payload does not create: the field on the host must be a boolean or filter field.
+  const filterIds = [...new Set(created.filter((f) => (f.format === "reference" || f.format === "parent") && splitReferenceTable(f.reference_table).field)
+    .map((f) => { const { table, field } = splitReferenceTable(f.reference_table); return `${table}.${field}`; })
+    .filter((id) => !created.some((x) => `${x.table_name}.${x.field_name}` === id)))];
+  if (filterIds.length) {
+    const named = await readFieldRefs(filterIds);
+    if (!named) problems.push("the fields the reference filters name could not be read from the host, so they were not checked; check the connection and run it again.");
+    else for (const n of named) if (n.format && !["boolean", "filter"].includes(n.format)) problems.push(`${n.table_name}.${n.field_name}: a reference filter names it, but it is a ${n.format} field; a filter names a boolean or filter field (91101) (multi-reference-and-filters.md, "Reference filters")`);
+  }
+  // An update_field that changes a format or a reference_table is checked against the field as the host has it.
+  if (tool === "update_field") {
+    const changing = fields.filter((f) => typeof f.format === "string" || f.reference_table !== undefined).map((f) => `${f.table_name}.${f.field_name}`);
+    const was = changing.length ? await readFieldRefs(changing) : [];
+    if (!was) problems.push("the fields could not be read from the host, so their format and reference_table changes were not checked; check the connection and run it again.");
+    else problems.push(...changeProblems(fields, was));
+  }
+  // attachables_set names attachable entities of the host, on an entity whose class takes them.
+  const attaching = entityList.filter((e) => Array.isArray(e.attachables_set) && e.attachables_set.length);
+  if (attaching.length || entityList.some((e) => e.attachable === true)) {
+    const names = [...new Set([...attaching.flatMap((e) => e.attachables_set.filter((x: unknown) => typeof x === "string")),
+      ...(tool === "update_entity" ? attaching.map((e) => String(e.table_name)) : [])])];
+    const hostRows = names.length ? await readEntities(names) : [];
+    if (!hostRows) problems.push("the attachable entities could not be read from the host, so attachables_set was not checked; check the connection and run it again.");
+    else problems.push(...attachProblems(entityList, hostRows));
+  }
+  // A computed_fields rule never writes a file field: the named fields are read from the host.
+  const ruleIds = [...new Set(entityList.flatMap((e) => (Array.isArray(e.computed_fields) ? e.computed_fields : []).map((r: any) => `${e.table_name}.${r?.name}`)))];
+  if (tool === "update_entity" && ruleIds.length) {
+    const ruled = await readFieldRefs(ruleIds);
+    if (!ruled) problems.push("the fields the computed_fields rules write could not be read from the host, so they were not checked; check the connection and run it again.");
+    else problems.push(...fileRuleProblems(entityList, ruled));
+  }
   problems.push(...nameProblems(tool === "create_entity" ? entityItems(tool, payload) : [], created, entities));
   if (created.length) {
     const existing = await readFields(created.map((f) => `${f.table_name}.${f.field_name}`));

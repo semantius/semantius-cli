@@ -2,6 +2,15 @@
 
 A webhook receiver lets an external system (a SaaS integration, a nightly job) push records into one table, one signed HTTP request per record. Each delivery is recorded in the webhook receiver logs.
 
+## Contents
+
+- [Step 1: Identify Target Entity and Writable Fields](#step-1-identify-target-entity-and-writable-fields)
+- [Step 2: Find or Create the Webhook Receiver](#step-2-find-or-create-the-webhook-receiver)
+- [Step 3: Get the Endpoint](#step-3-get-the-endpoint)
+- [Signing Scheme (Standard Webhooks)](#signing-scheme-standard-webhooks)
+- [How the receiver writes](#how-the-receiver-writes)
+- [Monitoring Deliveries](#monitoring-deliveries)
+
 To import a file, use the `semantius-importer` skill; this is not a webhook task.
 
 ---
@@ -13,13 +22,15 @@ semantius call crud read_entity '{"filters": "table_name=eq.<table_name>"}'
 semantius call crud read_field '{"filters": "table_name=eq.<table_name>"}'
 ```
 
-Note which fields have `input_type: "readonly"` or `input_type: "disabled"`. The receiver drops a payload value for a `readonly` field before it writes. It does not drop a `disabled` field. Note also the fields with `ctype` `computed`, `computed_label` or `rollup`: the platform overwrites their value on every write, whatever their `input_type`, so a payload value for one has no lasting effect. Leave all of them out of the payload.
+Note which fields have `input_type: "readonly"` or `input_type: "disabled"`. The receiver drops a payload value for a `readonly` field before it writes, and one for `created_by` or `updated_by`, so a delivered record names no user in them. It does not drop any other `disabled` field: a `created_at` the payload sends is kept on insert. Note also the fields with `ctype` `computed`, `computed_label` or `rollup`: the platform overwrites their value on every write, whatever their `input_type`, so a payload value for one has no lasting effect. Leave all of them out of the payload.
 
 The receiver writes only the keys that match a field of the table; other keys are ignored, and a payload with no matching key is refused (`400`, "No matching fields found").
 
 The composed-label columns — the entity's own `_label` and any FK companion `<fk>_label` (e.g. `customer_id_label`) — are likewise **never payload fields**. They are platform-owned, read-time projections, not real columns, and don't appear in `read_field` at all.
 
-**Fields that default to the signed-in user.** A delivery is written with no signed-in user, so a `reference` or `parent` field to `users` whose `default_value` is `CURRENT_USER` or `$user_id`, such as the field that records who opened a record, stays empty unless the payload sends it, and a required or `parent` one refuses the delivery (`data-modeling.md` → "Computed defaults"). Send the `users` id in the payload when the records should name someone.
+**Fields that default to the signed-in user.** A delivery is written with no signed-in user, so a `reference` or `parent` field to `users` whose `default_value` is `CURRENT_USER` or `$user_id`, such as the field that records who opened a record, stays empty unless the payload sends it, and a required or `parent` one refuses the delivery (`fields.md` → "Computed defaults"). Send the `users` id in the payload when the records should name someone.
+
+**Filter, multi-reference and file fields.** A delivery does not write a filter or multi-reference field: neither has a column. A file field takes `{"content": "<base64 bytes>", "file_name": "…", "content_type": "…"}`; any other value fails the delivery (`90294`, in the receiver log). A `typenumber` key the payload sends carries the entity's prefix and digits (`90237`, `90287`).
 
 **Enum fields.** An enum field accepts only the values of its `enum_values`. When the producing system sends labels instead (e.g. "On hold" for `on_hold`), the payload must carry the `value` of the matching `{"value", "label"}` entry (an entry may also carry a `description`, `color` and `icon`; ignore them).
 
@@ -28,7 +39,7 @@ The composed-label columns — the entity's own `_label` and any FK companion `<
 | `id_type` | Payload carries `id`? |
 |---|---|
 | `bigint`, `text` | Yes: the producing system supplies the key on every record |
-| `auto_increment`, `uuid`, `typeid`, `is_a` | No: the database generates it. A payload that does carry the key is used as the record's key and written, so omit it unless the delivery is meant to address an existing record |
+| `auto_increment`, `uuid`, `typeid`, `typenumber`, `is_a` | No: the database generates it. A payload that does carry the key is used as the record's key and written, so omit it unless the delivery is meant to address an existing record |
 | `has_a` | Only when the record attaches to an existing base record (its id); without it, each record creates a base record too |
 
 **Inherited fields.** For an `is_a` / `has_a` entity the fields include the ones it inherits from its base (`get_schema` marks them `inherited_from`), and the payload may set them like the entity's own fields. See `entity-families.md`.

@@ -3264,6 +3264,72 @@ describe('import: entities based on another (is_a, has_a)', () => {
     }
     expect(text).toMatch(/the check found 4 problems/);
   });
+
+  test('the check names the empty value a record writes wrong, and never takes a column out', async () => {
+    const target = emptyTarget();
+    seedFamily(target);
+    target.insert('fields', [
+      {
+        table_name: 'business_partners',
+        field_name: 'external_ref',
+        title: 'Reference',
+        format: 'uuid',
+        input_type: 'required',
+      },
+      {
+        table_name: 'business_partners',
+        field_name: 'notes',
+        title: 'Notes',
+        format: 'markdown',
+      },
+      {
+        table_name: 'business_partners',
+        field_name: 'notice_period',
+        title: 'Notice period',
+        format: 'duration',
+      },
+    ]);
+    const text = await callError(target, 'import_entities', {
+      path: await handWritten('empty.json', {
+        business_partners: [
+          {
+            id: 'bp_sr1',
+            partner_name: 'Acme',
+            city: '',
+            external_ref: 'a3bb189e-8bf9-3888-9912-ace4e6543002',
+            notes: 'Key account',
+            notice_period: '30 days',
+          },
+          { id: 'bp_sr3', partner_name: 'Initech', external_ref: '' },
+          {
+            id: 'bp_sr4',
+            partner_name: 'Hooli',
+            city: '',
+            external_ref: 'b3bb189e-8bf9-3888-9912-ace4e6543002',
+            notes: '',
+            notice_period: '14 days',
+            region: 'West',
+          },
+        ],
+        persons: [
+          { id: 'per_sr2', partner_name: 'Ada', city: '', birth_date: '' },
+        ],
+        customers: [{ id: 'bp_sr1', tier: null }],
+      }),
+      check: true,
+    });
+    for (const line of [
+      'persons.birth_date: "" is not a date such as 2026-09-15; an empty date field is null (1 record: per_sr2)',
+      `customers.tier: is null; only a reference, date, time, date-time or uuid field takes null; an empty enum field is "" (1 record: bp_sr1)`,
+      `business_partners.city: is missing from the record; every record carries the same columns: write its value on the records that leave it out ("" where the record's state leaves it empty), never take the column out of the other records (1 record: bp_sr3)`,
+      'business_partners.external_ref: "" is not a uuid (1 record: bp_sr3)',
+      `business_partners.notes: is missing from the record; every record carries the same columns: write its value on the records that leave it out ("" where the record's state leaves it empty), never take the column out of the other records (1 record: bp_sr3)`,
+      'business_partners.notice_period: is missing from the record; every record carries the same columns: write its value on the records that leave it out, never take the column out of the other records (1 record: bp_sr3)',
+      'business_partners.region: business_partners has no such column: take it out of the records that carry it (1 record: bp_sr4)',
+    ]) {
+      expect(text).toContain(line);
+    }
+  });
 });
 
 describe('call timeout', () => {

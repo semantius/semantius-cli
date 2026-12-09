@@ -27,9 +27,13 @@
 const BUILT_IN_TABLES = new Set([
   "users", "roles", "permissions", "permission_hierarchy", "user_roles", "role_permissions",
   "webhook_receivers", "webhook_receiver_logs", "modules", "entities", "fields", "queues",
-  "queue_table_events", "dashboards",
+  "queue_table_events", "dashboards", "tasks", "files", "comments", "entity_attachables",
 ]);
-const AUTOMATIC_FIELDS = new Set(["id", "created_at", "updated_at", "label"]);
+const AUTOMATIC_FIELDS = new Set(["id", "created_at", "updated_at", "created_by", "updated_by", "label"]);
+/** A product's own record-audit fields, which are the automatic audit fields of every table. */
+const VENDOR_AUDIT_FIELDS: Record<string, string> = {
+  CreatedById: "created_by", LastModifiedById: "updated_by", CreatedDate: "created_at", LastModifiedDate: "updated_at",
+};
 
 const IRREGULAR: Record<string, string> = {
   person: "people", man: "men", woman: "women", child: "children", foot: "feet", tooth: "teeth",
@@ -88,6 +92,8 @@ export function convert(kind: Kind, source: string): Result {
   const label = (ws: string[]) => ws.join(" ");
 
   if (kind === "field") {
+    const audit = VENDOR_AUDIT_FIELDS[name];
+    if (audit) return { kind, source, skip: `${audit} is automatic on every table` };
     const field = keep ? name : parts.join("_").toLowerCase();
     if (AUTOMATIC_FIELDS.has(field)) return { kind, source, skip: `${field} is automatic on every table` };
     if (field.startsWith("_") || field.endsWith("_id_label")) return { kind, source, reserved: `${field} is reserved by the platform; pick another name` };

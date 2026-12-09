@@ -1,0 +1,21 @@
+order_number,order_date,customer,ship_to,status,items,total_usd
+SO-58195,2026-10-05,"Kestrel Analytics, Inc.","Portland, OR",delivered,10,1265.31
+SO-58196,2026-10-06,Pinecrest Hotel,"Bend, OR",delivered,5,152.45
+SO-58197,2026-10-08,"Maple & Finch Bakery","Eugene, OR",delivered,4,436.55
+SO-58198,2026-10-10,Bluebird Dental Group,"Seattle, WA",shipped,3,171.88
+SO-58199,2026-10-12,Lumen Design Studio,"Denver, CO",shipped,12,703.91
+SO-58200,2026-10-14,Cedar Lane Clinic,"Spokane, WA",processing,9,1072.44
+SO-58201,2026-10-16,Harbor Point Realty,"Tacoma, WA",delivered,14,1123.90
+SO-58202,2026-10-18,Riverside Animal Hospital,"Vancouver, WA",returned,5,361.92
+SO-58203,2026-10-20,Ironwood Builders,"Salt Lake City, UT",delivered,7,616.49
+SO-58204,2026-10-22,Summit Ridge School District,"Boise, ID",canceled,4,461.94
+SO-58205,2026-10-24,"Kestrel Analytics, Inc.","Portland, OR",delivered,2,223.33
+SO-58206,2026-10-25,Pinecrest Hotel,"Bend, OR",delivered,1,55.87
+SO-58207,2026-10-27,"Maple & Finch Bakery","Eugene, OR",delivered,7,580.40
+SO-58208,2026-10-29,Bluebird Dental Group,"Seattle, WA",shipped,9,868.51
+SO-58209,2026-10-31,Lumen Design Studio,"Denver, CO",shipped,11,688.14
+SO-58210,2026-11-02,Cedar Lane Clinic,"Spokane, WA",processing,12,270.78
+SO-58211,2026-11-04,Harbor Point Realty,"Tacoma, WA",delivered,1,66.89
+SO-58212,2026-11-06,Riverside Animal Hospital,"Vancouver, WA",shipped,13,365.76
+SO-58213,2026-11-08,Ironwood Builders,"Salt Lake City, UT",shipped,11,1038.83
+SO-58214,2026-11-10,Summit Ridge School District,"Boise, ID",processing,12,754.09

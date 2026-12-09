@@ -143,11 +143,14 @@ function rowFor(c: ColumnSpec): Record<string, unknown> {
   if (typeof c.precision === "number" && c.format === "number") data.precision = c.precision;
   if (c.enum_values) data.enum_values = c.enum_values;   // values and {value, label, …} objects, verbatim
   if (c.reference_table) {
+    // As the mapping has it: a live field's value may carry a pick-list filter after a colon (users:is_active).
     data.reference_table = c.reference_table;
     data.reference_delete_mode = c.reference_delete_mode ?? "restrict";
   }
   if (c.unique_value) data.unique_value = true;
-  if (c.searchable) data.searchable = true;
+  // Sent every time: when it is left out the platform makes text and multiline searchable, which on a table with
+  // records rewrites the table to build its search index.
+  data.searchable = c.searchable === true;
   if (c.default_value !== undefined) data.default_value = c.default_value;
   return data;
 }

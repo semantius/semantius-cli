@@ -85,7 +85,7 @@ Verified once on the artifact, after the review loop approves it (`render-plan.t
 
 - [ ] `render-plan.ts` prints `open questions: 0`: every entry in `questions` has an `answer`.
 - [ ] Every column has a `disposition`: `create` / `exists` / `label` / `skip` — and skipped columns carry a `reason`.
-- [ ] Exactly one column has `disposition: "label"` for a new entity (the auto-created label column: imported, never `create_field`), and no `field_name` targets an auto-generated column (`created_at`, `updated_at`, `label`) or the entity's primary key.
+- [ ] Exactly one column has `disposition: "label"` for a new entity (the auto-created label column: imported, never `create_field`), and no `field_name` targets an auto-generated column (`created_at`, `updated_at`, `created_by`, `updated_by`, `label`) or the entity's primary key.
 - [ ] Every `create` column carries `title` and `format`, and no `field_order` unless the user asked for that column's position (the platform appends new fields in column order; a hand-picked value can tie with the label field at 20); `precision` on `number` columns; `enum_values` on confirmed enums; `input_type` per the review; `unique_value: true` on the column named by `natural_key` (the user's "mark unique" answer).
 - [ ] Every `boolean` column carries its `bool_pair` from the introspection.
 - [ ] Every `rating` column carries `empty_value: 0`.

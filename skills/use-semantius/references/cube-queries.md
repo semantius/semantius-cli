@@ -2,6 +2,17 @@
 
 The `cube` server implements a **CubeJS-compatible API** over your Semantius data model. If you know CubeJS, the query DSL is the same. Use it whenever PostgREST alone is insufficient:
 
+## Contents
+
+- [Mandatory Workflow](#mandatory-workflow)
+- [Field Naming Rules](#field-naming-rules)
+- [The #1 Mistake: Totals vs Time Series](#the-1-mistake-totals-vs-time-series)
+- [Query Structure](#query-structure)
+- [Cross-Cube Joins](#cross-cube-joins)
+- [Analysis Modes](#analysis-modes)
+- [Chart Types](#chart-types)
+- [Raw / Ungrouped Queries](#raw--ungrouped-queries)
+
 | Use cube when... | Example |
 |-----------------|---------|
 | Query spans multiple tables | Revenue by customer region (orders JOIN customers) |

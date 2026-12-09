@@ -36,7 +36,7 @@ Users never see `is_a`, `has_a`, `id_refentity`, `_ext`, "subtype", "inheritance
 
 ## Choose the right tool
 
-When a user says *"Emails and tasks are both activities"*, *"Customers and suppliers are business partners"*, or *"A person can also be a customer"*.
+When a user says *"Emails and calls are both activities"*, *"Customers and suppliers are business partners"*, or *"A person can also be a customer"*.
 
 Inheritance is not a way to reuse fields:
 
@@ -50,9 +50,10 @@ Inheritance is not a way to reuse fields:
 
 Kinds that differ by only a few fields stay one entity with a type enum even when the kind is fixed at creation.
 
-- **`is_a`, a subtype.** `activities` > `emails` > `classified_emails`, and `tasks` is_a `activities`; `persons` and `organizations` is_a `business_partners`. Every record is exactly one type, fixed when it is created: an email has an `email_…` id, and `activities` lists it with every other activity. The base must be a managed `typeid` or `is_a` entity (`90240`). The subtype needs its own `id_prefix`, its singular like any other (`data-modeling.md` → "Choosing the key type"). Chains may go several levels deep.
-- **`has_a`, an optional extension.** `customers` and `suppliers` has_a `business_partners`: a partner has at most one customer record and at most one supplier record, and both use the partner's `business_partner_…` key. The base must be a managed `typeid` entity (`90240`). One level only: nothing can be based on a `has_a` entity.
-- **A platform built-in is never a base.** Reference `users` with a `reference` field instead.
+- **`is_a`, a subtype.** `activities` > `emails` > `classified_emails`, and `calls` is_a `activities`; `persons` and `organizations` is_a `business_partners`. Every record is exactly one type, fixed when it is created: an email has an `email_…` id, and `activities` lists it with every other activity. The base must be a managed `typeid`, `typenumber` or `is_a` entity (`90240`). The subtype needs its own `type_prefix`, by its root's rule: its singular under a Typed Id root, 2 to 5 uppercase letters under a Typed Number root (`90288`; `data-modeling.md` → "Choosing the key type"). Chains may go several levels deep.
+- **`has_a`, an optional extension.** `customers` and `suppliers` has_a `business_partners`: a partner has at most one customer record and at most one supplier record, and both use the partner's `business_partner_…` key. The base must be a managed `typeid` or `typenumber` entity (`90240`). One level only: nothing can be based on a `has_a` entity.
+- **A platform built-in is never a base,** except the platform's `tasks`, `files` and `comments`, which a module extends with an `is_a` subtype when it needs fields of its own (`attachments-and-files.md` → "The platform's tasks, files and comments"). Reference `users` with a `reference` field instead.
+- **Attachments are switched on at the base** (`attachables_set`), and admit the records of its subtypes; a `has_a` extension takes none of its own (`91011`), and an `is_a` subtype takes its own only when its kind alone needs them. A multi-reference goes on no entity of a family (`91104`).
 
 Choosing either type is high-risk: `id_type`, `id_refentity` and an `is_a` prefix are fixed at creation, and a record's type never changes. Confirm with the user before creating.
 
@@ -60,9 +61,9 @@ Choosing either type is high-risk: `id_type`, `id_refentity` and an `is_a` prefi
 
 ## Creating a family
 
-1. **Create the base** as a `typeid` entity (or use an existing managed `typeid` / `is_a` one), with its fields.
+1. **Create the base** as a `typeid` entity, or a `typenumber` one when people quote its records by number (or use an existing managed `typeid`, `typenumber` or `is_a` one), with its fields.
 2. **Create each based entity** with `create_entity`:
-   - `id_type: "is_a"` plus its own `id_prefix`, or `id_type: "has_a"` (no prefix);
+   - `id_type: "is_a"` plus its own `type_prefix`, or `id_type: "has_a"` (no prefix);
    - `id_refentity: "<base table_name>"`;
    - its own `entity_type`, `view_permission` and `edit_permission`: the class and the write tier belong to each entity, never to the family, and the key type says nothing about them (`data-modeling.md` → "Classifying an entity"; a family base is never `catalog`);
    - **no** `label_column` or `label_parent`: they come from the base (overwritten on create, refused on update with `90242`);
@@ -71,21 +72,21 @@ Choosing either type is high-risk: `id_type`, `id_refentity` and an `is_a` prefi
    The entity's storage table is `<table_name>_ext`, so that name must be free too (`90250`).
 3. **Order: one `create_entity` call per level, bases first.** Plain entities and the family roots go in the first call; entities based on them in the next; and so on. Entities of the same level share one call. A based entity named before its base fails (`23503` on `entities_id_refentity_fkey`).
 4. **Only then the fields**, each entity's own fields in one `create_field` call, after every level exists. FK targets never change the levels.
-   - A field name may not repeat one of the base's or of an entity based on this one (`90243`); siblings (emails and tasks) may share names.
+   - A field name may not repeat one of the base's or of an entity based on this one (`90243`); siblings (emails and calls) may share names.
    - An inherited field belongs to its owner and is changed through the owner.
 5. **On an `is_a` entity, set `reference_delete_mode` explicitly on every `reference` and `parent` field**: `restrict`, or `clear` on a `reference`, never `cascade` (`90249`).
 
-The platform creates only `id`, `created_at` and `updated_at` for a based entity. Its label field, and every other field of its base, are the base's.
+The platform creates only `id` and the four audit fields (`created_at`, `updated_at`, `created_by`, `updated_by`) for a based entity. Its label field, and every other field of its base, are the base's.
 
 Level 0, the plain entities and the family roots, one call. `.tmp_deploy/entities-level-0.json`:
 
 ```json
 {"data": [
   {"table_name": "business_partners", "singular_label": "Business Partner", "plural_label": "Business Partners",
-   "label_column": "partner_name", "id_type": "typeid", "id_prefix": "business_partner",
+   "label_column": "partner_name", "id_type": "typeid", "type_prefix": "business_partner",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"},
   {"table_name": "activities", "singular_label": "Activity", "plural_label": "Activities",
-   "label_column": "subject", "id_type": "typeid", "id_prefix": "activity",
+   "label_column": "subject", "id_type": "typeid", "type_prefix": "activity",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"}
 ]}
 ```
@@ -102,7 +103,7 @@ Level 1, entities based on level 0, one call; no `label_column`, `label_parent` 
    "id_type": "has_a", "id_refentity": "business_partners",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"},
   {"table_name": "emails", "singular_label": "Email", "plural_label": "Emails",
-   "id_type": "is_a", "id_prefix": "email", "id_refentity": "activities",
+   "id_type": "is_a", "type_prefix": "email", "id_refentity": "activities",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"}
 ]}
 ```
@@ -120,7 +121,7 @@ Never send `id_refentity` on `update_entity` (`90241`). The one change it takes 
 ## Reading
 
 - **Each entity is read at its own `table_name`**, which shows the whole record: the base's fields and its own.
-- **A base read lists its subtypes' records too.** `GET /activities` returns every email and task as well, with the activity fields. Count and filter with that in mind.
+- **A base read lists its subtypes' records too.** `GET /activities` returns every email and call as well, with the activity fields. Count and filter with that in mind.
 - **Inherited fields are not in `read_field` under the based entity.** A field belongs to the entity that owns it. To list every field of a based entity, walk up the chain, then read all levels at once:
 
   ```bash
@@ -133,6 +134,7 @@ Never send `id_refentity` on `update_entity` (`90241`). The one change it takes 
   `read_entity` and `read_field` show a based entity's rows only to a user who sees every level: the view or edit permission of each level, or `admin`.
 - **Permissions span every level.** A reader needs the view permission of every level; a writer needs the edit permission of every level it writes, and an update or delete also the view permission of each level without a `select_rule`. A record the caller cannot write whole is skipped, never half-written. A role that writes a based entity must also be granted edit on its base, including a cross-module grant when the base lives in another module.
 - **Search spans every level.** `search_vector` covers the searchable fields of the base as well as the entity's own. That search cannot use an index, so on large tables add a narrowing filter.
+- **The audit fields describe the whole record.** `created_at` and `created_by` are those of the entity's own level; `updated_at` is the latest change at any level, and `updated_by` the user who made it. `updated_by` cannot be embedded on a based entity: select `updated_by_label` (`crud-tools.md` § "Composed labels").
 
 ---
 
@@ -140,6 +142,7 @@ Never send `id_refentity` on `update_entity` (`90241`). The one change it takes 
 
 - **Writes through any level reach the record's own type.** `PATCH /activities?id=eq.<email id>` runs the emails rules too. `DELETE /activities?id=eq.<email id>` deletes the email completely, running the delete rules of every level (any of them may refuse). An update writes the level that changed and the levels below it.
 - **Insert an `is_a` record once, at its own table**, with the base's fields in the same payload. Never insert a base row and then a subtype row: that creates two records, and a record's type cannot change afterward. A direct insert into the base with a subtype's prefix fails (`90237`).
+  - A subtype of the platform's `tasks`, `files` or `comments` takes `attached_to` in that payload too: the record it belongs to, which decides who sees and changes it (`attachments-and-files.md` → "Records").
 - **Create a `has_a` record:**
   - without an `id`, it creates the base record too (send the base's fields with it);
   - with the `id` of an existing base record, it **attaches** to it. Only the extension's fields are written. A base value that differs from the stored one is refused (`90246`), so send only the extension's own fields plus the id, and change base values through the base.
@@ -165,7 +168,7 @@ Never send `id_refentity` on `update_entity` (`90241`). The one change it takes 
 | Changing `id_type`, `id_refentity`, or an `is_a` prefix | `90233`, `90241`, `90245` | rebuild the entity |
 | A field, rename, root prefix change, rule change or entity delete while a view, function or policy built by hand sits on the family's view | `90256` (the hint names the objects) | drop them, make the change, create them again |
 
-A family entity's `table_name` has at most 39 bytes, and its field names must fit with `<table_name>_ext` (`data-modeling.md` → "Entity Naming Rules", "Reserved field names").
+A family entity's `table_name` has at most 39 bytes, and its field names must fit with `<table_name>_ext` (`data-modeling.md` → "Entity Naming Rules", `fields.md` → "Reserved field names").
 
 ---
 
@@ -192,12 +195,13 @@ semantius call crud read_entity '{"filters": "id_refentity=eq.<table_name>", "se
 | `90233` | `id_type` is set on create and cannot change | Rebuild the entity |
 | `90236` | A record key cannot change | Don't send a different `id` on update |
 | `90237` | The id lacks the required prefix (a subtype id inserted into the base, a `has_a` create with an id lacking the base's prefix) | Insert at the record's own table; use the base's prefix |
-| `90240` | Wrong base: `is_a` needs a managed `typeid` / `is_a` base, `has_a` a managed `typeid` base, and nothing is based on itself | Pick or create a valid base |
+| `90240` | Wrong base: `is_a` needs a managed `typeid`, `typenumber` or `is_a` base, `has_a` a managed `typeid` or `typenumber` base, and nothing is based on itself | Pick or create a valid base |
 | `90241` | `id_refentity` is set on create only | Never send it on update |
 | `90242` | `label_column` / `label_parent` come from the base | Leave them out |
 | `90243` | A field name repeats one of the base's or of an entity based on this one | Rename the field, or keep it on its owner |
 | `90244` | Direct write to `<table_name>_ext` | Write through the entity |
 | `90245` | An `is_a` prefix is fixed at creation | Rebuild the entity |
+| `90288` | An `is_a` prefix not of its root's kind (lowercase under a Typed Id root, letters and digits under a Typed Number root) | Take the root's kind of prefix (`data-modeling.md` → "Choosing the key type") |
 | `90246` | Attaching a `has_a` record with a base value that differs from the stored one | Send only the extension's fields; change the base through the base |
 | `90247` | The entity (or its module) still has records | Delete the records through the entity first |
 | `90248` | Entities are still based on this one | Delete the dependents first |

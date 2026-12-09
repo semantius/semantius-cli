@@ -2,6 +2,14 @@
 
 The `crud` server covers two distinct purposes. Understanding which you need determines which tools to use:
 
+## Contents
+
+- [Quick reference](#quick-reference): required fields, keys, order, naming rules, [Error to action](#error-to-action), [Wrong and right](#wrong-and-right)
+- [Utility Tools](#utility-tools): `getCurrentUser`, `postgrestRequest`, [Columns a read adds, and the RPCs](#columns-a-read-adds-and-the-rpcs), `sqlToRest`, `refresh_schema_cache`, `sendEmail`, API keys
+- [PostgREST Filter Operators](#postgrest-filter-operators), [Common Read Parameters](#common-read-parameters-all-read_-typed-tools)
+- [Bulk operations](#bulk-operations-all-typed-create_--update_--delete_-tools)
+- [Composed labels](#composed-labels-_label-and-fk_label-read-only-select-by-name), [Reading the audit logs](#reading-the-audit-logs), [Tool parameters](#tool-parameters)
+
 ## Layer 1: Schema Management Tools (typed tools)
 
 The typed tools (`create_entity`, `read_field`, `update_role`, etc.) manage Semantius's **semantic data model**, the schema definitions stored in Semantius's own system tables (`entities`, `fields`, `modules`, `permissions`, `roles`, `users`, `webhook_receivers`, etc.). Every `create_*` accepts `data` as one object **or a non-empty array of objects**, and every `update_*` / `delete_*` accepts its key (`id`, or `table_name` for entities) as one value **or an array** — see "Bulk operations" below.
@@ -33,13 +41,13 @@ A new module, with its permissions and roles, is created by `references/module-r
 | Tool | Required | Also pass |
 |------|----------|-----------|
 | `create_module` | `module_name` | `module_slug` |
-| `create_permission` | `permission_name`, `module_id` | `description` |
-| `create_role` | `role_name` | `slug`, `module_id` |
-| `create_entity` | `table_name`, `module_id` | `singular_label` (pass it), `entity_type`, `view_permission`, `edit_permission`; `label_column_label` only when the label field's default title does not fit |
-| `create_field` | `table_name`, `field_name`, `title` | `format`; `reference_table` for a `reference` / `parent` field; `rollup` for an aggregate over a child entity |
+| `create_permission` | `permission_name`, `module_id` | `description`; `included_permissions_set` names the narrower permissions it includes, in the same call |
+| `create_role` | `role_name` | `slug`, `module_id`; `permission_names_set` grants permissions in the same call (needs `admin`) |
+| `create_entity` | `table_name`, `module_id` | `singular_label` (pass it), `entity_type`, `view_permission`, `edit_permission`; `id_type` and `type_prefix` when the key is not `auto_increment` (`data-modeling.md` → "Choosing the key type"); `attachables_set` for the platform's tasks, files and comments; `label_column_label` only when the label field's default title does not fit |
+| `create_field` | `table_name`, `field_name` | `title`, `format`; `reference_table` for a `reference`, `parent` or `multi-reference` field; `filter` for a `filter` field; `rollup` for an aggregate over a child entity |
 | `create_permission_hierarchy` | `including_permission_name`, `included_permission_name` | |
 | `create_role_permission` | `role_id`, `permission_name` | |
-| `create_user` | `external_id` for a human user, which only a holder of `admin` may set (`90107`; an agent gets one) | `email` (optional) |
+| `create_user` | `external_id` | `email`; `roles_set`, the role ids, which always include role 1. Only a holder of admin sets external_id (90107); an agent gets one |
 | `create_user_role` | `user_id`, `role_id` | |
 | `create_webhook_receiver` | `label` | `table_name`, `auth_type` `hmac`, `secret` |
 | `create_webhook_receiver_log` | `webhook_receiver_id` | |
@@ -67,22 +75,23 @@ The order is "Mandatory Creation Order" in `data-modeling.md`; follow it as writ
 | `module_slug` | `^[a-z0-9][a-z0-9_-]*$`; hyphens allowed |
 | `permission_name` | `<module_slug>:<action>` by convention; the platform accepts one or more segments `[a-z0-9][a-z0-9_-]*` joined by `:` (so `admin` is valid); no spaces, commas or dots |
 | role `slug` | `^[a-z0-9_]+$`; underscores only, so turn the hyphens of a module slug into `_` |
-| `field_name` | `^[a-z_][a-z0-9_]*$`; a leading `_` is reserved for generated columns such as `_label` and refused (`90224`) |
+| `field_name` | `^[a-z_][a-z0-9_]*$`; a leading `_` is reserved for generated columns such as `_label` and refused (`90224`); an ending `_get` or `_set` is a multi-reference's read and write (`91105`); a filter field starts with `is_`, `has_` or `filter_` (`90928`) |
+| `table_name` | Plural snake_case of at most 41 bytes (22 for an attachable entity); never a leading `_`, a start in `is_`, `has_` or `filter_`, an end in `_label`, `_url`, `_get`, `_blobs`, `_links` or `_ext`, or the name of an RPC (`data-modeling.md` → "Entity Naming Rules") |
 
 ### Error to action
 
 | Error | Meaning | Do |
 |-------|---------|----|
 | `23503` | A foreign key target does not exist; on a delete before PostgreSQL 18, a `restrict` foreign key refuses it; on every version, a delete of a permission that a module's `view_permission` names is refused at commit (`modules_view_permission_fkey`, a deferred key). The constraint is named in the message | Create it first: base before based entity, permission or role before module wiring. For a refused delete, as `23001` |
-| `23001` | Delete refused by a `restrict` foreign key (PostgreSQL 18): a role a module names as a default role (`modules_default_*_role_id_fkey`), an entity or a role RACI events name (`raci_events_entity_fkey`, `raci_events_target_role_id_fkey`), a record that a relationship field with delete mode `restrict` points at | Remove or repoint what the named constraint holds first |
+| `23001` | Delete refused by a `restrict` foreign key (PostgreSQL 18): a role a module names as a default role (`modules_default_*_role_id_fkey`), an entity or a role RACI events name (`raci_events_entity_fkey`, `raci_events_target_role_id_fkey`), a record that a relationship field with delete mode `restrict` points at, a user that a record's `created_by` or `updated_by` names (`<table>_created_by_fkey`, `<table>_updated_by_fkey`) | Remove what the named constraint holds first, or change the records that point at it; a user who wrote records is disabled instead (`is_disabled`) |
 | `42501` | Refused for permission: `hint.code` names the reason (`90101` a missing permission). With no `hint.code` it is row-level security: an insert without the edit permission, or by a user who holds the edit permission and not the view permission | `rbac.md` → "Diagnosing Access Issues" |
 | `90104`, `90108` | The last enabled Administrator, or role 2's grant of `admin` and the permission `admin` itself, would be removed (`42501` with this `hint.code`) | Grant role 2 to another enabled user first; never delete or rename `admin` (`rbac.md` → "Grant Permissions to Roles") |
 | `90212` | A field's `reference_table` names no entity | Create the referenced entity first |
 | `90281` | A rollup's maintenance function would carry the name of another rollup's | Rename the child entity or its relationship field (`rollup-fields.md` → "Creating one") |
 | `90282` | A `parent` field with `reference_delete_mode: clear` | `restrict` or `cascade`, or a `reference` with `clear` |
-| `90283`, `90284` | A `CURRENT_USER` or `$user_id` default where it cannot mean the signed-in user (`90283`), or a relative day or time a default cannot hold (`90284`) | `data-modeling.md` → "Computed defaults" |
+| `90283`, `90284` | A `CURRENT_USER` or `$user_id` default where it cannot mean the signed-in user (`90283`), or a relative day or time a default cannot hold (`90284`) | `fields.md` → "Computed defaults" |
 | `90285`, `90286` | A built-in field's `reference_delete_mode` or `reference_table` changed, or a rename of an entity built-in fields reference (`users`, `roles`, `permissions`, `modules`, `entities`) | Leave them as they are |
-| `90260` | Delete refused: a field of another entity references it | `read_field` with `reference_table=eq.<table>`, then delete or repoint those fields |
+| `90260` | Delete refused: a field of another entity references it | `read_field` with `or=(reference_table.eq.<table>,reference_table.like.<table>:*)`, then delete those fields |
 | `90266` | Delete refused: a rollup uses it | Remove or change the rollup field first |
 | `90247` | An `is_a` / `has_a` entity or a base still has records | Delete its records first |
 | `90248` | Entities are based on it | `read_entity` with `id_refentity=eq.<table>`, delete those first |
@@ -94,6 +103,29 @@ The order is "Mandatory Creation Order" in `data-modeling.md`; follow it as writ
 | `90275` | A rename of a field that a rule names (the hint names the rule) | Change the rule first, then rename |
 | `90909`, `90919` | A rule names an unknown operator, or a `select_rule` / validation rule is not one operation | Fix the rule (`jsonlogic.md` → "Deploy-time guarantees") |
 | `90920` | Arithmetic over text with no number, a zero divisor, or an infinite result | Guard the value in the rule |
+| `90921`–`90924`, `90900`, `90903` | A rule saved with a wrong argument count, a literal of the wrong kind, an object with several keys, a variable with no value where it is read (or an unknown `$` name), or a computed field's name or a validation message that is not text. The hint is a JSON pointer to the mistake | Fix that part of the rule (`jsonlogic.md` → "Deploy-time guarantees") |
+| `90013` | The signed-in user is disabled (as `42501`, HTTP 403) | Only an administrator can enable the user again; say so and stop |
+| `90006` | No user record yet for this sign-in | Sign in through the web app once, or call `get_userinfo` |
+| `90109` | `assigned_by` or `granted_by` sent with another user or changed: the database records them | Leave them out |
+| `90258` | A required field is missing, also on an update of a record that has had no value since the field became required | Send the value (`fields.md` → "`default_value`") |
+| `90216` | A required field without a default on an entity whose records the platform creates (`users`, `user_roles`, …) | Give it a default, or require it in the form with an `input_type_rule` |
+| `90208`, `90209`, `90292`, `23514` | A table name the platform keeps for itself (`23514` for one ending in `_links`) | Choose another name (`data-modeling.md` → "Entity Naming Rules") |
+| `91105`, `90928` | A field name ending in `_get` / `_set`, or a filter field not named `is_`, `has_` or `filter_` | Rename it |
+| `90289` | A `reference_table` re-pointed at another entity, a multi-reference's changed, or a field changed into or out of `reference` / `parent` | Delete the field and create a new one (`fields.md` → "Changing a field's format") |
+| `90237`, `90287`, `90288` | A key with another prefix than its entity's, a Typed Number written with other digits, or an `is_a` prefix not of its root's kind | Write the key with the entity's prefix and digits; take the root's kind of prefix |
+| `90270`, `90277` | `label_column` names a field with another marker; a `label_parent` field changed away from reference or parent | Leave those fields as they are |
+| `90265`, `90272` | A rollup filter compares across JSON types, or cannot evaluate a child record (a date of `infinity`) | `rollup-fields.md` → "The filter" |
+| `90925`, `90926` | A filter field's definition is refused (the message names the problem), a field a filter reads is deleted, or a read cannot evaluate a filter for a record | `multi-reference-and-filters.md` → "Filter fields" |
+| `91100`, `91101`, `91102` | A malformed `reference_table`; a reference filter that names no boolean or filter field; a delete of a field a reference filters by | `multi-reference-and-filters.md` → "Reference filters" |
+| `91103`, `91104`, `91106`, `91107`, `91108` | A multi-reference that does not resolve through its junction, one with a property it has no column for, a value the junction refuses to remove, an upsert whose values no record took, a junction with duplicate pairs | `multi-reference-and-filters.md` → "Multi-reference fields" |
+| `90290`, `90293`, `90294`, `90296`, `90299` | A file field: format changed, computed by a rule, written without its `content` or given a default, on an entity made unmanaged, or an entity renamed while it holds files | `attachments-and-files.md` → "File fields" |
+| `90295` | File not found (as `42P01`, HTTP 404): no record, one the caller cannot see, or no file | Check the record and the field |
+| `91002`, `91004`, `91011`, `91019` | An `is_a` / `has_a` entity made attachable itself, an attachable entity named longer than 22 bytes, a `has_a` entity as a target (switch them on at its base), or a record attached to an entity that has not switched that attachable entity on | `attachments-and-files.md` → "Switching attachments on" |
+| `91016`, `91018`, `91020`, `91021`, `91023`, `91025`, `91027`, `91028` | A parent deleted while records with `restrict` are attached to it; no record to attach to; attaching needs the edit permission of the target; attaching a record the caller cannot see or change to a further record; a parent changed; a client writing the row of a record's parent in `<entity>_links` | `attachments-and-files.md` → "Records" |
+| `90279` | A member of a task's role who is neither its assignee nor its creator changed more than claiming it | Claim it: set `assigned_user` to yourself |
+| `PGRST202` | No such RPC: only the functions in "Columns a read adds, and the RPCs" are served under `/rpc` | Call one of those |
+| `90297` | A `computed_fields` rule names an audit field (`created_at`, `updated_at`, `created_by`, `updated_by`) | Remove the rule: the database records those fields (`data-modeling.md` → "Auto-Generated Fields") |
+| `PGRST201` | An embedding that matches more than one relationship, such as `users(…)` without a hint | Name the foreign key column: `users!created_by(…)` ("Composed labels" below) |
 | `42703` | The column does not exist | Check the name with `read_field`; a webhook log filters on `webhook_receiver_id` |
 | `PGRST102` | A bulk array whose rows have different keys | Give every row the same keys |
 | `42P10` | Upsert on an `is_a` / `has_a` entity | Insert, then PATCH |
@@ -115,6 +147,31 @@ semantius call crud delete_module '{"id": 12}'
 {"field_name": "customer_id", "format": "text", "reference_table": "customers"}
 # RIGHT: format reference (or parent)
 {"field_name": "customer_id", "format": "reference", "reference_table": "customers"}
+
+# WRONG: a reference_table used as a table name (it may carry a filter)
+GET /users:is_active
+# RIGHT: the table is the part before the colon; the filter is a column that is true
+GET /users?is_active=eq.true&select=id,_label
+
+# WRONG: select=* and expect a multi-reference, a filter or a file URL (computed columns are never in *)
+GET /users?select=*
+# RIGHT: name them
+GET /users?select=*,roles_get,is_active_user
+
+# WRONG: write the read name of a multi-reference
+PATCH /roles?id=eq.10001  {"permission_names_get": ["crm:read"]}
+# RIGHT: write <field>_set, the read name with _get replaced by _set
+PATCH /roles?id=eq.10001  {"permission_names_set": ["crm:read"]}
+
+# WRONG: the opposite of a filter with eq.false or is.false (it can lose the index)
+GET /tickets?is_open=eq.false
+# RIGHT: a second filter with the opposite rule, checked for true
+GET /tickets?is_closed=eq.true&limit=25
+
+# WRONG: id_prefix
+{"table_name": "incidents", "id_type": "typenumber", "id_prefix": "INC"}
+# RIGHT: type_prefix
+{"table_name": "incidents", "id_type": "typenumber", "type_prefix": "INC"}
 ```
 
 ---
@@ -122,9 +179,10 @@ semantius call crud delete_module '{"id": 12}'
 ## Utility Tools
 
 ### `getCurrentUser`
-Returns the current user's profile, email, roles, effective permissions, and accessible modules. No parameters required, call with `'{}'`. The three base values below are added only when the call succeeds, and `api_baseurl` and `ui_baseurl` can be `null` when the host or the org cannot be determined.
+Returns the current user's profile, email, roles, effective permissions, and accessible modules. No parameters required, call with `'{}'`. The base values below are added only when the call succeeds, and `api_baseurl` and `ui_baseurl` can be `null` when the host or the org cannot be determined. A disabled user gets `90013` instead.
 
-It also returns three base values for building endpoints and links — always derive these from `getCurrentUser`, never hardcode the org host:
+It also returns base values for building endpoints and links — always derive these from `getCurrentUser`, never hardcode the org host:
+- **`files_baseurl`** — the base a download path is put after (`null` when the host cannot be determined): `{files_baseurl}` + the relative URL `get_file_url` returns (`attachments-and-files.md` → "File fields").
 - **`api_baseurl`** — base for webhook/hook endpoints (e.g. `{api_baseurl}/hook/{webhook_receiver_id}`).
 - **`semantius_org`** — the org slug (e.g. `mytest`).
 - **`ui_baseurl`** — the web UI base, `https://<org>.semantius.app`. Build links to the web user interface from it:
@@ -175,7 +233,7 @@ semantius call crud postgrestRequest '{"method":"GET","path":"/contacts?search_v
 semantius call crud postgrestRequest '{"method":"GET","path":"/orders?status=eq.pending&total=gte.100&order=created_at.desc&limit=50"}'
 ```
 
-**Records of an `is_a` / `has_a` entity** are read and written at the entity's own path, which carries the whole record (the base's fields and its own). A read of the base also lists its subtypes' records. Enum fields hold the value, never the label. Never upsert these entities: `on_conflict`, `resolution=merge-duplicates` and `PUT` fail with `42P10`, so insert, then `PATCH`. See `data-modeling.md` → "Enum values and labels" and `entity-families.md` → "Writing".
+**Records of an `is_a` / `has_a` entity** are read and written at the entity's own path, which carries the whole record (the base's fields and its own). A read of the base also lists its subtypes' records. Enum fields hold the value, never the label. Never upsert these entities: `on_conflict`, `resolution=merge-duplicates` and `PUT` fail with `42P10`, so insert, then `PATCH`. See `fields.md` → "Enum values and labels" and `entity-families.md` → "Writing".
 
 **Schema management examples (Semantius system tables):**
 ```bash
@@ -281,6 +339,38 @@ semantius call crud sendEmail '{"to":["a@x.com","b@x.com"],"cc":"manager@x.com",
 
 ---
 
+## Columns a read adds, and the RPCs
+
+**Computed columns are never in `select=*`; name each one.** A read computes them from the record, so none is written:
+
+| Column | What it holds |
+|---|---|
+| `_label`, `<fk>_label` | The composed label of the record, and of the record a relationship field names ("Composed labels" below) |
+| `attached_to_label` | On an attachable entity's record: the label of its parent (`attachments-and-files.md`) |
+| `<field>_url` | On a file field: a signed download URL, valid 5 to 15 minutes (`attachments-and-files.md`) |
+| `<filter field>` | On a filter field (`is_overdue`): true or false for the reader; query it with `eq.true` (`multi-reference-and-filters.md`) |
+| `<field>_get` | On a multi-reference: the values, sorted, `[]` when none; written through `<field>_set` (`multi-reference-and-filters.md`) |
+
+**The RPCs** (`POST /rpc/<name>`, or `GET` with query parameters). Anything else under `/rpc` answers `PGRST202`.
+
+| RPC | Use |
+|---|---|
+| `get_schema` (`p_table_name`) | An entity's JSON schema, its references and attachables included (`data-modeling.md` → "Runtime schema introspection") |
+| `get_record_by_id` (`p_entity_name`, `p_id`) | One record by its key, written as text |
+| `get_userinfo` | The signed-in user's record, created at the first sign-in |
+| `has_permission` | Whether the caller holds a permission |
+| `fix_id_sequence` (`p_table`) | Moves a table's id sequence, or Typed Number counter, past the keys in use |
+| `evaluate_json_logic` | Evaluates a rule against data (`jsonlogic.md`) |
+| `get_file_url`, `get_file_content`, `get_file` | File downloads (`attachments-and-files.md` → "File fields") |
+| `my_tasks` | The caller's open tasks (`attachments-and-files.md`) |
+| `record_ref_canonical` (`p_ref`) | A record reference `<table>:<key>` in its canonical spelling |
+| `is_raci_actor`, `has_consultation` | RACI checks (`rbac.md`) |
+| `get_module_cubes`, `get_user_cubes` | The cubes of a module or of the user (Layer 3) |
+| `generate_api_key`, `list_api_keys`, `delete_api_key` | API keys ("Account and API key tools") |
+| `queue_read`, `queue_pop`, `queue_archive`, `queue_delete` | Queue messages |
+
+---
+
 ## PostgREST Filter Operators
 
 Used in the `path` query string for all `postgrestRequest` calls:
@@ -366,11 +456,21 @@ semantius call crud read_field '{"filters": "table_name=eq.services&field_name=i
 Every entity exposes a read-only **`_label`** — its composed, human-readable label, folded from its parent chain (the identity spine's `_label` ⧺ ` › ` ⧺ the local label). Every `reference`/`parent` FK named `X` exposes a read-only companion **`X_label`** = the referenced row's composed `_label` (e.g. `customer_id` → `customer_id_label`).
 
 - **Select them explicitly by name** — `select=id,_label,customer_id_label`. They are not authored fields (absent from the `fields` catalog; `read_field` never returns them) and are **not** included in `select=*`.
-- **Names are deterministic, so no discovery call is needed:** `_label` on the entity, and `<fk>_label` on each `reference`/`parent` FK (the FK field name + `_label`). (`get_schema` is a verbose database function, `POST /rpc/get_schema` with `p_table_name`, not a skill tool — don't use it to find these.)
+- **Names are deterministic, so no discovery call is needed:** `_label` on the entity, and `<fk>_label` on each `reference`/`parent` FK (the FK field name + `_label`). (`get_schema` is a verbose RPC, `POST /rpc/get_schema` with `p_table_name`, not a skill tool — don't use it to find these.)
 - **Read-only.** Never `create_field`, write, or import into `_label` / `<fk>_label`; the platform owns them and computes them at read time.
 - **Not inside a rule.** A read adds them, so a `computed_fields` or `validation_rules` rule that reads one gets null. A rule reads a related record's stored label column with `set_record` (`jsonlogic.md`).
 
 **Displaying a parent's label — prefer `select=X_label` over embedding.** To show a parent's name beside a child row, select the FK companion (`select=id,interview_id_label`) rather than PostgREST resource embedding (`select=id,interviews(label)`). The companion returns the parent's *composed* `_label`, respects the caller's row-level read permissions, and avoids the join.
+
+**Who created or last changed a record: `created_by_label`, `updated_by_label`.** Every entity has the audit fields `created_by` and `updated_by`, references to `users` (`data-modeling.md` → "Auto-Generated Fields"), so `select=*,created_by_label,updated_by_label` names those users without embedding.
+
+**Embedding `users` needs a hint.** `created_by` and `updated_by` give a table two foreign keys to `users`, besides any reference of its own, so `select=*,users(display_name)` fails with `PGRST201` (more than one relationship). Name the foreign key column (or the constraint) after `!`:
+
+- one: `/orders?select=*,users!created_by(display_name)`
+- both, under aliases: `/orders?select=*,creator:users!created_by(display_name),editor:users!updated_by(display_name)`
+- the other way: `/users?select=*,orders!created_by(id)`
+
+`updated_by` cannot be embedded on an `is_a` / `has_a` entity, and neither field on an entity with a cascading `reference` or `parent` field to `users`, which keeps them without foreign keys: select `updated_by_label` / `created_by_label` there.
 
 ---
 
@@ -380,6 +480,7 @@ Every entity exposes a read-only **`_label`** — its composed, human-readable l
 
 - **One record's history:** filter on `table_name` and `record_pk`, the record's key as text, and order by `id`: `/audit_record_logs?table_name=eq.orders&record_pk=eq.5&order=id.asc`. `record_id` is a UUID the log derives from the table and the key, never the record's own id, so a filter on it with the record's id finds nothing.
 - **An empty answer is not "no changes"** until two other causes are ruled out: only a holder of `admin` reads the log (anyone else gets `[]`, no error), and an entity whose `audit_log` is `false` has no rows.
+- **Who created a record and who changed it last** are on the record itself, for anyone who may read it: `select=created_by_label,created_at,updated_by_label,updated_at`. A write that changes only the audit fields (`created_at`, `updated_at`, `created_by`, `updated_by`) writes no log row.
 - **Rows keep the names of their time.** Rows written before an entity was renamed carry its old `table_name`: filter on `table_oid` to read across the rename. An `is_a` / `has_a` entity logs its own fields under `<table_name>_ext` and its base's fields under the base's table: read both, `table_name=in.(parties,organizations_ext)`.
 
 ---

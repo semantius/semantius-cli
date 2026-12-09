@@ -23,9 +23,9 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecyclesOf, openerProblems, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
-import { FIELD_FORMATS as FORMATS, fieldProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, nameProblems, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
-import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, type RelationshipRecord } from "./relationship-rules";
+import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
+import { FIELD_FORMATS as FORMATS, attachProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
+import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
 
 export type Logic = unknown;
 
@@ -45,10 +45,10 @@ function needName(signature: string, param: string, value: unknown, example: str
 }
 
 
-/** The value of a field of the record, or of `$old.<field>`, `$user_id`, `$mode`, `$now`, `$today`. */
+/** The value of a field of the record, or of `$old.<field>`, `$user_id`, `$role_ids`, `$mode`, `$now`, `$today`. */
 export function v(name: string, fallback?: unknown): Logic {
   if (typeof name !== "string" || name === "" || name.startsWith(".") || name.endsWith(".")) {
-    throw new Error(`v(${shown(name)}): a variable needs a field name, or $old.<field>, $user_id, $mode, $now or $today. A right call: v("workflow_state")`);
+    throw new Error(`v(${shown(name)}): a variable needs a field name, or $old.<field>, $user_id, $role_ids, $mode, $now or $today. A right call: v("workflow_state")`);
   }
   return fallback === undefined ? { var: name } : { var: [name, fallback] };
 }
@@ -58,6 +58,8 @@ export const old = (field: string): Logic => {
   return v(`$old.${field}`);
 };
 export const userId: Logic = { var: "$user_id" };
+/** The ids of the caller's roles, for `isIn(v("<role field>"), roleIds)`-style tests: `{"in": [<role id>, $role_ids]}`. */
+export const roleIds: Logic = { var: "$role_ids" };
 export const now: Logic = { var: "$now" };
 export const today: Logic = { var: "$today" };
 /** True when the write is an insert, an update or a delete. */
@@ -115,19 +117,24 @@ export const setRecord = (name: string, table: string, id: Logic, body: Logic): 
   return { set_record: [name, table, id, body] };
 };
 
-/** Formats whose field stays out of a validation rule's emptiness test, besides boolean (`data-modeling.md` → "Fields that apply only to some enum or boolean values"). */
-const UNTESTED_FORMATS = new Set(["duration", "binary", "json", "object", "array", "jsonlogic"]);
+/** Formats whose field stays out of a validation rule's emptiness test, besides boolean (`fields.md` → "Fields that apply only to some enum or boolean values"). */
+const UNTESTED_FORMATS = new Set([
+  "duration", "binary", "json", "object", "array", "jsonlogic", "multi-reference", "filter", "reference-polymorph",
+  "jsonlogic-select", "jsonlogic-filter", "jsonlogic-validation", "jsonlogic-computed", "jsonlogic-input-type", "jsonlogic-rollup",
+]);
 
-/** The value that counts as set for a field of `format` (`data-modeling.md` → "Fields that apply only to some enum or boolean values"). */
+/** The value that counts as set for a field of `format` (`fields.md` → "Fields that apply only to some enum or boolean values"). */
 export function isSet(field: string, format: string): Logic {
   const example = 'isSet("rejection_reason", "text"), isSet("sold_date", "date"), isSet("sale_price", "number")';
   needName("isSet(field, format)", "field", field, example);
   if (typeof format !== "string" || !FORMATS.has(format)) {
     throw new Error(`isSet(field, format): format is ${shown(format)}, not a field format; give the field's own format, because what counts as empty depends on it. A right call: ${example}`);
   }
-  if (format === "boolean") throw new Error(`isSet("${field}", "boolean"): a boolean cannot be told from empty, so it stays out of the validation rule (data-modeling.md → "Fields that apply only to some enum or boolean values")`);
-  if (UNTESTED_FORMATS.has(format)) throw new Error(`isSet("${field}", "${format}"): ${/^[aeiou]/.test(format) ? "an" : "a"} ${format} field stays out of the validation rule (data-modeling.md → "Fields that apply only to some enum or boolean values")`);
+  if (format === "boolean") throw new Error(`isSet("${field}", "boolean"): a boolean cannot be told from empty, so it stays out of the validation rule (fields.md → "Fields that apply only to some enum or boolean values")`);
+  if (UNTESTED_FORMATS.has(format)) throw new Error(`isSet("${field}", "${format}"): ${/^[aeiou]/.test(format) ? "an" : "a"} ${format} field stays out of the validation rule (fields.md → "Fields that apply only to some enum or boolean values")`);
   if (["date", "time", "date-time", "uuid", "reference"].includes(format)) return ne(v(field), null);
+  // A file field holds its metadata, with a sha256 only while a file is stored.
+  if (format === "file") return ne(v(`${field}.sha256`), null);
   if (["number", "float", "double", "integer", "int32", "int64", "rating"].includes(format)) return ne(v(field), 0);
   return ne(v(field), "");
 }
@@ -267,7 +274,7 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  *   rollup's own entity), its name checks (a table or field name the platform refuses for a leading "_" or its length)
  *   and its icons;
  * - a field its `input_type_rule` makes required in some states, with no validation rule of its entity that reads it
- *   (`data-modeling.md` → "Fields that apply only to some enum or boolean values");
+ *   (`fields.md` → "Fields that apply only to some enum or boolean values");
  * - a field its `input_type_rule` shows `readonly` while no `computed_fields` rule of its entity fills it;
  * - a `computed_fields` entry that fills neither a field of the model nor the label column;
  * - a `computed_fields` or `validation_rules` rule that reads `_label` or `<fk>_label`, which the record being written does not hold;
@@ -287,6 +294,9 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
     ...nameProblems(entities, fields, byTable as Map<string, EntityInfo>),
     ...iconProblems(entities, fields), ...madeFieldProblems(fields, byTable as Map<string, EntityInfo>), ...fieldProblems(fields, byTable as Map<string, EntityInfo>),
     ...rollupRelationshipProblems(fields, [], new Set(byTable.keys())),
+    ...formatProblems(orderFields(fields)), ...fileRuleProblems(entities, fields),
+    ...multiReferenceProblems(fields, byTable as Map<string, EntityInfo>, [], entities.map((e) => e?.id_refentity).filter((t): t is string => typeof t === "string")),
+    ...attachProblems(entities, [...PLATFORM_ATTACHABLES, ...entities.filter((e) => e?.attachable === true).map((e) => e.table_name)].map((table_name) => ({ table_name, attachable: true }))),
   ];
   const fieldsOf = new Map<string, Set<string>>();
   for (const f of fields) {
@@ -300,11 +310,11 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
     const where = `${f.table_name}.${f.field_name}`;
     const rules: any[] = Array.isArray(e.validation_rules) ? e.validation_rules : [];
     if (canReturn(rule, "required") && !NO_EMPTY_VALUE.has(f.format) && !rules.some((r) => readsField(r?.jsonlogic, f.field_name))) {
-      out.push(`${where}: its input_type_rule makes it required in some states, but no validation rule of ${f.table_name} reads it, so the platform still saves a record without it. Put that rule in the create_entity payload of ${f.table_name} (data-modeling.md, "Fields that apply only to some enum or boolean values").`);
+      out.push(`${where}: its input_type_rule makes it required in some states, but no validation rule of ${f.table_name} reads it, so the platform still saves a record without it. Put that rule in the create_entity payload of ${f.table_name} (fields.md, "Fields that apply only to some enum or boolean values").`);
     }
     const filled = new Set((Array.isArray(e.computed_fields) ? e.computed_fields : []).map((c: any) => String(c?.name ?? "").split(".")[0]));
     if (canReturn(rule, "readonly") && !filled.has(f.field_name)) {
-      out.push(`${where}: its input_type_rule shows it readonly in some states, but no computed_fields rule of ${f.table_name} fills it, so nobody can enter it there. Readonly is for a field a computed rule fills; return "required" or "default" there instead (data-modeling.md, "Fields that apply only to some enum or boolean values").`);
+      out.push(`${where}: its input_type_rule shows it readonly in some states, but no computed_fields rule of ${f.table_name} fills it, so nobody can enter it there. Readonly is for a field a computed rule fills; return "required" or "default" there instead (fields.md, "Fields that apply only to some enum or boolean values").`);
     }
   }
   for (const e of byTable.values()) {
@@ -353,7 +363,6 @@ function accessProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>
   if (access === undefined) {
     return [
       ...lifecycleNameProblems(fields.filter((f) => entities.some((e) => e?.table_name === f?.table_name))),
-      ...openerProblems(fields.filter((f) => entities.some((e) => e?.table_name === f?.table_name))),
       ...labelColumnProblems(entities),
       ...coverageProblems(null, lifecycles).map((p) => `${p}; pass it as access in writeModel (rbac.md, "The access record")`),
     ];
@@ -372,10 +381,45 @@ export function writeAccess(dir: string, access: AccessRecord): void {
   console.log(`wrote ${path}; run module-rbac-setup.ts --slug <module-slug> --access ${path}`);
 }
 
+/** The platform's attachable entities, which every host has. */
+const PLATFORM_ATTACHABLES = ["tasks", "files", "comments"];
+
+/**
+ * The fields of a model in the order one `create_field` call needs (data-modeling.md, "Mandatory Creation Order", step 7):
+ * plain and relationship fields, then filter fields, then the references filtered by a field of the model, then the
+ * multi-references, then the rollups. A row is checked when it is written, so each comes after the fields it names.
+ */
+export function orderFields(fields: ReadonlyArray<any>): any[] {
+  const ids = new Set(fields.map((f) => `${f?.table_name}.${f?.field_name}`));
+  const isRollup = (f: any) => !!f?.rollup && typeof f.rollup === "object" && Object.keys(f.rollup).length > 0;
+  const group = (f: any): number => {
+    if (isRollup(f)) return 4;
+    if (f?.format === "multi-reference") return 3;
+    if (f?.format === "filter") return 1;
+    const { table, field } = splitReferenceTable(f?.reference_table);
+    if ((f?.format === "reference" || f?.format === "parent") && field && ids.has(`${table}.${field}`)) return 2;
+    return 0;
+  };
+  return [0, 1, 2, 3, 4].flatMap((g) => fields.filter((f) => group(f) === g));
+}
+
+/**
+ * The `update_field` payload that makes optional the label field of each junction of the model that a multi-reference
+ * reads through: a write of the multi-reference inserts junction rows with their two parent fields alone, which a
+ * required label refuses (90258). Null when the model has none.
+ */
+export function junctionLabels(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>): { id: string[]; data: { input_type: string } } | null {
+  const junctions = [...new Set(fields.filter((f) => f?.format === "multi-reference").map((f) => splitReferenceTable(f.reference_table).table))]
+    .map((t) => entities.find((e) => e?.table_name === t)).filter(Boolean);
+  if (!junctions.length) return null;
+  return { id: junctions.map((e) => `${e.table_name}.${e.label_column || "label"}`), data: { input_type: "default" } };
+}
+
 /**
  * Writes a new model's payloads into `dir` once `modelProblems` finds nothing: `entities.json` (or `entities-1.json`,
- * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), `fields.json`, with the
- * rollups after every other field, `access.json` when the model has an access record, and `relationships.json` when it
+ * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), `labels.json` when a
+ * multi-reference reads through a junction of the model (its label field made optional), `fields.json` in the order
+ * `orderFields` gives, `access.json` when the model has an access record, and `relationships.json` when it
  * has a relationship record. Throws, naming every problem, and writes nothing otherwise.
  */
 export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord }): void {
@@ -399,9 +443,14 @@ export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; f
     writePayload(path, { data: model.entities.filter((e) => level.get(e.table_name) === n) });
     written.push(`${path} with create_entity`);
   }
-  const isRollup = (f: any) => !!f?.rollup && typeof f.rollup === "object" && Object.keys(f.rollup).length > 0;
+  const labels = junctionLabels(model.entities, model.fields);
+  if (labels) {
+    const labelsPath = join(dir, "labels.json");
+    writePayload(labelsPath, labels);
+    written.push(`${labelsPath} with update_field`);
+  }
   const fieldsPath = join(dir, "fields.json");
-  writePayload(fieldsPath, { data: [...model.fields.filter((f) => !isRollup(f)), ...model.fields.filter(isRollup)] });
+  writePayload(fieldsPath, { data: orderFields(model.fields) });
   written.push(`${fieldsPath} with create_field`);
   if (model.access !== undefined) {
     const accessPath = join(dir, "access.json");
