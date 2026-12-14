@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ApiKeyRejectedError, NoCredentialsError } from '../src/auth/token';
-import { type ServerConfig, setEnvPrefix } from '../src/config';
+import type { ServerConfig } from '../src/config';
 import type { HostFacts } from '../src/host';
 import { deleteCachedToken } from '../src/jwt-cache';
 import { createCrudConnection } from '../src/local-tools/crud/connection';
@@ -36,6 +36,7 @@ import {
   pendingSideEffectCount,
   resetSchemaCache,
 } from '../src/vendor/postgrest-mcp/src/utils/resetSchemaCache';
+import { configForTests } from './helpers/config';
 
 const CLOUD: HostFacts = {
   mode: 'cloud',
@@ -114,19 +115,16 @@ function fakeRemoteMcp(
 }
 
 describe('local crud layer', () => {
+  // Read by the vendored code itself, not by the CLI's configuration: the
+  // env guard test sets them.
   const VARS = [
-    'SEMANTIUS_JWT',
-    'SEMANTIUS_API_KEY',
-    'SEMANTIUS_ORG',
-    'SEMANTIUS_DEBUG',
-    'SEMANTIUS_TIMEOUT',
-    'SEMANTIUS_MAX_RETRIES',
     'API_KEY',
     'SUPABASE_ANON_KEY',
     'API_BASE_URL',
     'SUPABASE_URL',
   ];
   let saved: Record<string, string | undefined>;
+  let staticJwt: string;
   let originalFetch: typeof fetch;
   let requests: Captured[];
   let routes: Record<string, Handler>;
@@ -148,17 +146,21 @@ describe('local crud layer', () => {
   const textOf = (result: unknown) =>
     (result as { content: Array<{ text: string }> }).content[0].text;
 
-  beforeEach(() => {
-    setEnvPrefix('SEMANTIUS');
+  beforeEach(async () => {
     saved = {};
     for (const v of VARS) {
       saved[v] = process.env[v];
       delete process.env[v];
     }
-    process.env.SEMANTIUS_JWT = makeJwt('static');
-    process.env.SEMANTIUS_ORG = 'acme';
-    process.env.SEMANTIUS_API_KEY = '';
-    process.env.SEMANTIUS_MAX_RETRIES = '0';
+    staticJwt = makeJwt('static');
+    await configForTests({
+      env: {
+        SEMANTIUS_JWT: staticJwt,
+        SEMANTIUS_ORG: 'acme',
+        SEMANTIUS_API_KEY: '',
+        SEMANTIUS_MAX_RETRIES: '0',
+      },
+    });
 
     requests = [];
     routes = {};
@@ -282,7 +284,7 @@ describe('local crud layer', () => {
       expect(envelope.request.headers.authorization).toBeUndefined();
       // ...but it was sent.
       expect(requestsTo('pg.example.com')[0].headers.authorization).toBe(
-        `Bearer ${process.env.SEMANTIUS_JWT}`,
+        `Bearer ${staticJwt}`,
       );
     });
 
@@ -329,7 +331,7 @@ describe('local crud layer', () => {
     });
 
     test('no credentials → NoCredentialsError when connecting', async () => {
-      delete process.env.SEMANTIUS_JWT;
+      await configForTests({ env: { SEMANTIUS_JWT: undefined } });
       await expect(connect(CLOUD)).rejects.toBeInstanceOf(NoCredentialsError);
     });
 
@@ -363,7 +365,7 @@ describe('local crud layer', () => {
         expect(errorSpy).not.toHaveBeenCalled(); // debug off
         expect(console.log).toBe(logSpy); // restored after the call
 
-        process.env.SEMANTIUS_DEBUG = '1';
+        await configForTests({ env: { SEMANTIUS_DEBUG: '1' } });
         await conn.callTool('getCurrentUser', {});
         expect(logSpy).not.toHaveBeenCalled();
         expect(errorSpy).toHaveBeenCalledWith(
@@ -439,7 +441,7 @@ describe('local crud layer', () => {
     });
 
     test('client.callTool gets the SEMANTIUS_TIMEOUT budget, not the SDK 60 s default', async () => {
-      process.env.SEMANTIUS_TIMEOUT = '77';
+      await configForTests({ env: { SEMANTIUS_TIMEOUT: '77' } });
       route('pg.example.com', () => json({ email: 'a@b.test' }));
       const conn = await connect(CLOUD);
       const spy = spyOn(Client.prototype, 'callTool');
@@ -475,7 +477,7 @@ describe('local crud layer', () => {
     });
 
     test('cloud create_field: fires refresh_schema_cache on the remote server; drain waits for it', async () => {
-      process.env.SEMANTIUS_DEBUG = '1';
+      await configForTests({ env: { SEMANTIUS_DEBUG: '1' } });
       const originalError = console.error;
       const errorSpy = mock((..._args: unknown[]) => {});
       console.error = errorSpy;
@@ -507,7 +509,7 @@ describe('local crud layer', () => {
         // The remote call authenticates with the same bearer, not the API key.
         const remote = requestsTo('acme.semantius.ai').filter((r) => r.method === 'POST');
         expect(remote[0].url).toBe('https://acme.semantius.ai/mcp');
-        expect(remote[0].headers.authorization).toBe(`Bearer ${process.env.SEMANTIUS_JWT}`);
+        expect(remote[0].headers.authorization).toBe(`Bearer ${staticJwt}`);
         expect(remote[0].headers['x-api-key']).toBeUndefined();
 
         const okLines = errorSpy.mock.calls.filter(
@@ -540,7 +542,7 @@ describe('local crud layer', () => {
     });
 
     test('a failing remote refresh is logged, never fails the tool', async () => {
-      process.env.SEMANTIUS_DEBUG = '1';
+      await configForTests({ env: { SEMANTIUS_DEBUG: '1' } });
       const originalError = console.error;
       const errorSpy = mock((..._args: unknown[]) => {});
       console.error = errorSpy;
@@ -592,7 +594,7 @@ describe('local crud layer', () => {
     const okResult = { content: [{ type: 'text', text: '[]' }] };
 
     test('a JWT-looking error refreshes the token and re-runs', async () => {
-      delete process.env.SEMANTIUS_JWT;
+      await configForTests({ env: { SEMANTIUS_JWT: undefined } });
       const op = mock<() => Promise<unknown>>()
         .mockResolvedValueOnce(errorResult('Error: (PGRST301) JWT expired'))
         .mockResolvedValueOnce(okResult);
@@ -630,7 +632,7 @@ describe('local crud layer', () => {
     });
 
     test('a rejected API key is never retried', async () => {
-      delete process.env.SEMANTIUS_JWT;
+      await configForTests({ env: { SEMANTIUS_JWT: undefined } });
       const op = mock<() => Promise<unknown>>().mockResolvedValue(
         errorResult('Error: (PGRST301) JWT expired'),
       );
@@ -645,9 +647,9 @@ describe('local crud layer', () => {
     });
 
     test('end to end: an expired token is re-exchanged and the call retried', async () => {
-      delete process.env.SEMANTIUS_JWT;
+      await configForTests({ env: { SEMANTIUS_JWT: undefined } });
       const apiKey = `sk-crudlocal${randomBytes(4).toString('hex')}-${randomBytes(16).toString('hex')}`;
-      process.env.SEMANTIUS_API_KEY = apiKey;
+      await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
       const first = makeJwt('first');
       const second = makeJwt('second');
       let exchanges = 0;

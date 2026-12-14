@@ -26,7 +26,7 @@ import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { debug, getPrefixedEnv } from './config.js';
+import { debug } from './config.js';
 
 export interface ParsedApiKey {
   /** e.g. "sk-seed001002" — used to name the cache file (visible on disk) */
@@ -49,19 +49,6 @@ const TAG_LENGTH = 16;
 // Treat tokens expiring within this window as already expired so we don't
 // hand out a JWT that will fail mid-request.
 const EXPIRY_BUFFER_MS = 60_000;
-
-let _runtimeDisabled = false;
-
-export function setJwtCacheDisabled(disabled: boolean): void {
-  _runtimeDisabled = disabled;
-}
-
-export function isJwtCacheDisabled(): boolean {
-  if (_runtimeDisabled) return true;
-  const env = getPrefixedEnv('DISABLE_JWT_CACHE');
-  if (env === '1' || env?.toLowerCase() === 'true') return true;
-  return false;
-}
 
 /**
  * Parse an API key of the form "<id>-<secret>" where <id> may itself contain

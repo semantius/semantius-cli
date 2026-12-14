@@ -14,12 +14,7 @@
 import { STATUS_CODES } from 'node:http';
 import {
   debug,
-  describeEnvVar,
-  getAuthFlag,
-  getEnvJwt,
-  getHostFlag,
-  getPrefixedEnv,
-  getTokenArg,
+  getConfig,
   isSessionOnlyHost,
   prefixedEnvName,
 } from '../config.js';
@@ -28,7 +23,6 @@ import { type HostFacts, getHostSource } from '../host.js';
 import {
   type CachedToken,
   deleteCachedToken,
-  isJwtCacheDisabled,
   readCachedToken,
   writeCachedToken,
 } from '../jwt-cache.js';
@@ -74,7 +68,7 @@ function noCredentialsHint(host: string): string {
 /** What --auth <source> asked for and did not find. */
 function forcedSourceHint(forced: CredentialSource, host: string): string {
   if (forced === 'oauth') {
-    return `no session is stored for ${host}. Run "semantius login${getHostFlag() ? ` --host ${host}` : ''}".`;
+    return `no session is stored for ${host}. Run "semantius login${getConfig().hostFlag ? ` --host ${host}` : ''}".`;
   }
   return `${prefixedEnvName(forced === 'jwt' ? 'JWT' : 'API_KEY')} is not set.`;
 }
@@ -90,7 +84,7 @@ export class SessionExpiredError extends Error {
     const currentSuffix =
       getHostSource() === 'current' ? ' (the current host)' : '';
     super(
-      `Authentication required: the session stored for ${host}${currentSuffix} could not be refreshed (${detail}). Run "semantius login${getHostFlag() ? ` --host ${host}` : ''}" again.`,
+      `Authentication required: the session stored for ${host}${currentSuffix} could not be refreshed (${detail}). Run "semantius login${getConfig().hostFlag ? ` --host ${host}` : ''}" again.`,
     );
     this.name = 'SessionExpiredError';
   }
@@ -103,11 +97,16 @@ export class SessionExpiredError extends Error {
  */
 export class ApiKeyRejectedError extends Error {
   constructor(host: HostFacts, status: number, reason: string) {
+    const { credential } = getConfig();
+    const origin =
+      credential?.kind === 'apikey'
+        ? credential.origin
+        : prefixedEnvName('API_KEY');
     super(
       formatCliError({
         code: ErrorCode.AUTH_ERROR,
         type: 'API_KEY_REJECTED',
-        message: `${host.host} rejected the API key in ${describeEnvVar(prefixedEnvName('API_KEY'))} (${status}${reason ? `: ${reason}` : ''})`,
+        message: `${host.host} rejected the API key in ${origin} (${status}${reason ? `: ${reason}` : ''})`,
         suggestion: `The key belongs to another organization or was revoked. Use an API key of ${host.org ?? host.host}.`,
       }),
     );
@@ -168,19 +167,15 @@ export function authLayerExitCode(error: unknown): ErrorCode | undefined {
 export type CredentialSource = 'jwt' | 'apikey' | 'oauth';
 
 /**
- * The environment's credential source, or null when it has none (then the
- * stored session applies). A --token argument always wins (it names its own
- * host, so it is never "the environment's"). On a session-only host
- * (--host, or the current host — see isSessionOnlyHost) the environment's
- * API key / JWT never apply: they belong to whatever host they were set for,
- * not necessarily this one.
+ * The kind of credential this invocation authenticates with, or null when
+ * it has none (then the stored session applies). Decided once, by
+ * resolveConfig: a --token argument always wins (it names its own host, so
+ * it is never "the environment's"); on a session-only host (--host, or the
+ * current host) the environment's API key / JWT never apply, as they belong
+ * to whatever host they were set for; --auth picks one source.
  */
 export function getCredentialSource(): CredentialSource | null {
-  if (getTokenArg()) return 'jwt';
-  if (isSessionOnlyHost()) return null;
-  if (getEnvJwt()) return 'jwt';
-  if (getPrefixedEnv('API_KEY')) return 'apikey';
-  return null;
+  return getConfig().credential?.kind ?? null;
 }
 
 let _usedSource: CredentialSource | undefined;
@@ -199,24 +194,28 @@ export async function getAccessToken(
   host: HostFacts,
   opts: { forceRefresh?: boolean } = {},
 ): Promise<string> {
-  const forced = getAuthFlag();
-  // No environment credential (or --host) means the stored session is next.
-  const source = forced ?? getCredentialSource() ?? 'oauth';
+  const { credential, authFlag: forced } = getConfig();
 
-  if (source === 'jwt') {
-    const jwt = getEnvJwt();
-    if (!jwt) throw new NoCredentialsError(host.host, forced);
+  if (credential?.kind === 'jwt') {
     _usedSource = 'jwt';
-    return jwt;
+    return credential.value;
   }
 
-  if (source === 'apikey') {
-    const apiKey = getPrefixedEnv('API_KEY');
-    if (!apiKey) throw new NoCredentialsError(host.host, forced);
-    const token = await tokenFromApiKey(host, apiKey, !!opts.forceRefresh);
+  if (credential?.kind === 'apikey') {
+    const token = await tokenFromApiKey(
+      host,
+      credential.value,
+      !!opts.forceRefresh,
+    );
     _usedSource = 'apikey';
     return token.jwt;
   }
+
+  // --auth named a source that is not configured.
+  if (forced === 'jwt' || forced === 'apikey') {
+    throw new NoCredentialsError(host.host, forced);
+  }
+  // No credential (or a session-only host): the stored session is next.
 
   // Imported lazily: API-key and JWT invocations never load the OAuth client.
   const { getSessionToken, refreshWasRefused } = await import('./session.js');
@@ -256,7 +255,7 @@ function tokenFromApiKey(
   let pending = _exchanges.get(key);
   if (!pending) {
     pending = (async () => {
-      const useCache = !isJwtCacheDisabled();
+      const useCache = getConfig().jwtCache;
       if (useCache) {
         const cached = await readCachedToken(apiKey, host.host);
         if (cached) return cached;

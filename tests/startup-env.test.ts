@@ -11,7 +11,6 @@ import { afterEach, beforeEach, describe, test, expect } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setEnvPrefix } from '../src/config';
 import { recordHost, setCurrentHost, setHostsIndexDirForTests } from '../src/hosts-index';
 
 describe('Startup env variable validation', () => {
@@ -50,7 +49,7 @@ describe('Startup env variable validation', () => {
       ...baseEnv
     } = process.env as Record<string, string | undefined>;
     // Explicitly set controlled vars to empty string so that Bun's .env auto-loading
-    // and the CLI's own loadDotEnv cannot fill them in when they should be "missing".
+    // and the CLI's own .env reading cannot fill them in when they should be "missing".
     // Bun respects OS env over .env file values, and an empty string is treated as
     // "not set" by the startup check (!process.env[v]).
     const env: Record<string, string> = {
@@ -58,11 +57,17 @@ describe('Startup env variable validation', () => {
       SEMANTIUS_ORG: '',
       SEMANTIUS_JWT: '',
       SEMANTIUS_HOST: '',
+    };
+    // The profile redirect goes after the inherited environment: spread
+    // before it, the real APPDATA / HOME won, and with them a developer's
+    // own current host and stored session.
+    for (const [key, value] of Object.entries({
+      ...baseEnv,
       APPDATA: configDir,
       LOCALAPPDATA: configDir,
       HOME: configDir,
-    };
-    for (const [key, value] of Object.entries({ ...baseEnv, ...envOverrides })) {
+      ...envOverrides,
+    })) {
       if (value !== undefined) {
         env[key] = value;
       }
@@ -288,7 +293,6 @@ describe('Startup env variable validation', () => {
       process.env.LOCALAPPDATA = configDir;
       process.env.HOME = configDir;
       setHostsIndexDirForTests(undefined); // force a re-read under the dir just set
-      setEnvPrefix('SEMANTIUS');
       recordHost(host, { mode: 'selfhosted', org: null });
       setCurrentHost(host);
     }
@@ -335,6 +339,29 @@ describe('Startup env variable validation', () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain('Error [HOST_CONFLICT]:');
       expect(result.stderr).toContain('acme.semantius.cloud');
+      expect(result.stderr).toContain('self.example.com');
+    });
+
+    test('a credential bound with key@host alone names the host', async () => {
+      // hosts makes no request, and prints the host this invocation resolves.
+      const result = await runWithConfigDir(['hosts', '--json'], {
+        SEMANTIUS_API_KEY: 'test-key@https://semantius.example.com:8443',
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout).current).toEqual({
+        host: 'semantius.example.com:8443',
+        source: 'org',
+      });
+    });
+
+    test('SEMANTIUS_HOST plus a credential bound to another host is a HOST_CONFLICT', async () => {
+      const result = await runWithConfigDir(['grep', '*'], {
+        SEMANTIUS_HOST: 'self.example.com',
+        SEMANTIUS_API_KEY: 'test-key@other.example.com',
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain('Error [HOST_CONFLICT]:');
+      expect(result.stderr).toContain('other.example.com');
       expect(result.stderr).toContain('self.example.com');
     });
   });

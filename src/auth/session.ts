@@ -10,7 +10,7 @@
 import { type TokenSet, createCliAuth } from 'cli-auth';
 import {
   debug,
-  getLoginFlow,
+  getConfig,
   isSessionOnlyHost,
   prefixedEnvName,
 } from '../config.js';
@@ -754,7 +754,7 @@ type GrantChoice =
 
 function chooseGrant(metadata: OAuthMetadata): GrantChoice {
   const advertised = Boolean(metadata.deviceAuthorizationEndpoint);
-  const forced = getLoginFlow();
+  const forced = getConfig().loginFlow;
   if (forced === 'browser') return { grant: 'browser' };
   if (forced === 'device') {
     return advertised
@@ -1019,7 +1019,7 @@ function withRefusalHint(
  * No interactive login can complete here. Says which of the two reasons
  * applies, and — the part that is easy to get wrong — advice that actually
  * works on *this* host: with --host or a current host, an API key in the
- * environment is ignored outright (isSessionOnlyHost / ignoreEnvCredentials),
+ * environment is ignored outright (isSessionOnlyHost; see resolveConfig),
  * so "set <PREFIX>_API_KEY" alone would send the user in a circle. The host
  * has to stop being session-only first.
  *
@@ -1038,7 +1038,7 @@ export function noInteractiveLogin(
   // The no-endpoint case is reached two ways — auto, having already found no
   // browser, and --login-flow device, where a browser may well exist. Only the
   // first may say anything about the browser.
-  const forcedDevice = getLoginFlow() === 'device';
+  const forcedDevice = getConfig().loginFlow === 'device';
   const reason =
     because === 'ci'
       ? 'this looks like a CI environment, where nobody can complete a sign-in'

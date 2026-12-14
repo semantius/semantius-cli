@@ -11,16 +11,16 @@ import {
   type McpConnection,
   type ToolInfo,
   debug,
-  getConcurrencyLimit,
   getConnection,
   safeClose,
 } from '../client.js';
 import {
   type McpServersConfig,
+  getConfig,
   getServerConfig,
   isLocalServer,
   listServerNames,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import { ErrorCode } from '../errors.js';
 import { processWithConcurrency } from './grep.js';
@@ -31,7 +31,6 @@ export interface SearchToolsOptions {
   all?: boolean;
   /** --json: print an array of {server, tool, description, matched, score}. */
   json?: boolean;
-  configPath?: string;
 }
 
 /** Where a match was found: the name if any word is in it, else the description. */
@@ -146,7 +145,7 @@ export async function searchToolsCommand(
 ): Promise<void> {
   let config: McpServersConfig;
   try {
-    config = await loadConfig(options.configPath);
+    config = await loadServers();
   } catch (error) {
     console.error((error as Error).message);
     process.exit(ErrorCode.CLIENT_ERROR);
@@ -179,7 +178,7 @@ export async function searchToolsCommand(
   const serverResults = await processWithConcurrency(
     serverNames,
     (serverName) => searchServer(serverName, config, words),
-    getConcurrencyLimit(),
+    getConfig().concurrency,
   );
 
   const failed = serverResults.filter((r) => r.error);

@@ -2,20 +2,15 @@
  * Unit tests for MCP client module
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect } from 'bun:test';
 import {
   type HttpServerConfig,
   type StdioServerConfig,
   isHttpServer,
   isStdioServer,
-  getMaxRetries,
-  getRetryDelayMs,
 } from '../src/config';
-import {
-  isTransientError,
-  getTimeoutMs,
-  getConcurrencyLimit,
-} from '../src/client';
+import { isTransientError } from '../src/client';
+import { configForTests, configView } from './helpers/config';
 
 describe('client', () => {
   describe('server config type guards', () => {
@@ -102,141 +97,101 @@ describe('client', () => {
     });
   });
 
-  describe('getTimeoutMs', () => {
-    const originalEnv = process.env.SEMANTIUS_TIMEOUT;
-
-    afterEach(() => {
-      if (originalEnv !== undefined) {
-        process.env.SEMANTIUS_TIMEOUT = originalEnv;
-      } else {
-        delete process.env.SEMANTIUS_TIMEOUT;
-      }
+  describe('timeout (SEMANTIUS_TIMEOUT)', () => {
+    test('returns default of 1800000ms (30 minutes)', async () => {
+      await configForTests();
+      expect(configView().timeoutMs).toBe(1800000);
     });
 
-    test('returns default of 1800000ms (30 minutes)', () => {
-      delete process.env.SEMANTIUS_TIMEOUT;
-      expect(getTimeoutMs()).toBe(1800000);
+    test('respects SEMANTIUS_TIMEOUT env var', async () => {
+      await configForTests({ env: { SEMANTIUS_TIMEOUT: '60' } });
+      expect(configView().timeoutMs).toBe(60000);
     });
 
-    test('respects SEMANTIUS_TIMEOUT env var', () => {
-      process.env.SEMANTIUS_TIMEOUT = '60';
-      expect(getTimeoutMs()).toBe(60000);
+    test('ignores invalid values', async () => {
+      await configForTests({ env: { SEMANTIUS_TIMEOUT: 'invalid' } });
+      expect(configView().timeoutMs).toBe(1800000);
     });
 
-    test('ignores invalid values', () => {
-      process.env.SEMANTIUS_TIMEOUT = 'invalid';
-      expect(getTimeoutMs()).toBe(1800000);
+    test('ignores negative values', async () => {
+      await configForTests({ env: { SEMANTIUS_TIMEOUT: '-5' } });
+      expect(configView().timeoutMs).toBe(1800000);
     });
 
-    test('ignores negative values', () => {
-      process.env.SEMANTIUS_TIMEOUT = '-5';
-      expect(getTimeoutMs()).toBe(1800000);
-    });
-
-    test('ignores zero', () => {
-      process.env.SEMANTIUS_TIMEOUT = '0';
-      expect(getTimeoutMs()).toBe(1800000);
+    test('ignores zero', async () => {
+      await configForTests({ env: { SEMANTIUS_TIMEOUT: '0' } });
+      expect(configView().timeoutMs).toBe(1800000);
     });
   });
 
-  describe('getConcurrencyLimit', () => {
-    const originalEnv = process.env.SEMANTIUS_CONCURRENCY;
-
-    afterEach(() => {
-      if (originalEnv !== undefined) {
-        process.env.SEMANTIUS_CONCURRENCY = originalEnv;
-      } else {
-        delete process.env.SEMANTIUS_CONCURRENCY;
-      }
+  describe('concurrency (SEMANTIUS_CONCURRENCY)', () => {
+    test('returns default of 5', async () => {
+      await configForTests();
+      expect(configView().concurrency).toBe(5);
     });
 
-    test('returns default of 5', () => {
-      delete process.env.SEMANTIUS_CONCURRENCY;
-      expect(getConcurrencyLimit()).toBe(5);
+    test('respects SEMANTIUS_CONCURRENCY env var', async () => {
+      await configForTests({ env: { SEMANTIUS_CONCURRENCY: '10' } });
+      expect(configView().concurrency).toBe(10);
     });
 
-    test('respects SEMANTIUS_CONCURRENCY env var', () => {
-      process.env.SEMANTIUS_CONCURRENCY = '10';
-      expect(getConcurrencyLimit()).toBe(10);
+    test('ignores negative values', async () => {
+      await configForTests({ env: { SEMANTIUS_CONCURRENCY: '-3' } });
+      expect(configView().concurrency).toBe(5);
     });
 
-    test('ignores negative values', () => {
-      process.env.SEMANTIUS_CONCURRENCY = '-3';
-      expect(getConcurrencyLimit()).toBe(5);
+    test('ignores zero', async () => {
+      await configForTests({ env: { SEMANTIUS_CONCURRENCY: '0' } });
+      expect(configView().concurrency).toBe(5);
     });
 
-    test('ignores zero', () => {
-      process.env.SEMANTIUS_CONCURRENCY = '0';
-      expect(getConcurrencyLimit()).toBe(5);
-    });
-
-    test('ignores invalid values', () => {
-      process.env.SEMANTIUS_CONCURRENCY = 'many';
-      expect(getConcurrencyLimit()).toBe(5);
+    test('ignores invalid values', async () => {
+      await configForTests({ env: { SEMANTIUS_CONCURRENCY: 'many' } });
+      expect(configView().concurrency).toBe(5);
     });
   });
 
-  describe('getMaxRetries', () => {
-    const originalEnv = process.env.SEMANTIUS_MAX_RETRIES;
-
-    afterEach(() => {
-      if (originalEnv !== undefined) {
-        process.env.SEMANTIUS_MAX_RETRIES = originalEnv;
-      } else {
-        delete process.env.SEMANTIUS_MAX_RETRIES;
-      }
+  describe('max retries (SEMANTIUS_MAX_RETRIES)', () => {
+    test('returns default of 3', async () => {
+      await configForTests();
+      expect(configView().maxRetries).toBe(3);
     });
 
-    test('returns default of 3', () => {
-      delete process.env.SEMANTIUS_MAX_RETRIES;
-      expect(getMaxRetries()).toBe(3);
+    test('respects SEMANTIUS_MAX_RETRIES env var', async () => {
+      await configForTests({ env: { SEMANTIUS_MAX_RETRIES: '5' } });
+      expect(configView().maxRetries).toBe(5);
     });
 
-    test('respects SEMANTIUS_MAX_RETRIES env var', () => {
-      process.env.SEMANTIUS_MAX_RETRIES = '5';
-      expect(getMaxRetries()).toBe(5);
+    test('allows zero (disable retries)', async () => {
+      await configForTests({ env: { SEMANTIUS_MAX_RETRIES: '0' } });
+      expect(configView().maxRetries).toBe(0);
     });
 
-    test('allows zero (disable retries)', () => {
-      process.env.SEMANTIUS_MAX_RETRIES = '0';
-      expect(getMaxRetries()).toBe(0);
-    });
-
-    test('ignores negative values', () => {
-      process.env.SEMANTIUS_MAX_RETRIES = '-1';
-      expect(getMaxRetries()).toBe(3);
+    test('ignores negative values', async () => {
+      await configForTests({ env: { SEMANTIUS_MAX_RETRIES: '-1' } });
+      expect(configView().maxRetries).toBe(3);
     });
   });
 
-  describe('getRetryDelayMs', () => {
-    const originalEnv = process.env.SEMANTIUS_RETRY_DELAY;
-
-    afterEach(() => {
-      if (originalEnv !== undefined) {
-        process.env.SEMANTIUS_RETRY_DELAY = originalEnv;
-      } else {
-        delete process.env.SEMANTIUS_RETRY_DELAY;
-      }
+  describe('retry delay (SEMANTIUS_RETRY_DELAY)', () => {
+    test('returns default of 1000ms', async () => {
+      await configForTests();
+      expect(configView().retryDelayMs).toBe(1000);
     });
 
-    test('returns default of 1000ms', () => {
-      delete process.env.SEMANTIUS_RETRY_DELAY;
-      expect(getRetryDelayMs()).toBe(1000);
+    test('respects SEMANTIUS_RETRY_DELAY env var', async () => {
+      await configForTests({ env: { SEMANTIUS_RETRY_DELAY: '2000' } });
+      expect(configView().retryDelayMs).toBe(2000);
     });
 
-    test('respects SEMANTIUS_RETRY_DELAY env var', () => {
-      process.env.SEMANTIUS_RETRY_DELAY = '2000';
-      expect(getRetryDelayMs()).toBe(2000);
+    test('ignores zero', async () => {
+      await configForTests({ env: { SEMANTIUS_RETRY_DELAY: '0' } });
+      expect(configView().retryDelayMs).toBe(1000);
     });
 
-    test('ignores zero', () => {
-      process.env.SEMANTIUS_RETRY_DELAY = '0';
-      expect(getRetryDelayMs()).toBe(1000);
-    });
-
-    test('ignores negative values', () => {
-      process.env.SEMANTIUS_RETRY_DELAY = '-500';
-      expect(getRetryDelayMs()).toBe(1000);
+    test('ignores negative values', async () => {
+      await configForTests({ env: { SEMANTIUS_RETRY_DELAY: '-500' } });
+      expect(configView().retryDelayMs).toBe(1000);
     });
   });
 

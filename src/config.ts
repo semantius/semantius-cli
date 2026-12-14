@@ -2,7 +2,7 @@
  * semantius Configuration Types and Loader
  */
 
-import { existsSync, mkdirSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -14,7 +14,16 @@ import {
   formatCliError,
   serverNotFoundError,
 } from './errors.js';
-import { getHost, getHostMode, getHostSource } from './host.js';
+import {
+  CLOUD_SUFFIX,
+  type HostSource,
+  chooseHost,
+  getHostMode,
+  isCloudHost,
+  normalizeHost,
+  orgFromHost,
+} from './host.js';
+import { currentHostOf } from './hosts-index.js';
 
 /**
  * Base server configuration with tool filtering
@@ -53,7 +62,7 @@ export interface HttpServerConfig extends BaseServerConfig {
 
 /**
  * Built-in server configuration (in-process, ships inside the binary).
- * Injected by loadConfig — never written by users, though a bare config
+ * Injected by loadServers — never written by users, though a bare config
  * entry under a built-in server's name may carry filter overrides.
  */
 export interface BuiltinServerConfig extends BaseServerConfig {
@@ -213,57 +222,11 @@ export function isLocalServer(config: ServerConfig): boolean {
 }
 
 // ============================================================================
-// Env Prefix State
+// Configuration: read once per invocation, then used everywhere
 // ============================================================================
-
-let _envPrefix = 'SEMANTIUS';
-
-/**
- * Set the active --env prefix. Always the first thing done for a new
- * invocation (see main()), before any credential env var is read — so this
- * doubles as the reset point for the per-invocation credential state below
- * (_credentialOrgs, _tokenArg), which keeps tests that reuse the process
- * across prefixes isolated from one another without affecting real runs.
- */
-export function setEnvPrefix(prefix: string): void {
-  _envPrefix = prefix.toUpperCase();
-  _credentialOrgs = {};
-  _tokenArg = undefined;
-}
-
-export function getEnvPrefix(): string {
-  return _envPrefix;
-}
-
-// --host / --crud-mcp values for this invocation (set by index.ts). Their env
-// twins are read via getPrefixedEnv, so the flag wins over shell env and .env.
-let _hostFlag: string | undefined;
-let _crudMcpFlag = false;
-
-export function setHostFlag(value: string | undefined): void {
-  _hostFlag = value || undefined;
-}
-
-export function getHostFlag(): string | undefined {
-  return _hostFlag;
-}
-
-export function setCrudMcpFlag(enabled: boolean): void {
-  _crudMcpFlag = enabled;
-}
 
 /** --auth <source>: use exactly this credential source for the invocation. */
 export type AuthFlag = 'jwt' | 'apikey' | 'oauth';
-
-let _authFlag: AuthFlag | undefined;
-
-export function setAuthFlag(value: AuthFlag | undefined): void {
-  _authFlag = value;
-}
-
-export function getAuthFlag(): AuthFlag | undefined {
-  return _authFlag;
-}
 
 /**
  * Which grant an interactive login uses. `auto` detects (see auth/environment
@@ -272,258 +235,568 @@ export function getAuthFlag(): AuthFlag | undefined {
  */
 export type LoginFlow = 'auto' | 'browser' | 'device';
 
-let _loginFlow: LoginFlow | undefined;
+/** What one invocation is configured from: its flags, its environment, where it runs. */
+export interface ConfigInput {
+  /** --env: the prefix of every configuration variable (default SEMANTIUS). */
+  prefix?: string;
+  /** --host, as typed. */
+  host?: string;
+  /** --token / --token-file / stdin: the org:jwt text, already read. */
+  token?: string;
+  auth?: AuthFlag;
+  login?: boolean;
+  loginFlow?: LoginFlow;
+  crudMcp?: boolean;
+  disableJwtCache?: boolean;
+  /** -c / --config. */
+  configPath?: string;
+  /** The environment the process started with. */
+  env: Readonly<Record<string, string | undefined>>;
+  cwd: string;
+  /** The program: an install may keep its .env beside it. */
+  execPath: string;
+  /**
+   * false: the environment alone, no .env file and no default config file.
+   * A daemon: the CLI that started it read them, into the environment it
+   * handed down, and reading them again could resolve other settings.
+   */
+  readFiles?: boolean;
+  /** Where the global .env is (default getUserConfigDir()). */
+  userConfigDir?: string;
+  /** Where ~/.mcp_servers.json is looked for (default the home directory). */
+  home?: string;
+}
 
-export function setLoginFlow(value: LoginFlow | undefined): void {
-  _loginFlow = value;
+/** What the CLI authenticates with, and where it came from (for messages). */
+export interface Credential {
+  kind: 'jwt' | 'apikey';
+  value: string;
+  /** "--token", or the variable with the .env it was read from. */
+  origin: string;
 }
 
 /**
- * The flag if given, else `<PREFIX>_LOGIN_FLOW`, else undefined (= auto). The
- * env var is prefixed like every other one so `--env PROD` keeps working, and
- * so a spawned test can set it without a flag.
+ * The host this invocation talks to, or why there is none. An error
+ * (HOST_CONFLICT, INVALID_HOST, INVALID_TOKEN) is kept, not thrown: help,
+ * version, `hosts` and `use` must still run when the configured host is
+ * broken, and a command that needs a host raises it (see host.ts's getHost).
  */
-export function getLoginFlow(): LoginFlow | undefined {
-  if (_loginFlow) return _loginFlow;
-  const value = getPrefixedEnv('LOGIN_FLOW')?.toLowerCase();
-  return value === 'auto' || value === 'browser' || value === 'device'
-    ? value
-    : undefined;
-}
+export type HostChoice =
+  | { host: string; source: HostSource }
+  | { error: Error }
+  | null;
 
 /**
- * --token / --token-file: an org:jwt argument, resolved in index.ts right
- * after parseArgs (before loadDotEnv). Kept as state rather than written
- * into process.env so that ignoreEnvCredentials() cannot blank it and
- * describeEnvVar() cannot misattribute it to a .env file — the flag names
- * its own host directly, and cannot be combined with --host (see index.ts).
+ * Everything an invocation is configured with. resolveConfig() is the only
+ * code that reads the environment, the .env files and the flags to build it,
+ * once, before the command runs; everything else reads this (getConfig()).
  */
-export interface TokenArg {
-  org: string;
-  jwt: string;
+export interface Config {
+  /** --env: the prefix of every configuration variable. */
+  prefix: string;
+  /** --host, as typed. */
+  hostFlag?: string;
+  /** The directory of the .env this invocation was configured from: bare LOG_FILE names, whoami. */
+  envDir?: string;
+  /** The MCP servers file: -c, ${PREFIX}_CONFIG_PATH, or a default path that exists. */
+  configPath?: string;
+  host: HostChoice;
+  /**
+   * The credential, with --auth, --login, --token and a session-only host
+   * (--host, the current host) already applied. null: the stored session.
+   */
+  credential: Credential | null;
+  authFlag?: AuthFlag;
+  loginFlow?: LoginFlow;
+  /**
+   * The environment as a child process and a ${VAR} in a config file see it:
+   * the shell's, every .env's, the credential variables with their "org:"
+   * prefix stripped (or '' where they do not apply), and ${PREFIX}_ORG set to
+   * a cloud host's org. main() writes it into process.env once.
+   */
+  vars: Readonly<Record<string, string>>;
+  debug: boolean;
+  crudMcp: boolean;
+  stream: boolean;
+  strictEnv: boolean;
+  daemon: boolean;
+  jwtCache: boolean;
+  timeoutMs: number;
+  /**
+   * ${PREFIX}_CONNECT_TIMEOUT when it is set (0: no ceiling). Unset is not
+   * the 60 s default: a login's requests wait longer by default (see
+   * src/auth/reach.ts), and only an explicit setting overrides that.
+   */
+  connectTimeoutMs?: number;
+  stdinGraceMs: number;
+  daemonIdleMs: number;
+  sideEffectTimeoutMs: number;
+  concurrency: number;
+  maxRetries: number;
+  retryDelayMs: number;
+  /** ${PREFIX}_LOG_FILE / ${PREFIX}_LOG_LEVELS, as set (see logger.ts). */
+  log: { file?: string; levels?: string };
 }
 
-let _tokenArg: TokenArg | undefined;
-
-export function setTokenArg(value: TokenArg | undefined): void {
-  _tokenArg = value;
-}
-
-export function getTokenArg(): TokenArg | undefined {
-  return _tokenArg;
-}
+let _config: Config | undefined;
+let _pendingDebug: string[] = [];
 
 /**
- * --host, --token or the current host (`semantius use`) name a host
- * explicitly: credentials belong to the host they were stored for (or, for
- * --token, travel with the flag itself), so the API key, static JWT and org
- * configured in the environment / .env are not used. They are set to empty
- * so no code path (the local layer, or the MCP route's config templates) can
- * pick them up; on a cloud host the org is re-derived from the host
- * (propagateOrg).
- *
- * Clears the recorded org bindings (_credentialOrgs) along with the env vars
- * they were hoisted from, but never _tokenArg: --token names the invocation's
- * own host and credential, independent of process.env entirely.
+ * Make `config` this process's configuration. Debug lines written before
+ * there was one (argument parsing, the config dir migration, resolution
+ * itself) are printed now, if ${PREFIX}_DEBUG says so.
  */
-export function ignoreEnvCredentials(): void {
-  for (const name of ['API_KEY', 'JWT', 'ORG']) {
-    process.env[`${_envPrefix}_${name}`] = '';
+export function setConfig(config: Config): void {
+  _config = config;
+  const pending = _pendingDebug;
+  _pendingDebug = [];
+  for (const message of pending) debug(message);
+}
+
+/** This invocation's configuration. Reading it before main() set it is a bug. */
+export function getConfig(): Config {
+  if (!_config) {
+    throw new Error('Configuration read before resolveConfig() set it');
   }
-  _credentialOrgs = {};
+  return _config;
 }
 
-/**
- * Route `crud` through the remote crud MCP server for this invocation:
- * --crud-mcp, or ${PREFIX}_CRUD_MCP=1.
- */
-export function isCrudMcp(): boolean {
-  if (_crudMcpFlag) return true;
-  const env = getPrefixedEnv('CRUD_MCP')?.toLowerCase();
-  return env === '1' || env === 'true';
-}
-
-/**
- * ${PREFIX}_STREAM=1: --stream for every call where it is valid (`call crud
- * postgrestRequest` without --single / --diag / --crud-mcp); ignored elsewhere.
- */
-export function isStreamEnv(): boolean {
-  const env = getPrefixedEnv('STREAM')?.toLowerCase();
-  return env === '1' || env === 'true';
-}
-
-/**
- * The env vars that can name the host — either one satisfies the startup
- * check (as does --host). Credentials are not checked at startup; they are
- * required when a command authenticates.
- */
-export function getRequiredEnvVarNames(): string[] {
-  return [`${_envPrefix}_ORG`, `${_envPrefix}_HOST`];
-}
-
-/**
- * Read an env var using the active prefix (default SEMANTIUS, or whatever
- * --env set). e.g. getPrefixedEnv('TIMEOUT') reads SEMANTIUS_TIMEOUT by
- * default, or PROD_TIMEOUT under `--env PROD`.
- */
-export function getPrefixedEnv(name: string): string | undefined {
-  return process.env[`${_envPrefix}_${name}`];
-}
-
-/**
- * Compose the full env var name for the active prefix. Useful for error
- * messages and help text that need to show the exact var the user must set.
- */
+/** "<PREFIX>_<name>": the variable the active --env prefix reads, for messages. */
 export function prefixedEnvName(name: string): string {
-  return `${_envPrefix}_${name}`;
+  return `${getConfig().prefix}_${name}`;
 }
 
+/** An org id: one DNS label (acme, cli1-bb82). */
+const ORG_ID = /^[a-z0-9-]+$/i;
+
 /**
- * Split an "org:credential" value at the FIRST colon. Safe because none of
- * the credential formats contain a colon (API keys are dash-delimited, JWTs
- * are base64url + dots) and org names are DNS labels. Returns the raw value
- * unchanged when there is no colon or either side is empty (malformed).
+ * Split a credential from the host it is bound to:
+ *
+ * - `<credential>@<target>`: split at the "@", which neither a credential
+ *   (API keys are dash-delimited, JWTs are base64url + dots) nor a host can
+ *   contain. The target is an org id (acme) when it is one DNS label, else a
+ *   host as --host takes it: the app URL (https://tests.semantius.app, or
+ *   without the scheme), which maps to its org, or any other host, with a
+ *   port if it has one (https://semantius.example.com:8443).
+ * - `<org>:<credential>`: split at the FIRST colon. An org is one DNS label:
+ *   anything else before the colon (semantius.example.com:…, a host without
+ *   the "@" form) gives `value` '' and that text as `host`, rather than the
+ *   cloud host of whatever org its first label happens to name;
+ *   resolveConfig reports it (credentialPrefixError).
+ *
+ * `host` is not yet normalized (normalizeHost does that, and refuses a bad
+ * one). It is absent when there is no binding, or a side of it is empty
+ * (malformed: the value is left as it is).
  */
-export function splitOrgPrefix(raw: string): { org?: string; value: string } {
+export function splitCredentialPrefix(raw: string): {
+  host?: string;
+  value: string;
+} {
+  const at = raw.indexOf('@');
+  if (at !== -1) {
+    if (at === 0 || at === raw.length - 1) return { value: raw };
+    const target = raw.slice(at + 1);
+    return {
+      host: ORG_ID.test(target) ? `${target}${CLOUD_SUFFIX}` : target,
+      value: raw.slice(0, at),
+    };
+  }
   const colon = raw.indexOf(':');
   if (colon <= 0 || colon === raw.length - 1) return { value: raw };
-  return { org: raw.slice(0, colon), value: raw.slice(colon + 1) };
+  const org = raw.slice(0, colon);
+  if (!ORG_ID.test(org)) return { host: org, value: '' };
+  return { host: `${org}${CLOUD_SUFFIX}`, value: raw.slice(colon + 1) };
 }
 
 /**
- * The static JWT with any "org:" prefix stripped: from --token / --token-file
- * when given (see setTokenArg), else from ${PREFIX}_JWT. Returns undefined
- * when neither is set. When set, the CLI uses this token directly — no
- * get_cli_token call and no token cache I/O.
+ * A host from --host or the current host (`semantius use`): only a stored
+ * browser session authenticates there. The environment's API key, JWT and
+ * org are not used (resolveConfig): they belong to whatever host they were
+ * set for, not necessarily this one.
  */
-export function getEnvJwt(): string | undefined {
-  if (_tokenArg) return _tokenArg.jwt;
-  const raw = getPrefixedEnv('JWT');
-  if (!raw) return undefined;
-  return splitOrgPrefix(raw).value || undefined;
+function isSessionOnly(host: HostChoice): boolean {
+  return (
+    !!host &&
+    'source' in host &&
+    (host.source === 'flag' || host.source === 'current')
+  );
+}
+
+/** Whether only a stored browser session can authenticate this invocation (isSessionOnly). */
+export function isSessionOnlyHost(): boolean {
+  return isSessionOnly(getConfig().host);
 }
 
 /**
- * Required env vars that are actually missing: a host must be resolvable.
- * Delegates to getHost() so every rung counts — --host, --token, the current
- * host (`semantius use`), ${PREFIX}_HOST and ${PREFIX}_ORG (shell, local or
- * global .env). Returns [${PREFIX}_ORG] when getHost() resolves to null.
- *
- * getHost() can throw (an invalid host, or a bound credential conflicting
- * with --host / ${PREFIX}_HOST): that failure is reported properly by main's
- * own getHostSource() call, which runs first — here it just means "not
- * missing", so a broken host doesn't also print a misleading MISSING_ENV_VAR,
- * and --help / --version (which never call getHostSource()) can still print.
+ * [${PREFIX}_ORG] when nothing names a host, else []. A host that could not
+ * be decided is not "missing": that error is reported on its own.
  */
 export function getMissingRequiredEnvVars(): string[] {
-  let host: string | null;
-  try {
-    host = getHost();
-  } catch {
-    return [];
+  return getConfig().host === null ? [prefixedEnvName('ORG')] : [];
+}
+
+/** The static JWT this invocation sends as-is (--token or ${PREFIX}_JWT), if that is its credential. */
+export function getStaticJwt(): string | undefined {
+  const { credential } = getConfig();
+  return credential?.kind === 'jwt' ? credential.value : undefined;
+}
+
+/** A .env file: where it is, and what it sets. */
+interface EnvFile {
+  path: string;
+  dir: string;
+  vars: Record<string, string>;
+}
+
+function readEnvFile(dir: string): EnvFile | undefined {
+  const path = join(dir, '.env');
+  if (!existsSync(path)) return undefined;
+  return { path, dir, vars: parseDotEnv(readFileSync(path, 'utf8')) };
+}
+
+/** A positive or non-negative integer setting, or undefined when unset or invalid. */
+function intSetting(raw: string | undefined, min: 0 | 1): number | undefined {
+  if (!raw) return undefined;
+  const value = Number.parseInt(raw, 10);
+  return Number.isNaN(value) || value < min ? undefined : value;
+}
+
+function isOn(raw: string | undefined): boolean {
+  const value = raw?.toLowerCase();
+  return value === '1' || value === 'true';
+}
+
+function invalidTokenError(): Error {
+  return new Error(
+    formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_TOKEN',
+      message: '--token requires the form org:jwt or jwt@host',
+      suggestion:
+        'Bind the token to its organization or its host, e.g. acme:eyJ…, eyJ…@acme or eyJ…@semantius.example.com; SEMANTIUS_JWT also accepts a bare token',
+    }),
+  );
+}
+
+/**
+ * An "org:" prefix that is no org id (splitCredentialPrefix). Names where it
+ * came from and the prefix, never the credential.
+ */
+function credentialPrefixError(
+  origin: string,
+  prefix: string,
+  what: string,
+): Error {
+  return new Error(
+    formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: origin === '--token' ? 'INVALID_TOKEN' : 'INVALID_CREDENTIAL',
+      message: `${origin} starts with "${prefix}:", which is no organization id`,
+      suggestion: `Bind it to a host with an "@": <${what}>@${prefix}`,
+    }),
+  );
+}
+
+/**
+ * Build the configuration of one invocation. The only code that reads the
+ * environment, the .env files, the current host and the flags; everything
+ * it decides — the host, the credential, every setting — is decided here,
+ * once.
+ *
+ * Variables come from, first one set wins (a file never overrides one set
+ * before it, not even to ''):
+ *   1. the shell environment
+ *   2. the local .env: ./.env, or when there is none the one beside the program
+ *   3. the global .env: <user config dir>/.env
+ *   4. the .env beside the MCP servers file, only when ./.env does not
+ *      exist; it never sets the host or the credential (HOST, ORG, API_KEY,
+ *      JWT), which belong to the place the invocation runs from
+ *
+ * Bun loads ./.env into the environment before the CLI runs, so a shell value
+ * equal to a file's is taken to come from that file (local before global):
+ * host.ts's per-layer rules then see it where it was written.
+ */
+export function resolveConfig(input: ConfigInput): Config {
+  const prefix = (input.prefix ?? 'SEMANTIUS').toUpperCase();
+  const name = (suffix: string) => `${prefix}_${suffix}`;
+
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(input.env)) {
+    if (value !== undefined) values[key] = value;
   }
-  return host === null ? [`${_envPrefix}_ORG`] : [];
-}
+  // The file each variable was read from (absent: the shell environment).
+  const sources = new Map<string, string>();
 
-/**
- * An org-bound credential: the org its "org:" prefix named, and the env var
- * it came from. Read by host.ts's resolveHostValue (getJwtOrgInfo /
- * getApiKeyOrgInfo) to place it at the right layer of the host-resolution
- * walk and to detect a same-layer conflict with ${PREFIX}_HOST.
- */
-export interface CredentialOrgInfo {
-  org: string;
-  varName: string;
-}
-
-/**
- * Which credential env var(s) carried an "org:" prefix this invocation, and
- * what they were hoisted to. Populated by normalizeCredentialEnv; cleared by
- * ignoreEnvCredentials or suppressCredential (never by a later, now-prefix-
- * less normalizeCredentialEnv call — see its docstring).
- */
-let _credentialOrgs: {
-  apikey?: CredentialOrgInfo;
-  jwt?: CredentialOrgInfo;
-} = {};
-
-/** The org ${PREFIX}_JWT was prefixed with, or undefined if unprefixed/unset. */
-export function getJwtOrgInfo(): CredentialOrgInfo | undefined {
-  return _credentialOrgs.jwt;
-}
-
-/** The org ${PREFIX}_API_KEY was prefixed with, or undefined if unprefixed/unset. */
-export function getApiKeyOrgInfo(): CredentialOrgInfo | undefined {
-  return _credentialOrgs.apikey;
-}
-
-/**
- * Suppress one credential var and forget its org-prefix, because host
- * resolution determined it belongs to a layer the walk never reached (see
- * host.ts's suppressUnreachedCredentials) — set to "" like
- * ignoreEnvCredentials does, so no code path can still pick it up.
- */
-export function suppressCredential(which: 'jwt' | 'apikey'): void {
-  const name = which === 'jwt' ? `${_envPrefix}_JWT` : `${_envPrefix}_API_KEY`;
-  process.env[name] = '';
-  _credentialOrgs[which] = undefined;
-}
-
-/**
- * Normalize credential env vars in place after .env loading:
- *   - Strip an "org:" prefix from ${PREFIX}_API_KEY / ${PREFIX}_JWT and
- *     record it in _credentialOrgs (getJwtOrgInfo/getApiKeyOrgInfo), read by
- *     host.ts's per-layer resolution. Deliberately never writes
- *     ${PREFIX}_ORG itself: that stayed a plain per-layer env var (host.ts's
- *     orgAt reads it directly), so a layer's own bare org — the shell's,
- *     say — is never clobbered by some other, lower-precedence layer's
- *     credential. ${PREFIX}_ORG still ends up set correctly for config
- *     templating (getDefaultConfig's cube URL, REMOTE_CRUD_MCP) on a cloud
- *     host: propagateOrg() sets it from the host that actually won
- *     resolution, once resolution is done. JWT is processed second so its
- *     org beats the API key's in getJwtOrgInfo/getApiKeyOrgInfo's
- *     precedence in host.ts.
- *   - Backfill ${PREFIX}_API_KEY='' whenever it is undefined (JWT-only and
- *     credential-less sessions alike) so the default config's
- *     ${PREFIX}_API_KEY reference substitutes cleanly under strict mode
- *     (undefined would throw; empty string is fine).
- * Idempotent: hoisted values contain no colon and the backfill only fires
- * while API_KEY is undefined, so repeated calls are no-ops — in particular,
- * a second call (loadConfig() runs loadDotEnv again) never wipes the
- * _credentialOrgs a first call already recorded, since by then the env var
- * itself carries no colon to re-hoist.
- */
-export function normalizeCredentialEnv(): void {
-  const apiKeyName = `${_envPrefix}_API_KEY`;
-  const jwtName = `${_envPrefix}_JWT`;
-
-  const hoist = (name: string, key: 'apikey' | 'jwt'): void => {
-    const raw = process.env[name];
-    if (!raw?.includes(':')) return;
-    const { org, value } = splitOrgPrefix(raw);
-    if (!org) return;
-    process.env[name] = value;
-    _credentialOrgs[key] = { org, varName: name };
+  const merge = (file: EnvFile, skip?: ReadonlySet<string>): void => {
+    let loaded = 0;
+    for (const [key, value] of Object.entries(file.vars)) {
+      if (skip?.has(key)) {
+        if (!values[key] && value) {
+          debug(
+            `Ignored ${key} in ${file.path}: the .env beside a config file cannot choose the host or its credential`,
+          );
+        }
+        continue;
+      }
+      if (values[key] === undefined) {
+        values[key] = value;
+        sources.set(key, file.path);
+        loaded++;
+      } else if (!sources.has(key) && values[key] === value) {
+        // Most likely Bun's own load of this file, not the shell.
+        sources.set(key, file.path);
+      }
+    }
+    debug(`Loaded ${loaded} variable(s) from ${file.path}`);
   };
 
-  hoist(apiKeyName, 'apikey');
-  hoist(jwtName, 'jwt');
+  const readFiles = input.readFiles !== false;
+  const read = (dir: string) => (readFiles ? readEnvFile(dir) : undefined);
+  const cwdEnv = read(input.cwd);
+  const execDir = dirname(input.execPath);
+  const local = cwdEnv ?? (execDir !== input.cwd ? read(execDir) : undefined);
+  const userConfigDir = input.userConfigDir ?? getUserConfigDir();
+  const globalPath = join(userConfigDir, '.env');
+  const global = local?.path === globalPath ? undefined : read(userConfigDir);
+  if (local) merge(local);
+  if (global) merge(global);
 
-  if (process.env[apiKeyName] === undefined) {
-    process.env[apiKeyName] = '';
+  const configFromEnv = values[name('CONFIG_PATH')];
+  const explicitConfig = input.configPath || configFromEnv;
+  const configPath = explicitConfig
+    ? resolve(input.cwd, explicitConfig)
+    : readFiles
+      ? getDefaultConfigPaths(input.cwd, input.home ?? homedir()).find((path) =>
+          existsSync(path),
+        )
+      : undefined;
+
+  let beside: EnvFile | undefined;
+  if (readFiles && !cwdEnv && configPath && existsSync(configPath)) {
+    beside = readEnvFile(dirname(configPath));
+    if (beside?.path === local?.path || beside?.path === global?.path) {
+      beside = undefined;
+    }
   }
-}
+  if (beside) {
+    merge(
+      beside,
+      new Set(['HOST', 'ORG', 'API_KEY', 'JWT'].map((suffix) => name(suffix))),
+    );
+  }
 
-/**
- * Whether only a stored browser session can supply credentials for this
- * invocation: the host came from --host or the current host (`semantius
- * use`). There, a bare ${PREFIX}_API_KEY / ${PREFIX}_JWT left over from a
- * project .env is ignored — see ignoreEnvCredentials — never sent anywhere;
- * only the session stored for the host applies.
- */
-export function isSessionOnlyHost(): boolean {
-  const source = getHostSource();
-  return source === 'flag' || source === 'current';
+  const describe = (varName: string): string => {
+    const file = sources.get(varName);
+    return file ? `${varName} (from ${file})` : varName;
+  };
+
+  // The credentials: their "org:" prefix binds them to a host.
+  const keyName = name('API_KEY');
+  const jwtName = name('JWT');
+  const hoist = (varName: string) => {
+    const raw = values[varName];
+    if (!raw) return { value: raw };
+    const { host, value } = splitCredentialPrefix(raw);
+    return host ? { value, binding: { host, varName } } : { value: raw };
+  };
+  const apiKey = hoist(keyName);
+  const jwt = hoist(jwtName);
+
+  let token: { host: string; jwt: string } | undefined;
+  let host: HostChoice = null;
+  let unreached: Array<'jwt' | 'apikey'> = [];
+  if (input.token !== undefined) {
+    const parsed = splitCredentialPrefix(input.token);
+    if (!parsed.host) host = { error: invalidTokenError() };
+    else if (!parsed.value) {
+      host = { error: credentialPrefixError('--token', parsed.host, 'JWT') };
+    } else token = { host: parsed.host, jwt: parsed.value };
+  }
+  if (!host) {
+    try {
+      const chosen = chooseHost({
+        prefix,
+        hostFlag: input.host || undefined,
+        tokenHost: token?.host,
+        currentHost: currentHostOf(prefix) ?? undefined,
+        bindings: { jwt: jwt.binding, apikey: apiKey.binding },
+        layers: {
+          value: (varName) => values[varName],
+          position: (varName) => {
+            if (!values[varName]) return undefined;
+            const file = sources.get(varName);
+            if (!file) return 'shell';
+            return file === local?.path ? 'local' : 'global';
+          },
+          describe,
+          source: (layer) =>
+            layer === 'shell'
+              ? 'env'
+              : layer === 'local'
+                ? local
+                  ? `dotenv:${local.path}`
+                  : 'env'
+                : `dotenv:${globalPath}`,
+        },
+      });
+      host = chosen.host;
+      unreached = chosen.unreached;
+    } catch (error) {
+      host = { error: error as Error };
+    }
+  }
+
+  const sessionOnly = isSessionOnly(host);
+  // The environment's credentials apply (not with --host, the current host
+  // or --token) and the walk reached them.
+  const envCredentials = [
+    { which: 'jwt', hoisted: jwt, what: 'JWT' },
+    { which: 'apikey', hoisted: apiKey, what: 'API key' },
+  ].filter(
+    ({ which }) =>
+      host &&
+      'source' in host &&
+      !sessionOnly &&
+      host.source !== 'token' &&
+      !unreached.includes(which as 'jwt' | 'apikey'),
+  );
+  // An "org:" prefix that is no org id: an error once reached (like a bad
+  // host; one the walk never reached is not consulted).
+  for (const { hoisted, what } of envCredentials) {
+    if (hoisted.binding && !hoisted.value) {
+      host = {
+        error: credentialPrefixError(
+          describe(hoisted.binding.varName),
+          hoisted.binding.host,
+          what,
+        ),
+      };
+      break;
+    }
+  }
+
+  const resolved = host && 'source' in host ? host : undefined;
+  const usable = (
+    which: 'jwt' | 'apikey',
+    value: string | undefined,
+  ): string | undefined =>
+    value && !sessionOnly && !unreached.includes(which) ? value : undefined;
+
+  let credential: Credential | null = null;
+  if (!host || resolved) {
+    const envJwt = usable('jwt', jwt.value);
+    const envKey = usable('apikey', apiKey.value);
+    const jwtCredential: Credential | undefined = token
+      ? { kind: 'jwt', value: token.jwt, origin: '--token' }
+      : envJwt
+        ? { kind: 'jwt', value: envJwt, origin: describe(jwtName) }
+        : undefined;
+    const keyCredential: Credential | undefined = envKey
+      ? { kind: 'apikey', value: envKey, origin: describe(keyName) }
+      : undefined;
+    const forced: AuthFlag | undefined = input.login ? 'oauth' : input.auth;
+    credential =
+      (forced === 'oauth'
+        ? undefined
+        : forced === 'jwt'
+          ? jwtCredential
+          : forced === 'apikey'
+            ? keyCredential
+            : (jwtCredential ?? keyCredential)) ?? null;
+
+    // A bound credential goes to its own host only. The walk compares every
+    // binding against a HOST at its layer, but at the org rung the JWT names
+    // the host: an API key bound elsewhere beside it (--auth apikey) would
+    // otherwise be sent to a host it was not issued for.
+    const binding =
+      credential?.kind === 'apikey'
+        ? apiKey.binding
+        : credential?.kind === 'jwt' && !token
+          ? jwt.binding
+          : undefined;
+    if (resolved && binding && normalizeHost(binding.host) !== resolved.host) {
+      host = {
+        error: new Error(
+          formatCliError({
+            code: ErrorCode.CLIENT_ERROR,
+            type: 'HOST_CONFLICT',
+            message: `${credential?.origin} is bound to ${normalizeHost(binding.host)}, but the host of this invocation is ${resolved.host}`,
+            suggestion: `Use a credential issued for ${resolved.host}, or make ${normalizeHost(binding.host)} the host`,
+          }),
+        ),
+      };
+      credential = null;
+    }
+  }
+
+  const vars: Record<string, string> = { ...values };
+  if (jwt.value !== undefined) vars[jwtName] = jwt.value;
+  vars[keyName] = apiKey.value ?? '';
+  const decided = host && 'source' in host ? host : undefined;
+  if (decided) {
+    for (const which of unreached) {
+      vars[which === 'jwt' ? jwtName : keyName] = '';
+    }
+    if (sessionOnly) {
+      vars[keyName] = '';
+      vars[jwtName] = '';
+      vars[name('ORG')] = '';
+    }
+    if (isCloudHost(decided.host)) {
+      vars[name('ORG')] = orgFromHost(decided.host);
+    } else if (decided.source === 'org') {
+      // A credential bound to a self-hosted host named it: a child process
+      // that sees the stripped credential needs the host beside it.
+      vars[name('HOST')] = decided.host;
+    }
+  }
+
+  const setting = (suffix: string) => values[name(suffix)];
+  const seconds = (suffix: string, min: 0 | 1) => {
+    const value = intSetting(setting(suffix), min);
+    return value === undefined ? undefined : value * 1000;
+  };
+  const loginFlow = setting('LOGIN_FLOW')?.toLowerCase();
+  const strictEnv = setting('STRICT_ENV')?.toLowerCase();
+
+  return {
+    prefix,
+    hostFlag: input.host || undefined,
+    envDir: local?.dir ?? global?.dir ?? beside?.dir,
+    configPath,
+    host,
+    credential,
+    authFlag: input.login ? 'oauth' : input.auth,
+    loginFlow:
+      input.loginFlow ??
+      (loginFlow === 'auto' || loginFlow === 'browser' || loginFlow === 'device'
+        ? loginFlow
+        : undefined),
+    vars,
+    debug: !!setting('DEBUG'),
+    crudMcp: !!input.crudMcp || isOn(setting('CRUD_MCP')),
+    stream: isOn(setting('STREAM')),
+    strictEnv: strictEnv !== 'false' && strictEnv !== '0',
+    // Windows is never daemon-eligible: the daemon relies on POSIX Unix
+    // domain sockets at /tmp/semantius-<uid>/<server>.sock and
+    // process.getuid(), neither of which exists there. Spawning one would
+    // just fail after a ~5 s timeout and fall back to a direct connection.
+    daemon: process.platform !== 'win32' && setting('NO_DAEMON') !== '1',
+    jwtCache: !input.disableJwtCache && !isOn(setting('DISABLE_JWT_CACHE')),
+    timeoutMs: seconds('TIMEOUT', 1) ?? DEFAULT_TIMEOUT_MS,
+    connectTimeoutMs: seconds('CONNECT_TIMEOUT', 0),
+    stdinGraceMs:
+      intSetting(setting('STDIN_GRACE_MS'), 0) ?? DEFAULT_STDIN_GRACE_MS,
+    daemonIdleMs:
+      seconds('DAEMON_TIMEOUT', 1) ?? DEFAULT_DAEMON_TIMEOUT_SECONDS * 1000,
+    sideEffectTimeoutMs:
+      seconds('SIDE_EFFECT_TIMEOUT', 0) ?? DEFAULT_SIDE_EFFECT_TIMEOUT_MS,
+    concurrency: intSetting(setting('CONCURRENCY'), 1) ?? DEFAULT_CONCURRENCY,
+    maxRetries: intSetting(setting('MAX_RETRIES'), 0) ?? DEFAULT_MAX_RETRIES,
+    retryDelayMs:
+      intSetting(setting('RETRY_DELAY'), 1) ?? DEFAULT_RETRY_DELAY_MS,
+    log: { file: setting('LOG_FILE'), levels: setting('LOG_LEVELS') },
+  };
 }
 
 // ============================================================================
@@ -697,191 +970,9 @@ function parseDotEnv(content: string): Record<string, string> {
   return result;
 }
 
-/**
- * Load a single .env file into process.env.
- * Shell environment takes precedence — existing vars are never overwritten.
- * Variables named in `skip` are left out entirely (see selectionVarNames).
- * Returns true if the file was found and read.
- */
-async function loadEnvFile(
-  envPath: string,
-  skip?: ReadonlySet<string>,
-): Promise<boolean> {
-  if (!existsSync(envPath)) return false;
-
-  const content = await Bun.file(envPath).text();
-  const vars = parseDotEnv(content);
-
-  let loaded = 0;
-  for (const [key, value] of Object.entries(vars)) {
-    if (skip?.has(key)) {
-      if (!process.env[key] && value) {
-        debug(
-          `Ignored ${key} in ${envPath}: the .env beside a config file cannot choose the host or its credential`,
-        );
-      }
-      continue;
-    }
-    const current = process.env[key];
-    if (current === undefined) {
-      process.env[key] = value;
-      _envSources.set(key, envPath);
-      loaded++;
-    } else if (
-      !_envSources.has(key) &&
-      (current === value || current === splitOrgPrefix(value).value)
-    ) {
-      // Bun itself loads the working directory's .env before the CLI runs,
-      // so a value that matches this file most likely came from it. This is
-      // the common case for the cwd's own .env (Bun's auto-load and this
-      // search's first local candidate are the same file), so it's trusted
-      // the same way as a definite attribution — including by
-      // getEnvVarPosition's layer resolution in host.ts. The residual risk
-      // (the shell coincidentally exporting the same value a project's own
-      // .env also happens to carry) is caught downstream instead: orgAt
-      // conflict-checks a bare ${PREFIX}_ORG against a credential sharing
-      // its layer, the same way checkSameLayerConflict does for
-      // ${PREFIX}_HOST, so a genuine disagreement still surfaces as
-      // HOST_CONFLICT rather than silently picking one side.
-      _envSources.set(key, envPath);
-    }
-  }
-
-  debug(`Loaded ${loaded} variable(s) from ${envPath}`);
-  return true;
-}
-
-// The .env file each variable was loaded from (absent: shell environment).
-const _envSources = new Map<string, string>();
-
-/**
- * "NAME" or "NAME (from <path>)" — where a variable's value came from, for
- * errors about it (e.g. an API key from a forgotten project .env).
- */
-export function describeEnvVar(name: string): string {
-  const file = _envSources.get(name);
-  return file ? `${name} (from ${file})` : name;
-}
-
-/** Which of the three places host.ts's resolveHostValue checks a variable's value came from. */
-export type EnvPosition = 'shell' | 'local' | 'global';
-
-/**
- * Where a variable's current value came from: the shell environment, the one
- * local .env file that was actually loaded (see getLocalEnvPath), or the
- * global one (see getGlobalEnvPath) — or undefined when the variable is unset
- * (or "", which the rest of the CLI already treats as unset throughout).
- * Only these two files are ever loaded, so any attributed path that isn't
- * the local one must be the global one.
- */
-export function getEnvVarPosition(name: string): EnvPosition | undefined {
-  if (!process.env[name]) return undefined;
-  const source = _envSources.get(name);
-  if (!source) return 'shell';
-  return source === _localEnvPath ? 'local' : 'global';
-}
-
-/**
- * Set a variable the CLI derives from another one, attributed to the same
- * place as `sameSourceAs` — so getEnvVarPosition, and with it host.ts's
- * per-layer resolution, finds it where its origin was rather than in the
- * shell. Without `sameSourceAs`, or when that variable came from the shell,
- * the derived value counts as a shell value too.
- */
-export function setDerivedEnv(
-  name: string,
-  value: string,
-  sameSourceAs?: string,
-): void {
-  process.env[name] = value;
-  const source = sameSourceAs ? _envSources.get(sameSourceAs) : undefined;
-  if (source) _envSources.set(name, source);
-  else _envSources.delete(name);
-}
-
-// Directory of the first .env file that was actually loaded (local or,
-// failing that, global). Used by the logger to resolve bare
-// SEMANTIUS_LOG_FILE filenames next to the project's .env.
-let _loadedEnvDir: string | undefined;
-
-export function getLoadedEnvDir(): string | undefined {
-  return _loadedEnvDir;
-}
-
-// The one local .env file actually loaded this run (cwd / config-file dir /
-// exe dir, first found), if any — distinct from _loadedEnvDir, which also
-// ends up pointing at the *global* dir when no local file exists.
-let _localEnvPath: string | undefined;
-
-/** The local .env file that was actually loaded this run, or undefined if none was found. */
-export function getLocalEnvPath(): string | undefined {
-  return _localEnvPath;
-}
-
 /** `<user config dir>/.env` — always the global candidate, whether or not it exists. */
 export function getGlobalEnvPath(): string {
   return join(getUserConfigDir(), '.env');
-}
-
-/**
- * The variables that choose the host and its credential:
- * ${PREFIX}_HOST, _ORG, _API_KEY and _JWT. main() settles both from the first
- * loadDotEnv() call, before any command loads its config file; the .env
- * beside that file is read only afterwards, by loadConfig. A value from it
- * would come too late to be used consistently — ${PREFIX}_API_KEY is
- * backfilled to '' by then, so it could never apply, while a ${PREFIX}_HOST
- * would switch the host halfway through the run, after `whoami` has already
- * printed the old one. So that file supplies none of them.
- */
-function selectionVarNames(): ReadonlySet<string> {
-  return new Set(['HOST', 'ORG', 'API_KEY', 'JWT'].map(prefixedEnvName));
-}
-
-/**
- * Load .env files and populate process.env.
- * Shell environment takes precedence — existing vars are never overwritten.
- *
- * Search order (first local .env found wins; user config dir always checked as fallback):
- *   1. Current working directory
- *   2. searchDir (the config file's directory; only loadConfig passes it)
- *   3. Executable directory (for installs where binary lives next to .env)
- *   4. User config dir (~/.config/semantius/cli on Linux/macOS, %APPDATA%\semantius\cli on Windows)
- *
- * The searchDir .env fills every variable that is still unset — a ${VAR} the
- * config file refers to, a timeout — except those that choose the host and
- * its credential (selectionVarNames).
- */
-export async function loadDotEnv(searchDir?: string): Promise<void> {
-  const execDir = dirname(process.execPath);
-  const localDirs = [process.cwd(), searchDir, execDir].filter(
-    Boolean,
-  ) as string[];
-  const seen = new Set<string>();
-
-  // Load the first local .env found (project/install-specific takes precedence)
-  for (const dir of localDirs) {
-    const envPath = join(dir, '.env');
-    if (seen.has(envPath)) continue;
-    seen.add(envPath);
-    const skip = dir === searchDir ? selectionVarNames() : undefined;
-    if (await loadEnvFile(envPath, skip)) {
-      if (!_loadedEnvDir) _loadedEnvDir = dir;
-      if (!_localEnvPath) _localEnvPath = envPath;
-      break;
-    }
-  }
-
-  // Always try user config dir as global fallback for any unset vars
-  const userConfigDir = getUserConfigDir();
-  const userConfigEnvPath = join(userConfigDir, '.env');
-  if (!seen.has(userConfigEnvPath)) {
-    const loaded = await loadEnvFile(userConfigEnvPath);
-    if (loaded && !_loadedEnvDir) _loadedEnvDir = userConfigDir;
-  }
-
-  // Hoist "org:" credential prefixes and backfill for JWT-only mode. Runs on
-  // every loadDotEnv call (main + loadConfig) — idempotent by design.
-  normalizeCredentialEnv();
 }
 
 // ============================================================================
@@ -912,154 +1003,22 @@ export const DEFAULT_DAEMON_TIMEOUT_SECONDS = 300; // 5 minutes idle timeout
 // request timeout applies to reading the rest.
 export const DEFAULT_STDIN_GRACE_MS = 500;
 
+// How long a command waits, before it exits, for the schema-cache refreshes
+// its entity and field changes set off (see resetSchemaCache.ts).
+export const DEFAULT_SIDE_EFFECT_TIMEOUT_MS = 10_000;
+
 /**
- * Debug logging utility - only logs when <PREFIX>_DEBUG is set
+ * A debug line on stderr, when <PREFIX>_DEBUG is set. Lines written before
+ * the configuration exists wait for it (see setConfig).
  */
 export function debug(message: string): void {
-  if (getPrefixedEnv('DEBUG')) {
+  if (!_config) {
+    _pendingDebug.push(message);
+    return;
+  }
+  if (_config.debug) {
     console.error(`[semantius] ${message}`);
   }
-}
-
-/**
- * Get configured timeout in milliseconds
- * @env <PREFIX>_TIMEOUT - timeout in seconds (default: 1800 = 30 minutes)
- */
-export function getTimeoutMs(): number {
-  const envTimeout = getPrefixedEnv('TIMEOUT');
-  if (envTimeout) {
-    const seconds = Number.parseInt(envTimeout, 10);
-    if (!Number.isNaN(seconds) && seconds > 0) {
-      return seconds * 1000;
-    }
-  }
-  return DEFAULT_TIMEOUT_MS;
-}
-
-/**
- * Get the ceiling on a single HTTP connect attempt, in milliseconds.
- * Separate from <PREFIX>_TIMEOUT, which is the budget for a whole operation
- * including retries: without a per-attempt bound a reachable-but-stalled
- * server hangs the CLI indefinitely, since client.connect() never settles.
- * @env <PREFIX>_CONNECT_TIMEOUT - seconds (default: 60, use 0 to disable)
- */
-export function getConnectTimeoutMs(): number {
-  return getConnectTimeoutOverrideMs() ?? DEFAULT_CONNECT_TIMEOUT_MS;
-}
-
-/**
- * <PREFIX>_CONNECT_TIMEOUT in milliseconds when it is set (0 = disabled), or
- * undefined when it is not. getConnectTimeoutMs() cannot tell "unset" from
- * "60": a login's requests wait longer than 60 s by default (see
- * src/auth/reach.ts), and only an explicit setting overrides that.
- */
-export function getConnectTimeoutOverrideMs(): number | undefined {
-  const envTimeout = getPrefixedEnv('CONNECT_TIMEOUT');
-  if (envTimeout) {
-    const seconds = Number.parseInt(envTimeout, 10);
-    if (!Number.isNaN(seconds) && seconds >= 0) {
-      return seconds * 1000;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Get the first-byte grace period for reading piped stdin, in milliseconds.
- * This is a short detection window (separate from the request timeout) that
- * answers "is anything actually being piped in?". If neither a byte nor EOF
- * arrives within it, there is no piped input and we proceed with empty args
- * instead of hanging on an inherited, open-but-idle stdin pipe.
- * @env <PREFIX>_STDIN_GRACE_MS - grace period in ms (default: 500)
- */
-export function getStdinGraceMs(): number {
-  const envGrace = getPrefixedEnv('STDIN_GRACE_MS');
-  if (envGrace) {
-    const ms = Number.parseInt(envGrace, 10);
-    if (!Number.isNaN(ms) && ms >= 0) {
-      return ms;
-    }
-  }
-  return DEFAULT_STDIN_GRACE_MS;
-}
-
-/**
- * Get concurrency limit for parallel server connections
- * @env <PREFIX>_CONCURRENCY - max parallel connections (default: 5)
- */
-export function getConcurrencyLimit(): number {
-  const envConcurrency = getPrefixedEnv('CONCURRENCY');
-  if (envConcurrency) {
-    const limit = Number.parseInt(envConcurrency, 10);
-    if (!Number.isNaN(limit) && limit > 0) {
-      return limit;
-    }
-  }
-  return DEFAULT_CONCURRENCY;
-}
-
-/**
- * Get max retry attempts for transient failures
- * @env <PREFIX>_MAX_RETRIES - max retry attempts (default: 3, use 0 to disable retries)
- */
-export function getMaxRetries(): number {
-  const envRetries = getPrefixedEnv('MAX_RETRIES');
-  if (envRetries) {
-    const retries = Number.parseInt(envRetries, 10);
-    if (!Number.isNaN(retries) && retries >= 0) {
-      return retries;
-    }
-  }
-  return DEFAULT_MAX_RETRIES;
-}
-
-/**
- * Get base delay for retry backoff in milliseconds
- * @env <PREFIX>_RETRY_DELAY - base delay in milliseconds (default: 1000)
- */
-export function getRetryDelayMs(): number {
-  const envDelay = getPrefixedEnv('RETRY_DELAY');
-  if (envDelay) {
-    const delay = Number.parseInt(envDelay, 10);
-    if (!Number.isNaN(delay) && delay > 0) {
-      return delay;
-    }
-  }
-  return DEFAULT_RETRY_DELAY_MS;
-}
-
-// ============================================================================
-// Daemon Configuration
-// ============================================================================
-
-/**
- * Check if daemon mode is enabled
- * @env <PREFIX>_NO_DAEMON - set to "1" to disable daemon, force fresh connections
- *
- * Windows is never daemon-eligible: the implementation relies on POSIX Unix
- * domain sockets at /tmp/semantius-<uid>/<server>.sock and process.getuid(),
- * neither of which exists on Windows. Attempting to spawn would just fail
- * after a ~5s timeout and fall back to direct connections anyway, so we
- * skip the spawn churn and go direct immediately.
- */
-export function isDaemonEnabled(): boolean {
-  if (process.platform === 'win32') return false;
-  return getPrefixedEnv('NO_DAEMON') !== '1';
-}
-
-/**
- * Get daemon idle timeout in milliseconds
- * @env <PREFIX>_DAEMON_TIMEOUT - timeout in seconds (default: 300)
- */
-export function getDaemonTimeoutMs(): number {
-  const envTimeout = getPrefixedEnv('DAEMON_TIMEOUT');
-  if (envTimeout) {
-    const seconds = Number.parseInt(envTimeout, 10);
-    if (!Number.isNaN(seconds) && seconds > 0) {
-      return seconds * 1000;
-    }
-  }
-  return DEFAULT_DAEMON_TIMEOUT_SECONDS * 1000;
 }
 
 /**
@@ -1125,26 +1084,15 @@ export function getConfigHash(config: object): string {
 }
 
 /**
- * Check if strict environment variable mode is enabled
- * @env <PREFIX>_STRICT_ENV - set to "false" to warn instead of error (default: true)
+ * Substitute ${VAR} references in a string from the invocation's environment
+ * (Config.vars). Strict by default: a variable that is not set is an error;
+ * <PREFIX>_STRICT_ENV=false warns and substitutes ''.
  */
-function isStrictEnvMode(): boolean {
-  const value = getPrefixedEnv('STRICT_ENV')?.toLowerCase();
-  return value !== 'false' && value !== '0';
-}
-
-/**
- * Substitute environment variables in a string
- * Supports ${VAR_NAME} syntax
- *
- * By default (strict mode), throws an error when referenced env var is not set.
- * Set <PREFIX>_STRICT_ENV=false to warn instead of error.
- */
-function substituteEnvVars(value: string): string {
+function substituteEnvVars(value: string, config: Config): string {
   const missingVars: string[] = [];
 
   const result = value.replace(/\$\{([^}]+)\}/g, (match, varName) => {
-    const envValue = process.env[varName];
+    const envValue = config.vars[varName];
     if (envValue === undefined) {
       missingVars.push(varName);
       return '';
@@ -1156,7 +1104,7 @@ function substituteEnvVars(value: string): string {
     const varList = missingVars.map((v) => `\${${v}}`).join(', ');
     const message = `Missing environment variable${missingVars.length > 1 ? 's' : ''}: ${varList}`;
 
-    if (isStrictEnvMode()) {
+    if (config.strictEnv) {
       throw new Error(
         formatCliError({
           code: ErrorCode.CLIENT_ERROR,
@@ -1177,17 +1125,17 @@ function substituteEnvVars(value: string): string {
 /**
  * Recursively substitute environment variables in an object
  */
-function substituteEnvVarsInObject<T>(obj: T): T {
+function substituteEnvVarsInObject<T>(obj: T, config: Config): T {
   if (typeof obj === 'string') {
-    return substituteEnvVars(obj) as T;
+    return substituteEnvVars(obj, config) as T;
   }
   if (Array.isArray(obj)) {
-    return obj.map(substituteEnvVarsInObject) as T;
+    return obj.map((item) => substituteEnvVarsInObject(item, config)) as T;
   }
   if (obj && typeof obj === 'object') {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj)) {
-      result[key] = substituteEnvVarsInObject(value);
+      result[key] = substituteEnvVarsInObject(value, config);
     }
     return result as T;
   }
@@ -1201,7 +1149,7 @@ function substituteEnvVarsInObject<T>(obj: T): T {
  * References env vars based on the current env prefix (default: SEMANTIUS).
  */
 export function getDefaultConfig(): McpServersConfig {
-  const prefix = _envPrefix;
+  const { prefix } = getConfig();
   const mcpServers: Record<string, ServerConfig> = {
     crud: { postgrest: true },
   };
@@ -1222,13 +1170,18 @@ export function getDefaultConfig(): McpServersConfig {
  * because its ${PREFIX}_ORG / ${PREFIX}_API_KEY references follow the active
  * --env prefix; returned with env vars substituted.
  */
-export const REMOTE_CRUD_MCP = (): HttpServerConfig =>
-  substituteEnvVarsInObject<HttpServerConfig>({
-    url: `https://\${${_envPrefix}_ORG}.semantius.ai/mcp`,
-    headers: {
-      'x-api-key': `\${${_envPrefix}_API_KEY}`,
+export const REMOTE_CRUD_MCP = (): HttpServerConfig => {
+  const config = getConfig();
+  return substituteEnvVarsInObject<HttpServerConfig>(
+    {
+      url: `https://\${${config.prefix}_ORG}.semantius.ai/mcp`,
+      headers: {
+        'x-api-key': `\${${config.prefix}_API_KEY}`,
+      },
     },
-  });
+    config,
+  );
+};
 
 /**
  * --crud-mcp: a local-layer `crud` entry becomes the remote crud MCP server
@@ -1237,37 +1190,23 @@ export const REMOTE_CRUD_MCP = (): HttpServerConfig =>
  */
 function applyCrudMcp(config: McpServersConfig): McpServersConfig {
   const crud = config.mcpServers.crud;
-  if (!isCrudMcp() || !crud || !isPostgrestServer(crud)) return config;
+  if (!getConfig().crudMcp || !crud || !isPostgrestServer(crud)) return config;
   const { postgrest: _postgrest, ...filters } = crud;
   config.mcpServers.crud = { ...REMOTE_CRUD_MCP(), ...filters };
   return config;
 }
 
 /**
- * Get default config search paths
+ * Where an MCP servers file is looked for when none is named
  */
-function getDefaultConfigPaths(): string[] {
-  const paths: string[] = [];
-  const home = homedir();
-
-  // Current directory
-  paths.push(resolve('./mcp_servers.json'));
-
-  // Home directory variants
-  paths.push(join(home, '.mcp_servers.json'));
-  paths.push(join(home, '.config', 'mcp', 'mcp_servers.json'));
-
-  return paths;
-}
-
-// Most recently loaded config. Used by the JWT-cache layer in client.ts to
-// locate a server (typically "crud") that can issue tokens via get_cli_token
-// when the cache misses, without threading the whole config object through
-// every command handler.
-let _lastLoadedConfig: McpServersConfig | undefined;
-
-export function getLastLoadedConfig(): McpServersConfig | undefined {
-  return _lastLoadedConfig;
+function getDefaultConfigPaths(cwd: string, home: string): string[] {
+  return [
+    // Current directory
+    resolve(cwd, 'mcp_servers.json'),
+    // Home directory variants
+    join(home, '.mcp_servers.json'),
+    join(home, '.config', 'mcp', 'mcp_servers.json'),
+  ];
 }
 
 /**
@@ -1292,55 +1231,45 @@ function injectBuiltinServers(config: McpServersConfig): McpServersConfig {
   return config;
 }
 
+// The servers each configuration loads, read once: the commands, and the
+// JWT-cache layer in client.ts looking for a server that issues tokens
+// (get_cli_token), ask for them separately. A loaded entry is not frozen:
+// connecting writes back what it resolved (see connectLocalCrud).
+const _servers = new WeakMap<Config, Promise<McpServersConfig>>();
+
 /**
- * Load and parse MCP servers configuration
+ * The MCP servers of this invocation: its file (Config.configPath) with
+ * ${VAR} references substituted, or the built-in default when there is none.
+ * Read when a command first needs them, so a broken file fails only the
+ * commands that use servers.
  */
-export async function loadConfig(
-  explicitPath?: string,
-): Promise<McpServersConfig> {
-  let configPath: string | undefined;
-
-  // Check explicit path from argument or environment
-  const envConfigPath = getPrefixedEnv('CONFIG_PATH');
-  if (explicitPath) {
-    configPath = resolve(explicitPath);
-  } else if (envConfigPath) {
-    configPath = resolve(envConfigPath);
+export function loadServers(): Promise<McpServersConfig> {
+  const config = getConfig();
+  let servers = _servers.get(config);
+  if (!servers) {
+    servers = readServers(config);
+    _servers.set(config, servers);
   }
+  return servers;
+}
 
-  // If explicit path provided, it must exist
-  if (configPath) {
-    if (!existsSync(configPath)) {
-      throw new Error(formatCliError(configNotFoundError(configPath)));
-    }
-  } else {
-    // Search default paths
-    const searchPaths = getDefaultConfigPaths();
-    for (const path of searchPaths) {
-      if (existsSync(path)) {
-        configPath = path;
-        break;
-      }
-    }
-
-    if (!configPath) {
-      // No config file found — use built-in default config
-      debug('No config file found; using built-in default config');
-      await loadDotEnv();
-      const defaults = applyCrudMcp(
-        injectBuiltinServers(substituteEnvVarsInObject(getDefaultConfig())),
-      );
-      _lastLoadedConfig = defaults;
-      return defaults;
-    }
+async function readServers(settings: Config): Promise<McpServersConfig> {
+  const configPath = settings.configPath;
+  if (!configPath) {
+    debug('No config file found; using built-in default config');
+    return applyCrudMcp(
+      injectBuiltinServers(
+        substituteEnvVarsInObject(getDefaultConfig(), settings),
+      ),
+    );
   }
-
-  // Load .env from the config file's directory (before env var substitution)
-  await loadDotEnv(join(configPath, '..'));
+  // A file named by -c or <PREFIX>_CONFIG_PATH must exist.
+  if (!existsSync(configPath)) {
+    throw new Error(formatCliError(configNotFoundError(configPath)));
+  }
 
   // Read and parse config
-  const file = Bun.file(configPath);
-  const content = await file.text();
+  const content = await Bun.file(configPath).text();
 
   let config: McpServersConfig;
   try {
@@ -1443,13 +1372,9 @@ export async function loadConfig(
     }
   }
 
-  // Substitute environment variables
-  config = applyCrudMcp(
-    injectBuiltinServers(substituteEnvVarsInObject(config)),
+  return applyCrudMcp(
+    injectBuiltinServers(substituteEnvVarsInObject(config, settings)),
   );
-
-  _lastLoadedConfig = config;
-  return config;
 }
 
 /**

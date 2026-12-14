@@ -75,7 +75,7 @@ async function runCli(
   args: string[],
   env: Record<string, string> = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  // Strip these out entirely (not blank them): loadDotEnv only fills a var
+  // Strip these out entirely (not blank them): a .env only fills a var
   // that is `undefined` in the child's env, so setting them to '' here would
   // block a project .env — which these acceptance tests rely on — from ever
   // loading. Stripped from `...process.env` rather than never spreading it,

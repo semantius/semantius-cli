@@ -35,7 +35,7 @@
 
 import { appendFileSync, closeSync, openSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
-import { getLoadedEnvDir, getPrefixedEnv, getUserConfigDir } from './config.js';
+import { getConfig, getUserConfigDir } from './config.js';
 
 interface LogEntry {
   ts: string;
@@ -171,20 +171,14 @@ function resolveLogPath(value: string): string {
     return resolve(value);
   }
 
-  const baseDir = getLoadedEnvDir() ?? getUserConfigDir();
+  const baseDir = getConfig().envDir ?? getUserConfigDir();
   return resolve(baseDir, value);
 }
 
 /**
- * Install the exit-time logger as early as possible. Reads <PREFIX>_LOG_FILE
- * from the shell environment now; if it isn't set yet (e.g. only present in
- * .env), call enableFromEnv() again after loadDotEnv. Idempotent.
- *
- * The log file path is resolved lazily at write time, so bare filenames still
- * land next to the .env even though we install before loadDotEnv runs.
- *
- * The env prefix must be set (setEnvPrefix) before calling this if you want
- * custom-prefix log files to capture early-exit paths.
+ * Install the exit-time logger, then turn it on as the configuration says
+ * (enableLogging, with its defaults). Idempotent. Called by main() once the
+ * configuration is set, before anything that can fail is reported.
  */
 export function initLogger(): void {
   if (_installed) return;
@@ -210,24 +204,23 @@ export function initLogger(): void {
     writeLogEntry(code);
   });
 
-  enableFromEnv();
+  enableLogging(true);
 }
 
 /**
- * Re-check <PREFIX>_LOG_FILE and enable logging if it was set after initLogger
- * ran (typical when LOG_FILE is defined in .env, not the shell). Safe to call
- * multiple times.
+ * Enable logging when the configuration asks for it (<PREFIX>_LOG_FILE /
+ * <PREFIX>_LOG_LEVELS, from the shell or any .env). Safe to call more than
+ * once.
  *
- * When `applyDefaults` is true (the post-loadDotEnv call), <PREFIX>_LOG_LEVELS
- * being set is enough to enable logging even without an explicit LOG_FILE:
+ * With `applyDefaults` (the CLI itself; a daemon is handed its file),
+ * <PREFIX>_LOG_LEVELS alone is enough to enable logging:
  *   - if a .env was loaded → file defaults to `<envDir>/semantius.log`
  *   - else (shell-only env) → entries are written to stderr
  */
-export function enableFromEnv(applyDefaults = false): void {
+export function enableLogging(applyDefaults: boolean): void {
   if (_enabled) return;
 
-  const explicitFile = getPrefixedEnv('LOG_FILE');
-  const levels = getPrefixedEnv('LOG_LEVELS');
+  const { file: explicitFile, levels } = getConfig().log;
 
   if (explicitFile) {
     const resolved = resolveLogPath(explicitFile);
@@ -250,7 +243,7 @@ export function enableFromEnv(applyDefaults = false): void {
   if (!applyDefaults || !levels) return;
 
   // LOG_LEVELS set without LOG_FILE: pick a sensible default destination.
-  const envDir = getLoadedEnvDir();
+  const { envDir } = getConfig();
   if (envDir) {
     const defaultName = 'semantius.log';
     const resolved = resolveLogPath(defaultName);
@@ -282,10 +275,8 @@ export function enableFromEnv(applyDefaults = false): void {
 /**
  * Absolute path of the active log file, or undefined when logging is disabled
  * or writing to stderr. Lets the daemon spawner hand the exact destination to
- * the daemon process, which cannot re-derive it itself: the daemon loads no
- * .env (bare filenames would resolve to the wrong directory) and always runs
- * under the default SEMANTIUS env prefix (custom --env prefixes would not be
- * read).
+ * the daemon process: a bare file name resolves next to the .env that was
+ * loaded, which need not be where the daemon starts.
  */
 export function getResolvedLogFilePath(): string | undefined {
   if (!_enabled || !_logFileValue) return undefined;

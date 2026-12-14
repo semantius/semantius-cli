@@ -16,10 +16,8 @@ import {
   debug,
   safeClose,
 } from '../../../../client.js';
-import { REMOTE_CRUD_MCP, getPrefixedEnv } from '../../../../config.js';
+import { REMOTE_CRUD_MCP, getConfig } from '../../../../config.js';
 import { getCurrentHost } from '../../../../local-tools/crud/context.js';
-
-const DEFAULT_SIDE_EFFECT_TIMEOUT_MS = 10_000;
 
 const pending = new Set<Promise<unknown>>();
 
@@ -76,20 +74,13 @@ async function refreshRemoteSchemaCache(token: string): Promise<unknown> {
   }
 }
 
-/** ${PREFIX}_SIDE_EFFECT_TIMEOUT (seconds), default 10 s. */
-function sideEffectTimeoutMs(): number {
-  const seconds = Number.parseInt(getPrefixedEnv('SIDE_EFFECT_TIMEOUT') ?? '', 10);
-  return Number.isNaN(seconds) || seconds < 0
-    ? DEFAULT_SIDE_EFFECT_TIMEOUT_MS
-    : seconds * 1000;
-}
-
 /**
  * Wait for in-flight schema-cache refreshes, at most `timeoutMs`. Their
  * failures are already logged under ${PREFIX}_DEBUG and never fail the command.
  */
 export async function drainPendingSideEffects(
-  timeoutMs = sideEffectTimeoutMs(),
+  // ${PREFIX}_SIDE_EFFECT_TIMEOUT (seconds), default 10 s.
+  timeoutMs = getConfig().sideEffectTimeoutMs,
 ): Promise<void> {
   if (pending.size === 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;

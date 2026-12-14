@@ -26,7 +26,7 @@ import {
   sessionName,
   setSecretsForTests,
 } from '../src/auth/storage';
-import { getUserConfigDir, setEnvPrefix, setHostFlag } from '../src/config';
+import { getUserConfigDir } from '../src/config';
 import { getHostCachePath, setHostCacheDirForTests } from '../src/host';
 import {
   getCurrentHost,
@@ -36,6 +36,7 @@ import {
   setCurrentHost,
   setHostsIndexDirForTests,
 } from '../src/hosts-index';
+import { configForTests } from './helpers/config';
 
 /** An in-memory stand-in for Bun.secrets, same shape as auth.test.ts's. */
 function fakeSecrets(): SecretsApi & { store: Map<string, string> } {
@@ -158,13 +159,10 @@ describe('commands/hosts (in-process)', () => {
     process.env.APPDATA = configDir;
     process.env.LOCALAPPDATA = configDir;
     process.env.HOME = configDir;
-    setEnvPrefix('SEMANTIUS');
-    setHostFlag(undefined);
-    delete process.env.SEMANTIUS_ORG;
-    delete process.env.SEMANTIUS_HOST;
     // hosts-index.ts caches its file in a module variable; APPDATA/HOME just
     // changed, so force it to forget whatever the previous test's dir held.
     setHostsIndexDirForTests(undefined);
+    await configForTests();
     setHostCacheDirForTests(configDir);
     secrets = fakeSecrets();
     setSecretsForTests(secrets);
@@ -174,14 +172,12 @@ describe('commands/hosts (in-process)', () => {
     setSecretsForTests(undefined);
     setHostsIndexDirForTests(undefined);
     setHostCacheDirForTests(undefined);
-    setHostFlag(undefined);
-    delete process.env.SEMANTIUS_ORG;
-    delete process.env.SEMANTIUS_HOST;
     await rm(configDir, { recursive: true, force: true });
   });
 
   describe('hostsCommand', () => {
     test('an empty index hints at "use"', async () => {
+      await configForTests();
       const lines = await captureLog(() => hostsCommand({}));
       expect(lines).toEqual([
         'No hosts yet. Run "semantius use <host>" to sign in to one and make it current.',
@@ -196,6 +192,7 @@ describe('commands/hosts (in-process)', () => {
       await storeSession('acme.semantius.cloud');
       // x.example.com is recorded but has no session: the index and the
       // credential store have drifted apart.
+      await configForTests();
 
       const lines = await captureLog(() => hostsCommand({}));
       const out = lines.join('\n');
@@ -211,7 +208,9 @@ describe('commands/hosts (in-process)', () => {
     test('"current" reflects getHost() / getHostSource() for this directory', async () => {
       recordHost('acme.semantius.cloud', { mode: 'cloud', org: 'acme' });
       setCurrentHost('acme.semantius.cloud');
-      setHostFlag('other.example.com');
+      await configForTests({ host: 'other.example.com' });
+
+      await configForTests();
 
       const lines = await captureLog(() => hostsCommand({}));
       expect(lines.at(-1)).toBe('current: other.example.com (flag)');
@@ -228,7 +227,9 @@ describe('commands/hosts (in-process)', () => {
       // The current host beats SEMANTIUS_ORG now, unlike under the old
       // last-rung design — set it here to prove that, not just to give
       // getHost() something to resolve.
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
+
+      await configForTests();
 
       const lines = await captureLog(() => hostsCommand({ json: true }));
       const parsed = JSON.parse(lines.join('\n'));
@@ -251,6 +252,7 @@ describe('commands/hosts (in-process)', () => {
     });
 
     test('--json with an empty index: still valid JSON, not the plain-text hint', async () => {
+      await configForTests();
       const lines = await captureLog(() => hostsCommand({ json: true }));
       const parsed = JSON.parse(lines.join('\n'));
       expect(parsed).toEqual({ currentHost: null, current: null, hosts: [] });
@@ -265,6 +267,7 @@ describe('commands/hosts (in-process)', () => {
       await mkdir(sessDir, { recursive: true });
 
       expect(sessionsScannedAt()).toBeNull();
+      await configForTests();
       await captureLog(() => hostsCommand({}));
 
       expect(hasHost('x.example.com:8443')).toBe(true);
@@ -272,6 +275,7 @@ describe('commands/hosts (in-process)', () => {
     });
 
     test('does not re-scan on a later call', async () => {
+      await configForTests();
       await captureLog(() => hostsCommand({})); // marks the scan done
       const scannedAt = sessionsScannedAt();
 
@@ -281,6 +285,7 @@ describe('commands/hosts (in-process)', () => {
         'SEMANTIUS_late.example.com',
       );
       await mkdir(lateDir, { recursive: true });
+      await configForTests();
       await captureLog(() => hostsCommand({}));
 
       expect(sessionsScannedAt()).toBe(scannedAt);
@@ -411,20 +416,16 @@ describe('commands/hosts (in-process)', () => {
     // "signs in again" case ends in a recognizable error on every platform,
     // headless Linux included. A forced login flow would bypass that check.
     let savedCi: string | undefined;
-    let savedFlow: string | undefined;
-    beforeEach(() => {
+    beforeEach(async () => {
       requests = [];
       tokenReply = () => Response.json({ error: 'unexpected' }, { status: 500 });
       savedCi = process.env.CI;
-      savedFlow = process.env.SEMANTIUS_LOGIN_FLOW;
       process.env.CI = 'true';
-      delete process.env.SEMANTIUS_LOGIN_FLOW;
+      await configForTests({ env: { SEMANTIUS_LOGIN_FLOW: undefined } });
     });
     afterEach(() => {
       if (savedCi === undefined) delete process.env.CI;
       else process.env.CI = savedCi;
-      if (savedFlow === undefined) delete process.env.SEMANTIUS_LOGIN_FLOW;
-      else process.env.SEMANTIUS_LOGIN_FLOW = savedFlow;
     });
 
     test('a still-fresh access token: success without contacting the host', async () => {

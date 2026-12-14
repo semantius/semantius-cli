@@ -32,22 +32,12 @@ import {
   DEFAULT_TIMEOUT_SECONDS,
   type LoginFlow,
   getGlobalEnvPath,
-  getLoginFlow,
   getMissingRequiredEnvVars,
   getUserConfigDir,
-  ignoreEnvCredentials,
-  isCrudMcp,
-  isSessionOnlyHost,
-  loadDotEnv,
   migrateUserConfigDir,
   prefixedEnvName,
-  setAuthFlag,
-  setCrudMcpFlag,
-  setEnvPrefix,
-  setHostFlag,
-  setLoginFlow,
-  setTokenArg,
-  splitOrgPrefix,
+  resolveConfig,
+  setConfig,
 } from './config.js';
 import { runDaemonFromArgv } from './daemon.js';
 import {
@@ -64,15 +54,9 @@ import {
   getHost,
   getHostMode,
   normalizeHost,
-  propagateOrg,
 } from './host.js';
-import {
-  deleteCachedToken,
-  getCachePath,
-  parseApiKey,
-  setJwtCacheDisabled,
-} from './jwt-cache.js';
-import { enableFromEnv, initLogger, recordError } from './logger.js';
+import { deleteCachedToken, getCachePath, parseApiKey } from './jwt-cache.js';
+import { initLogger, recordError } from './logger.js';
 
 interface ParsedArgs {
   command:
@@ -103,7 +87,7 @@ interface ParsedArgs {
   stream: boolean;
   envPrefix: string;
   host?: string;
-  /** --token <org:jwt | ->; undefined unless the flag was given. */
+  /** --token <org:jwt | jwt@host | ->; undefined unless the flag was given. */
   token?: string;
   tokenFile?: string;
   /** Positional argument for "use"; absent when --clear is given instead. */
@@ -123,6 +107,8 @@ interface ParsedArgs {
   auth?: AuthFlag;
   loginFlow?: LoginFlow;
   login: boolean;
+  /** The first parse error, formatted; reported by main(). */
+  error?: string;
 }
 
 /**
@@ -198,65 +184,9 @@ function parseServerTool(args: string[]): { server: string; tool?: string } {
 }
 
 /**
- * Lightweight scan for --env <prefix> so the logger and env lookups can be
- * configured before the full parseArgs runs (and before it can exit on a
- * parse error). Returns the default 'SEMANTIUS' if --env isn't present or
- * its value is missing/invalid; the full parser will surface the error.
- */
-function findEnvPrefix(args: string[]): string {
-  for (let i = 0; i < args.length - 1; i++) {
-    if (args[i] === '--env') {
-      const value = args[i + 1];
-      if (value && !value.startsWith('-')) {
-        return value.toUpperCase();
-      }
-    }
-  }
-  return 'SEMANTIUS';
-}
-
-/**
- * Lightweight scan for --host <value>, same pattern as findEnvPrefix, so the
- * host is known even on paths where parseArgs returns early (-h, -v) and for
- * the startup host check. The full parser validates the value.
- */
-function findHostFlag(args: string[]): string | undefined {
-  for (let i = 0; i < args.length - 1; i++) {
-    if (args[i] === '--host') {
-      const value = args[i + 1];
-      if (value && !value.startsWith('-')) return value;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Lightweight scan for --token / --token-file, same pattern as findHostFlag.
- * Only the literal form is acted on early (to suppress missingHostWarning on
- * -h / -v paths, which return before parseArgs would see it if the flag comes
- * after -h/-v in argv) — stdin and a file are never read this early; the full
- * resolution after parseArgs handles those, and never runs for help/version.
- */
-function findTokenArgs(args: string[]): {
-  literal?: string;
-  stdin?: boolean;
-  file?: string;
-} {
-  for (let i = 0; i < args.length - 1; i++) {
-    if (args[i] === '--token') {
-      const value = args[i + 1];
-      if (value === '-') return { stdin: true };
-      if (value && !value.startsWith('-')) return { literal: value };
-    } else if (args[i] === '--token-file') {
-      const value = args[i + 1];
-      if (value && !value.startsWith('-')) return { file: value };
-    }
-  }
-  return {};
-}
-
-/**
- * Parse command line arguments
+ * Parse command line arguments. Never exits: the first error is returned in
+ * `error`, with everything parsed so far, so that main() can configure the
+ * invocation (--env above all) before it reports it.
  */
 function parseArgs(args: string[]): ParsedArgs {
   const result: ParsedArgs = {
@@ -278,6 +208,14 @@ function parseArgs(args: string[]): ParsedArgs {
   };
 
   const positional: string[] = [];
+  // -h / -v: help or version, whatever follows. The rest is still parsed,
+  // for --env, --host and --token, but an error after them is not reported.
+  let helpOrVersion: 'help' | 'version' | undefined;
+  /** Record the first parse error; main() reports it once it is configured. */
+  const fail = (message: string): ParsedArgs => {
+    if (!helpOrVersion) result.error ??= message;
+    return result;
+  };
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -285,13 +223,13 @@ function parseArgs(args: string[]): ParsedArgs {
     switch (arg) {
       case '-h':
       case '--help':
-        result.command = 'help';
-        return result;
+        if (!result.error) helpOrVersion ??= 'help';
+        break;
 
       case '-v':
       case '--version':
-        result.command = 'version';
-        return result;
+        if (!result.error) helpOrVersion ??= 'version';
+        break;
 
       case '-d':
       case '--with-descriptions':
@@ -351,13 +289,13 @@ function parseArgs(args: string[]): ParsedArgs {
       case '--auth': {
         const source = args[++i];
         if (!source) {
-          console.error(
+          fail(
             formatCliError(missingArgumentError('--auth', 'jwt|apikey|oauth')),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         if (source !== 'jwt' && source !== 'apikey' && source !== 'oauth') {
-          console.error(
+          fail(
             formatCliError({
               code: ErrorCode.CLIENT_ERROR,
               type: 'INVALID_OPTION',
@@ -365,7 +303,7 @@ function parseArgs(args: string[]): ParsedArgs {
               suggestion: 'Use --auth jwt, --auth apikey or --auth oauth',
             }),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         result.auth = source;
         break;
@@ -374,15 +312,15 @@ function parseArgs(args: string[]): ParsedArgs {
       case '--login-flow': {
         const value = args[++i];
         if (!value) {
-          console.error(
+          fail(
             formatCliError(
               missingArgumentError('--login-flow', 'auto|browser|device'),
             ),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         if (value !== 'auto' && value !== 'browser' && value !== 'device') {
-          console.error(
+          fail(
             formatCliError({
               code: ErrorCode.CLIENT_ERROR,
               type: 'INVALID_OPTION',
@@ -391,7 +329,7 @@ function parseArgs(args: string[]): ParsedArgs {
                 'Use --login-flow auto, --login-flow browser or --login-flow device',
             }),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         result.loginFlow = value;
         break;
@@ -400,16 +338,16 @@ function parseArgs(args: string[]): ParsedArgs {
       case '--host': {
         const host = args[++i];
         if (!host) {
-          console.error(
+          fail(
             formatCliError(missingArgumentError('--host', 'url or hostname')),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         try {
           normalizeHost(host);
         } catch (error) {
-          console.error((error as Error).message);
-          process.exit(ErrorCode.CLIENT_ERROR);
+          fail((error as Error).message);
+          break;
         }
         result.host = host;
         break;
@@ -421,20 +359,20 @@ function parseArgs(args: string[]): ParsedArgs {
         // credential needs async I/O this synchronous parser doesn't do.
         result.token = args[++i];
         if (!result.token) {
-          console.error(
-            formatCliError(missingArgumentError('--token', 'org:jwt or -')),
+          fail(
+            formatCliError(
+              missingArgumentError('--token', 'org:jwt, jwt@host or -'),
+            ),
           );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          break;
         }
         break;
 
       case '--token-file':
         result.tokenFile = args[++i];
         if (!result.tokenFile) {
-          console.error(
-            formatCliError(missingArgumentError('--token-file', 'path')),
-          );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          fail(formatCliError(missingArgumentError('--token-file', 'path')));
+          break;
         }
         break;
 
@@ -442,20 +380,16 @@ function parseArgs(args: string[]): ParsedArgs {
       case '--config':
         result.configPath = args[++i];
         if (!result.configPath) {
-          console.error(
-            formatCliError(missingArgumentError('-c/--config', 'path')),
-          );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          fail(formatCliError(missingArgumentError('-c/--config', 'path')));
+          break;
         }
         break;
 
       case '--env': {
         const prefix = args[++i];
         if (!prefix) {
-          console.error(
-            formatCliError(missingArgumentError('--env', 'prefix')),
-          );
-          process.exit(ErrorCode.CLIENT_ERROR);
+          fail(formatCliError(missingArgumentError('--env', 'prefix')));
+          break;
         }
         result.envPrefix = prefix.toUpperCase();
         break;
@@ -467,10 +401,10 @@ function parseArgs(args: string[]): ParsedArgs {
         if (next !== undefined && /^\d+$/.test(next)) {
           const parsed = Number.parseInt(next, 10);
           if (parsed <= 0) {
-            console.error(
+            fail(
               formatCliError(missingArgumentError('-n', 'positive integer')),
             );
-            process.exit(ErrorCode.CLIENT_ERROR);
+            break;
           }
           result.pingCount = parsed;
           i++;
@@ -483,12 +417,18 @@ function parseArgs(args: string[]): ParsedArgs {
       default:
         // Single '-' is allowed (stdin indicator), but other dash-prefixed args are options
         if (arg.startsWith('-') && arg !== '-') {
-          console.error(formatCliError(unknownOptionError(arg)));
-          process.exit(ErrorCode.CLIENT_ERROR);
+          fail(formatCliError(unknownOptionError(arg)));
+          break;
         }
         positional.push(arg);
     }
   }
+
+  if (helpOrVersion) {
+    result.command = helpOrVersion;
+    return result;
+  }
+  if (result.error) return result;
 
   // No positional args = list all servers (or markdown dump if -md)
   if (positional.length === 0) {
@@ -522,14 +462,12 @@ function parseArgs(args: string[]): ParsedArgs {
     result.command = 'grep';
     result.pattern = positional[1];
     if (!result.pattern) {
-      console.error(formatCliError(missingArgumentError('grep', 'pattern')));
-      process.exit(ErrorCode.CLIENT_ERROR);
+      return fail(formatCliError(missingArgumentError('grep', 'pattern')));
     }
     if (positional.length > 2) {
-      console.error(
+      return fail(
         formatCliError(tooManyArgumentsError('grep', positional.length - 1, 1)),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     return result;
   }
@@ -540,10 +478,9 @@ function parseArgs(args: string[]): ParsedArgs {
     // query as `search_tools "entity relationship"`.
     result.pattern = positional.slice(1).join(' ').trim();
     if (!result.pattern) {
-      console.error(
+      return fail(
         formatCliError(missingArgumentError('search_tools', 'query')),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     return result;
   }
@@ -558,10 +495,9 @@ function parseArgs(args: string[]): ParsedArgs {
 
   if (firstArg === 'ping') {
     if (positional.length > 1) {
-      console.error(
+      return fail(
         formatCliError(tooManyArgumentsError('ping', positional.length - 1, 0)),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     result.command = 'ping';
     return result;
@@ -569,12 +505,11 @@ function parseArgs(args: string[]): ParsedArgs {
 
   if (firstArg === 'whoami') {
     if (positional.length > 1) {
-      console.error(
+      return fail(
         formatCliError(
           tooManyArgumentsError('whoami', positional.length - 1, 0),
         ),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     result.command = 'whoami';
     return result;
@@ -582,12 +517,11 @@ function parseArgs(args: string[]): ParsedArgs {
 
   if (firstArg === 'login' || firstArg === 'logout') {
     if (positional.length > 1) {
-      console.error(
+      return fail(
         formatCliError(
           tooManyArgumentsError(firstArg, positional.length - 1, 0),
         ),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     result.command = firstArg;
     return result;
@@ -595,12 +529,11 @@ function parseArgs(args: string[]): ParsedArgs {
 
   if (firstArg === 'hosts') {
     if (positional.length > 1) {
-      console.error(
+      return fail(
         formatCliError(
           tooManyArgumentsError('hosts', positional.length - 1, 0),
         ),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     result.command = 'hosts';
     return result;
@@ -609,7 +542,7 @@ function parseArgs(args: string[]): ParsedArgs {
   if (firstArg === 'use') {
     if (result.clear) {
       if (positional.length > 1) {
-        console.error(
+        return fail(
           formatCliError({
             code: ErrorCode.CLIENT_ERROR,
             type: 'INVALID_OPTION',
@@ -618,21 +551,18 @@ function parseArgs(args: string[]): ParsedArgs {
               'Use "semantius use --clear" on its own, or "semantius use <host>" without --clear',
           }),
         );
-        process.exit(ErrorCode.CLIENT_ERROR);
       }
       result.command = 'use';
       return result;
     }
     if (positional.length > 2) {
-      console.error(
+      return fail(
         formatCliError(tooManyArgumentsError('use', positional.length - 1, 1)),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
     result.useHost = positional[1];
     if (!result.useHost) {
-      console.error(formatCliError(missingArgumentError('use', 'host')));
-      process.exit(ErrorCode.CLIENT_ERROR);
+      return fail(formatCliError(missingArgumentError('use', 'host')));
     }
     result.command = 'use';
     return result;
@@ -643,10 +573,9 @@ function parseArgs(args: string[]): ParsedArgs {
     const remaining = positional.slice(1);
 
     if (remaining.length === 0) {
-      console.error(
+      return fail(
         formatCliError(missingArgumentError('call', 'server and tool')),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
 
     // Parse server/tool from remaining args
@@ -656,13 +585,11 @@ function parseArgs(args: string[]): ParsedArgs {
     if (!tool) {
       // Check if it was slash format without tool
       if (remaining[0].includes('/') && !remaining[0].split('/')[1]) {
-        console.error(formatCliError(missingArgumentError('call', 'tool')));
-        process.exit(ErrorCode.CLIENT_ERROR);
+        return fail(formatCliError(missingArgumentError('call', 'tool')));
       }
       // Space format with only server
       if (remaining.length < 2) {
-        console.error(formatCliError(missingArgumentError('call', 'tool')));
-        process.exit(ErrorCode.CLIENT_ERROR);
+        return fail(formatCliError(missingArgumentError('call', 'tool')));
       }
     }
 
@@ -693,8 +620,7 @@ function parseArgs(args: string[]): ParsedArgs {
   // =========================================================================
 
   if (isPossibleSubcommand(firstArg)) {
-    console.error(formatCliError(unknownSubcommandError(firstArg)));
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return fail(formatCliError(unknownSubcommandError(firstArg)));
   }
 
   // =========================================================================
@@ -706,10 +632,9 @@ function parseArgs(args: string[]): ParsedArgs {
     const serverName = parts[0];
     const toolName = parts[1] || '';
     const hasArgs = positional.length > 1;
-    console.error(
+    return fail(
       formatCliError(ambiguousCommandError(serverName, toolName, hasArgs)),
     );
-    process.exit(ErrorCode.CLIENT_ERROR);
   }
 
   // =========================================================================
@@ -727,12 +652,11 @@ function parseArgs(args: string[]): ParsedArgs {
 
     if (!looksLikeJson && looksLikeToolName) {
       const hasArgs = positional.length > 2;
-      console.error(
+      return fail(
         formatCliError(
           ambiguousCommandError(serverName, possibleTool, hasArgs),
         ),
       );
-      process.exit(ErrorCode.CLIENT_ERROR);
     }
   }
 
@@ -857,7 +781,9 @@ Credentials (first match wins):
   ${apiKeyVar} (shell, or the same .env file) with no current host set, or use --env <prefix>
   for a second pair.
 
-  An "org:" prefix on ${apiKeyVar} / ${jwtVar} binds it to that org's host. It is only
+  ${apiKeyVar} / ${jwtVar} can name the host they belong to: "<org>:<key>", or
+  "<key>@<org | host>" — an org id (key@acme), the app URL (key@https://acme.semantius.app
+  is org acme) or any other host, with its port (key@semantius.example.com:8443). It is only
   compared against a ${hostVar} or a plain ${orgVar} set alongside it (same shell, or the
   same .env file): naming a *different* host there is a HOST_CONFLICT error. A host
   resolved before that credential is even reached is never compared against it — and the
@@ -865,7 +791,7 @@ Credentials (first match wins):
 
 Hosts:
   The CLI talks to one host per invocation, first match wins: --host, then --token's own
-  org, then the current host ("semantius use", below), then ${hostVar} / ${orgVar} — checked
+  host, then the current host ("semantius use", below), then ${hostVar} / ${orgVar} — checked
   in the shell environment, then the project's .env, then the global .env, host before org
   at each. "semantius use <host>" signs in first if there is no stored session, or the
   stored one can no longer be renewed, then makes <host> the current host, overriding
@@ -905,12 +831,13 @@ Options:
                            credentials stored for that host (see Credentials)
   --auth <source>          Use exactly one credential source: jwt, apikey or oauth (the stored
                            browser session). Not with --host for jwt/apikey — see Credentials
-  --token <org:jwt | ->    A JWT for the invocation, binding it to <org>.semantius.cloud — wins
-                           over the current host and any ${hostVar} / ${orgVar} from the
-                           environment or .env. "-" reads it from stdin; a literal value is
+  --token <org:jwt | jwt@host | ->
+                           A JWT for the invocation, bound to <org>.semantius.cloud or to the
+                           org or host after the "@" — wins over the current host and any
+                           ${hostVar} / ${orgVar} from the environment or .env. "-" reads it from stdin; a literal value is
                            visible in the shell history and process list — prefer "-" or
                            --token-file. Not with --host, --auth apikey/oauth, or --login
-  --token-file <path>      Same as --token, read from a file (org:jwt, trimmed)
+  --token-file <path>      Same as --token, read from a file (org:jwt or jwt@host, trimmed)
   --login                  Sign in first (see --login-flow), then run the command with that session
   --login-flow <mode>      Which grant an interactive login uses: auto (default), browser or
                            device. auto refuses in CI, where nobody can complete a sign-in. When
@@ -966,20 +893,22 @@ Examples:
 Environment Variables (all respect --env <prefix>; default prefix shown):
   ${orgVar.padEnd(28)} Organization on the managed cloud; the host defaults to
                                <org>.semantius.cloud. Required unless ${hostVar}, --host,
-                               --token or the current host is set (an "org:" prefix on the
-                               API key or JWT also supplies it, for whichever of shell,
-                               project .env or global .env that variable is set in)
+                               --token or the current host is set (an API key or JWT written
+                               "org:key" or "key@host" also names the host, for whichever
+                               of shell, project .env or global .env that variable is set in)
   ${hostVar.padEnd(28)} Hostname, same as --host. Checked before ${orgVar} in each of the
                                shell environment, the project .env and the global .env — but
                                only once --host, --token and the current host (see
                                "hosts"/"use") have all left the host unset. <org>.semantius.app
                                / .ai / .io map to <org>.semantius.cloud
   ${apiKeyVar.padEnd(28)} API key for Semantius (needed to call tools unless ${jwtVar} is set).
-                               Value may be "org:key": the prefix names the host like ${orgVar};
+                               Value may be "org:key" or "key@<org | host>" (e.g. key@acme,
+                               key@https://acme.semantius.app): it then names the host;
                                disagreeing with ${orgVar} / ${hostVar} in the same place is a
                                HOST_CONFLICT
   ${jwtVar.padEnd(28)} Static JWT sent as "Authorization: Bearer" directly; skips
                                the token exchange and the token cache. Value may be "org:jwt"
+                               or "jwt@<org | host>"
   SEMANTIUS_CRUD_MCP=1         Same as --crud-mcp
   SEMANTIUS_SIDE_EFFECT_TIMEOUT=N  Max seconds to wait before exiting for the schema-cache
                                refresh that follows entity/field changes (default: 10)
@@ -1036,79 +965,6 @@ function checkRequiredEnvVars(): void {
 }
 
 /**
- * Resolve --token / --token-file into a validated org-bound JWT (setTokenArg).
- * literal / stdin ('-') / file are mutually exclusive by construction (parseArgs
- * only sets one of args.token / args.tokenFile, and '-' is a token value, not a
- * file value). Only the literal form warns — it is the only one that puts the
- * token on the command line.
- */
-async function resolveTokenArg(
-  token: string | undefined,
-  tokenFile: string | undefined,
-): Promise<void> {
-  let literal: string;
-
-  if (tokenFile !== undefined) {
-    let content: string;
-    try {
-      content = readFileSync(tokenFile, 'utf8');
-    } catch (error) {
-      console.error(
-        formatCliError({
-          code: ErrorCode.CLIENT_ERROR,
-          type: 'TOKEN_FILE_UNREADABLE',
-          message: `Could not read --token-file ${tokenFile}: ${(error as Error).message}`,
-          suggestion: 'Check the path and that the file is readable',
-        }),
-      );
-      process.exit(ErrorCode.CLIENT_ERROR);
-    }
-    literal = content.trim();
-    if (!literal) {
-      console.error(
-        formatCliError({
-          code: ErrorCode.CLIENT_ERROR,
-          type: 'TOKEN_FILE_UNREADABLE',
-          message: `--token-file ${tokenFile} is empty`,
-          suggestion: 'The file must contain org:jwt',
-        }),
-      );
-      process.exit(ErrorCode.CLIENT_ERROR);
-    }
-  } else if (token === '-') {
-    literal = (await new Response(Bun.stdin).text()).trim();
-  } else {
-    literal = token as string;
-    process.stderr.write(
-      '[semantius] Warning: --token puts the token on the command line, visible to other processes and the shell history; prefer --token - or --token-file.\n',
-    );
-  }
-
-  const { org, value: jwt } = splitOrgPrefix(literal);
-  if (!org) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_TOKEN',
-        message: '--token requires the form org:jwt',
-        suggestion:
-          'Prefix the token with its organization, e.g. acme:eyJ…; SEMANTIUS_JWT also accepts a bare token',
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
-  }
-
-  try {
-    normalizeHost(`${org}.semantius.cloud`);
-  } catch (error) {
-    console.error((error as Error).message);
-    process.exit(ErrorCode.CLIENT_ERROR);
-  }
-
-  setTokenArg({ org, jwt });
-}
-
-/**
  * Build target string from server and tool
  */
 function buildTarget(server?: string, tool?: string): string {
@@ -1118,59 +974,68 @@ function buildTarget(server?: string, tool?: string): string {
 }
 
 /**
- * Main entry point
+ * Read --token / --token-file: the org:jwt (or jwt@host) text, or why
+ * it could not be read.
+ * literal / stdin ('-') / file are mutually exclusive by construction
+ * (parseArgs only sets one of args.token / args.tokenFile, and '-' is a token
+ * value, not a file value). Only the literal form warns — it is the only one
+ * that puts the token on the command line. resolveConfig checks the form.
  */
-async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-
-  // Resolve --env first so the logger and every env lookup below uses the
-  // right prefix — including for early-exit paths like parse errors.
-  setEnvPrefix(findEnvPrefix(argv));
-  setHostFlag(findHostFlag(argv));
-
-  // Best-effort early --token literal, so a host it would supply doesn't
-  // trigger missingHostWarning on -h / -v paths that return before the full
-  // parseArgs below would see it (see findTokenArgs). The authoritative,
-  // validated resolution — stdin, a file, or this same literal — happens
-  // after parseArgs and never runs for help/version.
-  const earlyToken = findTokenArgs(argv);
-  if (earlyToken.literal) {
-    const { org, value } = splitOrgPrefix(earlyToken.literal);
-    if (org) setTokenArg({ org, jwt: value });
+async function readTokenArg(
+  token: string | undefined,
+  tokenFile: string | undefined,
+): Promise<{ token?: string; error?: string }> {
+  if (tokenFile !== undefined) {
+    let content: string;
+    try {
+      content = readFileSync(tokenFile, 'utf8');
+    } catch (error) {
+      return {
+        error: formatCliError({
+          code: ErrorCode.CLIENT_ERROR,
+          type: 'TOKEN_FILE_UNREADABLE',
+          message: `Could not read --token-file ${tokenFile}: ${(error as Error).message}`,
+          suggestion: 'Check the path and that the file is readable',
+        }),
+      };
+    }
+    const literal = content.trim();
+    if (!literal) {
+      return {
+        error: formatCliError({
+          code: ErrorCode.CLIENT_ERROR,
+          type: 'TOKEN_FILE_UNREADABLE',
+          message: `--token-file ${tokenFile} is empty`,
+          suggestion: 'The file must contain org:jwt or jwt@host',
+        }),
+      };
+    }
+    return { token: literal };
   }
+  if (token === '-') {
+    return { token: (await new Response(Bun.stdin).text()).trim() };
+  }
+  process.stderr.write(
+    '[semantius] Warning: --token puts the token on the command line, visible to other processes and the shell history; prefer --token - or --token-file.\n',
+  );
+  return { token };
+}
 
-  // Install the exit-time logger immediately so even early-exit code paths
-  // (parse errors, missing env vars) get a log entry when <PREFIX>_LOG_FILE
-  // is set in the shell environment.
-  initLogger();
-
-  // Before anything reads hosts.json, the host cache or a stored session: move
-  // what an older version left directly in the vendor directory into this
-  // product's own. One stat when there is nothing to move.
-  migrateUserConfigDir();
-
-  const args = parseArgs(argv);
-
-  // parseArgs's value wins (it's the canonical parser) — re-apply in case
-  // findEnvPrefix's lightweight scan disagrees on edge cases.
-  setEnvPrefix(args.envPrefix);
-  if (args.host !== undefined) setHostFlag(args.host);
-  setCrudMcpFlag(args.crudMcp);
-
+/**
+ * Flags that cannot be combined, or a "-" that two of them would read: the
+ * error to report, or undefined.
+ */
+function optionCombinationError(args: ParsedArgs): string | undefined {
   const tokenFlagLabel =
     args.tokenFile !== undefined ? '--token-file' : '--token';
 
   if (args.token !== undefined && args.tokenFile !== undefined) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: '--token cannot be combined with --token-file',
-        suggestion:
-          'Use --token (literal or -) or --token-file <path>, not both',
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: '--token cannot be combined with --token-file',
+      suggestion: 'Use --token (literal or -) or --token-file <path>, not both',
+    });
   }
 
   // --token's value names its own organization (and so its own host);
@@ -1181,15 +1046,12 @@ async function main(): Promise<void> {
     args.host !== undefined &&
     (args.token !== undefined || args.tokenFile !== undefined)
   ) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `--host cannot be combined with ${tokenFlagLabel}`,
-        suggestion: `${tokenFlagLabel} already names its own host via the token's organization; drop --host`,
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `--host cannot be combined with ${tokenFlagLabel}`,
+      suggestion: `${tokenFlagLabel} already names its own host via the token's org or host prefix; drop --host`,
+    });
   }
 
   // --token / --token-file already supply a JWT: --auth would only be
@@ -1198,30 +1060,24 @@ async function main(): Promise<void> {
     (args.token !== undefined || args.tokenFile !== undefined) &&
     (args.auth === 'apikey' || args.auth === 'oauth')
   ) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `${tokenFlagLabel} cannot be combined with --auth ${args.auth}`,
-        suggestion: `${tokenFlagLabel} supplies its own JWT; drop --auth, or use --auth jwt`,
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `${tokenFlagLabel} cannot be combined with --auth ${args.auth}`,
+      suggestion: `${tokenFlagLabel} supplies its own JWT; drop --auth, or use --auth jwt`,
+    });
   }
 
   if (
     (args.token !== undefined || args.tokenFile !== undefined) &&
     args.login
   ) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `${tokenFlagLabel} cannot be combined with --login`,
-        suggestion: `${tokenFlagLabel} already supplies a credential; drop --login, or drop ${tokenFlagLabel}`,
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `${tokenFlagLabel} cannot be combined with --login`,
+      suggestion: `${tokenFlagLabel} already supplies a credential; drop --login, or drop ${tokenFlagLabel}`,
+    });
   }
 
   // Both would read stdin for different things (the token, the call args).
@@ -1230,30 +1086,24 @@ async function main(): Promise<void> {
     args.command === 'call' &&
     args.args === undefined
   ) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: '--token - and call without inline JSON both read stdin',
-        suggestion:
-          'Pass the JSON inline, or use --token-file / SEMANTIUS_JWT instead of --token -',
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: '--token - and call without inline JSON both read stdin',
+      suggestion:
+        'Pass the JSON inline, or use --token-file / SEMANTIUS_JWT instead of --token -',
+    });
   }
 
   // --login signs in now (the grant is chosen as for `login`) and uses that
   // session for this invocation, even when a JWT / API key is configured.
   if (args.login && args.auth && args.auth !== 'oauth') {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `--login cannot be combined with --auth ${args.auth}`,
-        suggestion: '--login always uses the session it just obtained',
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `--login cannot be combined with --auth ${args.auth}`,
+      suggestion: '--login always uses the session it just obtained',
+    });
   }
 
   // hosts / use dispatch before the pre-flight login below (see there), so
@@ -1261,15 +1111,12 @@ async function main(): Promise<void> {
   // rejected — for "use" it is also ambiguous which host --login would even
   // sign in to, since that is unrelated to the host named on the command line.
   if (args.login && (args.command === 'hosts' || args.command === 'use')) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `--login cannot be combined with "${args.command}"`,
-        suggestion: `Run "semantius login" first, then "semantius ${args.command}"`,
-      }),
-    );
-    process.exit(ErrorCode.CLIENT_ERROR);
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `--login cannot be combined with "${args.command}"`,
+      suggestion: `Run "semantius login" first, then "semantius ${args.command}"`,
+    });
   }
 
   // With --host only credentials stored for that host apply, so --auth can
@@ -1280,52 +1127,95 @@ async function main(): Promise<void> {
     args.host !== undefined &&
     (args.auth === 'jwt' || args.auth === 'apikey')
   ) {
-    console.error(
-      formatCliError({
-        code: ErrorCode.CLIENT_ERROR,
-        type: 'INVALID_OPTION',
-        message: `--auth ${args.auth} cannot be combined with --host`,
-        suggestion: `With --host only the credentials stored for that host are used. Run "semantius login --host ${args.host}", or set ${prefixedEnvName('HOST')} to pair a host with ${prefixedEnvName('API_KEY')}.`,
-      }),
-    );
+    return formatCliError({
+      code: ErrorCode.CLIENT_ERROR,
+      type: 'INVALID_OPTION',
+      message: `--auth ${args.auth} cannot be combined with --host`,
+      suggestion: `With --host only the credentials stored for that host are used. Run "semantius login --host ${args.host}", or set ${args.envPrefix}_HOST to pair a host with ${args.envPrefix}_API_KEY.`,
+    });
+  }
+
+  return undefined;
+}
+
+/**
+ * Main entry point
+ */
+async function main(): Promise<void> {
+  // Before anything reads hosts.json, the host cache or a stored session: move
+  // what an older version left directly in the vendor directory into this
+  // product's own. One stat when there is nothing to move.
+  migrateUserConfigDir();
+
+  const args = parseArgs(process.argv.slice(2));
+  const helpOrVersion = args.command === 'help' || args.command === 'version';
+
+  // --token / --token-file, read for real: never for help/version, which
+  // only take a literal from the command line (no stdin, no file).
+  let error = helpOrVersion
+    ? undefined
+    : (args.error ?? optionCombinationError(args));
+  let token: string | undefined;
+  if (helpOrVersion) {
+    if (args.token !== '-') token = args.token;
+  } else if (
+    !error &&
+    (args.token !== undefined || args.tokenFile !== undefined)
+  ) {
+    const read = await readTokenArg(args.token, args.tokenFile);
+    token = read.token;
+    error = read.error;
+  }
+
+  // The one place the configuration is read: flags, environment, .env files.
+  const config = resolveConfig({
+    prefix: args.envPrefix,
+    host: args.host,
+    token,
+    auth: args.auth,
+    login: args.login,
+    loginFlow: args.loginFlow,
+    crudMcp: args.crudMcp,
+    disableJwtCache: args.disableJwtCache,
+    configPath: args.configPath,
+    env: process.env,
+    cwd: process.cwd(),
+    execPath: process.execPath,
+  });
+  setConfig(config);
+  // The one write: what a child process, Bun itself or a platform check
+  // (CI, BROWSER, NO_COLOR) reads from process.env sees the .env files too.
+  for (const [key, value] of Object.entries(config.vars)) {
+    if (process.env[key] !== value) process.env[key] = value;
+  }
+
+  // The exit-time logger, enabled as the configuration says: from here on
+  // every failure is logged.
+  initLogger();
+
+  if (error) {
+    console.error(error);
     process.exit(ErrorCode.CLIENT_ERROR);
   }
 
-  setAuthFlag(args.login ? 'oauth' : args.auth);
-  setLoginFlow(args.loginFlow);
-
-  if (args.disableJwtCache) {
-    setJwtCacheDisabled(true);
-  }
-
   if (args.command === 'help') {
-    // Load .env early so help can reflect actual missing vars
-    await loadDotEnv();
     printHelp();
     return;
   }
 
   if (args.command === 'version') {
-    await loadDotEnv();
     console.log(`semantius v${VERSION}`);
     const warning = missingHostWarning();
     if (warning) console.log(warning);
     return;
   }
 
-  // --token / --token-file, resolved and validated for real: never for
-  // help/version above, which only ever see the best-effort early literal.
-  if (args.token !== undefined || args.tokenFile !== undefined) {
-    await resolveTokenArg(args.token, args.tokenFile);
+  // A --token that names no host it can use stops here, as before anything
+  // else: with --token the host is the token's alone.
+  if (token !== undefined && config.host && 'error' in config.host) {
+    console.error(config.host.error.message);
+    process.exit(ErrorCode.CLIENT_ERROR);
   }
-
-  // Load .env before checking required env vars (supports .env next to exe)
-  await loadDotEnv();
-
-  // .env may have defined SEMANTIUS_LOG_FILE — enable logging now that it's loaded.
-  // applyDefaults=true: if LOG_LEVELS is set without LOG_FILE, default to
-  // `<envDir>/semantius.log` (or stderr when no .env was loaded).
-  enableFromEnv(true);
 
   // hosts / use dispatch before the host gate below: a machine with no host
   // configured at all (or a conflicting one) must still be able to list what
@@ -1342,41 +1232,18 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Resolve the host before anything else touches the credential env vars: a
-  // HOST_CONFLICT between an org-bound credential and ${PREFIX}_HOST (or a
-  // bare ${PREFIX}_ORG) *at the same layer* is reported inside
-  // isSessionOnlyHost()'s own getHostSource() call (host.ts's
-  // resolveHostValue); a credential whose layer is never reached is
-  // suppressed there too, so it cannot leak into the credential lookups
-  // below either way.
-  //
-  // With --host, or the current host (`semantius use`), only a stored
-  // browser session applies — never the API key / JWT / org from the
-  // environment. --token does not count as session-only: it is itself the
-  // credential for this invocation (see getCredentialSource()), not a host
-  // that only a session can authenticate against.
-  try {
-    if (isSessionOnlyHost()) {
-      ignoreEnvCredentials();
-    }
-  } catch (error) {
-    console.error((error as Error).message);
-    process.exit(ErrorCode.CLIENT_ERROR);
-  }
-
-  // On a cloud host the host's org becomes ${PREFIX}_ORG (the host wins over
-  // an ORG from .env). Also surfaces an invalid ${PREFIX}_HOST early.
-  try {
-    propagateOrg();
-  } catch (error) {
-    console.error((error as Error).message);
+  // A host the configuration could not decide (a HOST_CONFLICT between an
+  // org-bound credential and ${PREFIX}_HOST or a bare ${PREFIX}_ORG at the
+  // same layer, an invalid ${PREFIX}_HOST) is reported before any command.
+  if (config.host && 'error' in config.host) {
+    console.error(config.host.error.message);
     process.exit(ErrorCode.CLIENT_ERROR);
   }
 
   // Validate that a host is configured before running any data command
   checkRequiredEnvVars();
 
-  if (isCrudMcp() && getHostMode() === 'selfhosted') {
+  if (config.crudMcp && getHostMode() === 'selfhosted') {
     console.error(
       'Error [NOT_AVAILABLE]: --crud-mcp needs the Semantius cloud MCP server; self-hosted instances have none',
     );
@@ -1384,7 +1251,7 @@ async function main(): Promise<void> {
   }
 
   if (args.resetCache) {
-    const apiKey = process.env[`${args.envPrefix}_API_KEY`];
+    const apiKey = config.vars[prefixedEnvName('API_KEY')];
     const parsed = parseApiKey(apiKey);
     const host = getHost();
     if (parsed) {
@@ -1419,14 +1286,11 @@ async function main(): Promise<void> {
       await listCommand({
         withDescriptions: args.withDescriptions,
         all: args.all,
-        configPath: args.configPath,
       });
       break;
 
     case 'markdown':
-      await markdownCommand({
-        configPath: args.configPath,
-      });
+      await markdownCommand();
       break;
 
     case 'info':
@@ -1436,7 +1300,6 @@ async function main(): Promise<void> {
         tool: args.tool,
         withDescriptions: args.withDescriptions,
         pretty: args.pretty,
-        configPath: args.configPath,
       });
       break;
 
@@ -1445,7 +1308,6 @@ async function main(): Promise<void> {
         pattern: args.pattern ?? '',
         withDescriptions: args.withDescriptions,
         all: args.all,
-        configPath: args.configPath,
       });
       break;
 
@@ -1454,7 +1316,6 @@ async function main(): Promise<void> {
         query: args.pattern ?? '',
         all: args.all,
         json: args.json,
-        configPath: args.configPath,
       });
       break;
 
@@ -1465,7 +1326,6 @@ async function main(): Promise<void> {
         withDescriptions: args.withDescriptions,
         all: args.all,
         pretty: args.pretty,
-        configPath: args.configPath,
       });
       break;
 
@@ -1473,7 +1333,6 @@ async function main(): Promise<void> {
       await callCommand({
         target: buildTarget(args.server, args.tool),
         args: args.args,
-        configPath: args.configPath,
         diag: args.diag,
         pretty: args.pretty,
         single: args.single,
@@ -1483,13 +1342,12 @@ async function main(): Promise<void> {
 
     case 'ping':
       await pingCommand({
-        configPath: args.configPath,
         count: args.pingCount,
       });
       break;
 
     case 'whoami':
-      await whoamiCommand({ configPath: args.configPath, diag: args.diag });
+      await whoamiCommand({ diag: args.diag });
       break;
 
     case 'login':

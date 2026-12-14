@@ -8,9 +8,9 @@ import { type McpConnection, getConnection, safeClose } from '../client.js';
 import {
   type McpServersConfig,
   type ServerConfig,
-  getLoadedEnvDir,
+  getConfig,
   getServerConfig,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import {
   ErrorCode,
@@ -49,15 +49,11 @@ function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(3)} s`;
 }
 
-export interface IdentityOptions {
-  configPath?: string;
-}
-
-export interface WhoamiOptions extends IdentityOptions {
+export interface WhoamiOptions {
   diag?: boolean;
 }
 
-export interface PingOptions extends IdentityOptions {
+export interface PingOptions {
   count?: number;
 }
 
@@ -116,12 +112,13 @@ function isNetworkFailure(text: string, error?: unknown): boolean {
  * Connect to crud, call getCurrentUser, and return the parsed user object.
  * Throws Error with a pre-formatted CLI message on failure.
  */
-async function fetchCurrentUser(
-  configPath: string | undefined,
-): Promise<{ user: CurrentUser; elapsedMs: number }> {
+async function fetchCurrentUser(): Promise<{
+  user: CurrentUser;
+  elapsedMs: number;
+}> {
   let config: McpServersConfig;
   try {
-    config = await loadConfig(configPath);
+    config = await loadServers();
   } catch (error) {
     throw new Error((error as Error).message);
   }
@@ -244,7 +241,7 @@ export async function pingCommand(options: PingOptions): Promise<void> {
 
   if (count === 1) {
     try {
-      const { elapsedMs } = await fetchCurrentUser(options.configPath);
+      const { elapsedMs } = await fetchCurrentUser();
       console.log(
         `[${localTimeOfDay()}] OK — server responded in ${formatSeconds(elapsedMs)}`,
       );
@@ -266,7 +263,7 @@ export async function pingCommand(options: PingOptions): Promise<void> {
   for (let i = 1; i <= count; i++) {
     const label = `${String(i).padStart(indexWidth, ' ')}/${count}`;
     try {
-      const { elapsedMs } = await fetchCurrentUser(options.configPath);
+      const { elapsedMs } = await fetchCurrentUser();
       successes.push(elapsedMs);
       console.log(
         `[${localTimeOfDay()}] ${label}  OK   ${formatSeconds(elapsedMs)}`,
@@ -325,7 +322,7 @@ async function sessionExpiry(): Promise<string | undefined> {
  * crud/getCurrentUser and prints the key identity fields.
  */
 export async function whoamiCommand(options: WhoamiOptions): Promise<void> {
-  const envDir = getLoadedEnvDir();
+  const envDir = getConfig().envDir;
   const configSource = envDir ?? 'shell environment';
   const ts = localTimestamp();
   console.log(`${ts}  config_source  ${configSource}`);
@@ -340,7 +337,7 @@ export async function whoamiCommand(options: WhoamiOptions): Promise<void> {
 
   let user: CurrentUser;
   try {
-    ({ user } = await fetchCurrentUser(options.configPath));
+    ({ user } = await fetchCurrentUser());
   } catch (error) {
     const err = error as Error & { exitCode?: number };
     console.error(err.message);

@@ -8,21 +8,14 @@
  */
 
 import { authLayerExitCode } from '../auth/token.js';
-import {
-  type McpConnection,
-  getConnection,
-  getTimeoutMs,
-  safeClose,
-} from '../client.js';
+import { type McpConnection, getConnection, safeClose } from '../client.js';
 import {
   type McpServersConfig,
   type ServerConfig,
+  getConfig,
   getServerConfig,
-  getStdinGraceMs,
-  isCrudMcp,
   isPostgrestServer,
-  isStreamEnv,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import {
   ErrorCode,
@@ -41,7 +34,6 @@ import { drainPendingSideEffects } from '../vendor/postgrest-mcp/src/utils/reset
 export interface CallOptions {
   target: string; // "server/tool"
   args?: string; // JSON arguments
-  configPath?: string;
   diag?: boolean; // When true, output full JSON instead of just response.data
   pretty?: boolean; // When true, indent the JSON result (default: compact)
   // When true, inject accept: application/vnd.pgrst.object+json; exit 1 on
@@ -63,7 +55,7 @@ const STREAM_TOOL = 'postgrestRequest';
 function streamProblem(options: CallOptions): string | null {
   if (options.single) return '--stream cannot be combined with --single';
   if (options.diag) return '--stream cannot be combined with --diag';
-  if (isCrudMcp()) return '--stream cannot be combined with --crud-mcp';
+  if (getConfig().crudMcp) return '--stream cannot be combined with --crud-mcp';
   const tool = options.target.slice(options.target.indexOf('/') + 1);
   if (tool !== STREAM_TOOL) {
     return `--stream only works with ${STREAM_TOOL}, not "${tool}"`;
@@ -187,7 +179,8 @@ async function parseArgs(
   if (argsString) {
     jsonString = argsString;
   } else if (!process.stdin.isTTY) {
-    jsonString = await readStdin(getStdinGraceMs(), getTimeoutMs());
+    const { stdinGraceMs, timeoutMs } = getConfig();
+    jsonString = await readStdin(stdinGraceMs, timeoutMs);
   } else {
     // No arguments provided
     return {};
@@ -373,7 +366,7 @@ async function runCall(options: CallOptions): Promise<void> {
   let config: McpServersConfig;
 
   try {
-    config = await loadConfig(options.configPath);
+    config = await loadServers();
   } catch (error) {
     console.error((error as Error).message);
     return exit(ErrorCode.CLIENT_ERROR);
@@ -403,7 +396,7 @@ async function runCall(options: CallOptions): Promise<void> {
   // elsewhere; an explicit --stream that cannot apply was rejected above.
   const stream =
     options.stream ||
-    (isStreamEnv() &&
+    (getConfig().stream &&
       !streamProblem(options) &&
       isPostgrestServer(serverConfig));
   if (stream) {

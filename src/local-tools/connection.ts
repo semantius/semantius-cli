@@ -20,7 +20,7 @@ import {
   type ServerConfig,
   debug,
   filterTools,
-  getTimeoutMs,
+  getConfig,
   isToolAllowed,
 } from '../config.js';
 import { createUtilsServer } from './index.js';
@@ -58,7 +58,7 @@ export async function createBuiltinConnection(
         throw new Error(`Tool "${toolName}" is disabled by configuration`);
       }
       return client.callTool({ name: toolName, arguments: args }, undefined, {
-        timeout: getTimeoutMs(),
+        timeout: getConfig().timeoutMs,
         resetTimeoutOnProgress: true,
         onprogress: (progress) => {
           if (progress.message) debug(`${toolName}: ${progress.message}`);

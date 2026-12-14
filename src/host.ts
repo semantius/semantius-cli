@@ -1,11 +1,11 @@
 /**
  * Host / server resolution.
  *
- * One host value decides where the CLI talks to (see resolveHostValue for
- * the full detail): --host, else --token's org (the two cannot be combined),
+ * One host value decides where the CLI talks to (see chooseHost for the
+ * full detail; resolveConfig, src/config.ts, asks once per invocation): --host, else --token's org (the two cannot be combined),
  * else the current host (`semantius use`), else — checking each in turn,
- * host before org at each — the shell environment, the local `.env` (cwd →
- * config-file dir → exe dir, first found) and the global `.env`
+ * host before org at each — the shell environment, the local `.env` (cwd,
+ * else beside the program) and the global `.env`
  * (`<user config dir>/.env`). An "org:"-prefixed ${PREFIX}_JWT /
  * ${PREFIX}_API_KEY supplies the org of whichever of those three it was
  * itself set in, the same way a bare ${PREFIX}_ORG would.
@@ -49,24 +49,13 @@ import {
   refusedHint,
 } from './auth/reach.js';
 import {
-  type CredentialOrgInfo,
+  DEFAULT_CONNECT_TIMEOUT_MS,
   debug,
-  describeEnvVar,
-  getApiKeyOrgInfo,
-  getConnectTimeoutMs,
-  getEnvVarPosition,
-  getGlobalEnvPath,
-  getHostFlag,
-  getJwtOrgInfo,
-  getLocalEnvPath,
-  getTokenArg,
+  getConfig,
   getUserConfigDir,
   prefixedEnvName,
-  setDerivedEnv,
-  suppressCredential,
 } from './config.js';
 import { ErrorCode, formatCliError, isTransientStatus } from './errors.js';
-import { getCurrentHost } from './hosts-index.js';
 
 export interface HostFacts {
   mode: 'cloud' | 'selfhosted';
@@ -168,7 +157,7 @@ export interface PlatformConfig {
  */
 export type CachedPlatform = { absent: true } | PlatformConfig;
 
-const CLOUD_SUFFIX = '.semantius.cloud';
+export const CLOUD_SUFFIX = '.semantius.cloud';
 const CONTROL_PLANE_URL = 'https://api.semantius.cloud';
 export const HOST_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -228,7 +217,7 @@ export async function fetchHostDocument(
     return response;
   }
 
-  const timeoutMs = getConnectTimeoutMs();
+  const timeoutMs = getConfig().connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
   try {
     return await bufferResponse(
@@ -246,6 +235,9 @@ export async function fetchHostDocument(
 // Host value
 // ============================================================================
 
+/** A value that starts with a URL scheme (https://, http://, ftp://, …). */
+export const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+
 /**
  * Normalize a --host / ${PREFIX}_HOST value to a bare, lowercase
  * hostname[:port]: a leading https:// or http:// and trailing slashes are
@@ -256,9 +248,7 @@ export async function fetchHostDocument(
  */
 export function normalizeHost(value: string): string {
   const raw = value.trim().replace(/\/+$/, '');
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
-    ? raw
-    : `https://${raw}`;
+  const withScheme = HAS_SCHEME.test(raw) ? raw : `https://${raw}`;
 
   let url: URL;
   try {
@@ -324,9 +314,7 @@ export function hostAliasNote(value: string): string | null {
     return null;
   }
   const raw = value.trim().replace(/\/+$/, '');
-  const { hostname } = new URL(
-    /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`,
-  );
+  const { hostname } = new URL(HAS_SCHEME.test(raw) ? raw : `https://${raw}`);
   const alias = cloudAlias(hostname);
   return alias
     ? `${hostname} is ${alias.what}; the CLI uses its API host, ${alias.host}.`
@@ -368,7 +356,7 @@ export function hostBaseUrl(host: string): string {
  * Where the configured host came from. `'org'` covers a resolved organization
  * regardless of which layer named it (bare ${PREFIX}_ORG or a credential's
  * prefix) — unlike a resolved host, which distinguishes 'env' (shell) from
- * `dotenv:<path>` (a .env file). See resolveHostValue.
+ * `dotenv:<path>` (a .env file). See chooseHost.
  */
 export type HostSource =
   | 'flag'
@@ -379,93 +367,41 @@ export type HostSource =
   | 'org';
 
 /** The three places ${PREFIX}_HOST / ${PREFIX}_ORG are checked, in order. */
-type EnvLayer = 'shell' | 'local' | 'global';
+export type EnvLayer = 'shell' | 'local' | 'global';
 const ENV_LAYERS: readonly EnvLayer[] = ['shell', 'local', 'global'];
 
-/** `value`, but only if it is genuinely attributed to `layer` (never "" / unset). */
-function valueAt(name: string, layer: EnvLayer): string | undefined {
-  const raw = process.env[name];
-  if (!raw) return undefined;
-  return getEnvVarPosition(name) === layer ? raw : undefined;
+/** The environment as the walk reads it: each variable, and where it was set. */
+export interface EnvLayers {
+  value(name: string): string | undefined;
+  /** The layer a variable's value came from; undefined when unset or "". */
+  position(name: string): EnvLayer | undefined;
+  /** "NAME" or "NAME (from <path>)", for errors about it. */
+  describe(name: string): string;
+  /** The source a host found at `layer` is reported with. */
+  source(layer: EnvLayer): HostSource;
 }
 
-/**
- * Every org-bound credential (JWT and/or API key) whose own var is
- * attributed to `layer` — both, if a project genuinely sets both there.
- * Kept separate from credentialAt below: a conflict check or a suppression
- * must catch either one, not just whichever credentialAt would prefer.
- */
-function credentialsAt(
-  layer: EnvLayer,
-): Array<CredentialOrgInfo & { which: 'jwt' | 'apikey' }> {
-  const result: Array<CredentialOrgInfo & { which: 'jwt' | 'apikey' }> = [];
-  const jwt = getJwtOrgInfo();
-  if (jwt && getEnvVarPosition(jwt.varName) === layer) {
-    result.push({ ...jwt, which: 'jwt' });
-  }
-  const apiKey = getApiKeyOrgInfo();
-  if (apiKey && getEnvVarPosition(apiKey.varName) === layer) {
-    result.push({ ...apiKey, which: 'apikey' });
-  }
-  return result;
+/** A credential an "org:" prefix bound to a host (not yet normalized). */
+export interface Binding {
+  host: string;
+  varName: string;
 }
 
-/**
- * The org-bound JWT or API key whose own var is attributed to `layer`, if
- * any (JWT wins, matching getCredentialSource's precedence) — for orgAt's
- * single "the org at this layer" answer. A conflict check or a suppression
- * needs every credential at the layer instead; see credentialsAt. Kept as
- * its own JWT-first check, not credentialsAt(layer)[0]: that array's order
- * is an implementation detail of a sibling function, not a contract this
- * one should depend on for its precedence.
- */
-function credentialAt(
-  layer: EnvLayer,
-): (CredentialOrgInfo & { which: 'jwt' | 'apikey' }) | undefined {
-  const jwt = getJwtOrgInfo();
-  if (jwt && getEnvVarPosition(jwt.varName) === layer) {
-    return { ...jwt, which: 'jwt' };
-  }
-  const apiKey = getApiKeyOrgInfo();
-  if (apiKey && getEnvVarPosition(apiKey.varName) === layer) {
-    return { ...apiKey, which: 'apikey' };
-  }
-  return undefined;
-}
+type Which = 'jwt' | 'apikey';
 
-/**
- * The org that applies at `layer`: a credential's prefix there, a bare
- * ${PREFIX}_ORG genuinely attributed to that same layer, or — when both are
- * genuinely at this layer and disagree — a HOST_CONFLICT, the same way a
- * contradicting ${PREFIX}_HOST is caught by checkSameLayerConflict below.
- * Silently preferring the credential would hide a real contradiction in the
- * user's own config; silently preferring the bare org would send the
- * credential to a host it was never issued for.
- */
-function orgAt(layer: EnvLayer): { org: string; varName: string } | undefined {
-  const credential = credentialAt(layer);
-  const orgVar = prefixedEnvName('ORG');
-  const bareOrg = valueAt(orgVar, layer);
-  if (
-    credential &&
-    bareOrg &&
-    orgToHost(credential.org) !== orgToHost(bareOrg)
-  ) {
-    throw hostConflictError(
-      describeEnvVar(credential.varName),
-      orgToHost(credential.org),
-      orgVar,
-      describeEnvVar(orgVar),
-      orgToHost(bareOrg),
-    );
-  }
-  if (credential) return { org: credential.org, varName: credential.varName };
-  return bareOrg ? { org: bareOrg, varName: orgVar } : undefined;
-}
+/** The JWT, then the API key: the order every rule below prefers them in. */
+const CREDENTIALS: readonly Which[] = ['jwt', 'apikey'];
 
-/** An org, normalized into its cloud host the same way every other host value is (in particular, lowercased). */
-function orgToHost(org: string): string {
-  return normalizeHost(`${org}${CLOUD_SUFFIX}`);
+/** What decides the host: the flags, the current host and the environment. */
+export interface HostInputs {
+  prefix: string;
+  hostFlag?: string;
+  /** --token's org host. */
+  tokenHost?: string;
+  /** `semantius use`'s host for this prefix. */
+  currentHost?: string;
+  layers: EnvLayers;
+  bindings: Partial<Record<Which, Binding>>;
 }
 
 function hostConflictError(
@@ -485,53 +421,9 @@ function hostConflictError(
   );
 }
 
-/**
- * A host resolved from ${PREFIX}_HOST at `layer` but contradicted by an
- * org-bound credential *at that same layer* (host is checked first within a
- * layer, but must still agree with every credential sharing it — the
- * classic case being both set in the same .env file; a project could
- * conceivably set both JWT and API key there, so both are checked, not just
- * the one getCredentialSource would end up using). A credential at any other
- * layer was never reached (an earlier layer already resolved something, or
- * this is a later layer that resolveHostValue never gets to) and is not
- * compared at all.
- */
-function checkSameLayerConflict(layer: EnvLayer, resolvedHost: string): void {
-  for (const credential of credentialsAt(layer)) {
-    const boundHost = orgToHost(credential.org);
-    if (boundHost === resolvedHost) continue;
-    throw hostConflictError(
-      describeEnvVar(credential.varName),
-      boundHost,
-      prefixedEnvName('HOST'),
-      describeEnvVar(prefixedEnvName('HOST')),
-      resolvedHost,
-    );
-  }
-}
-
-/**
- * Blank every org-bound credential attributed to a layer strictly after
- * `winningLayerIndex` (ENV_LAYERS[winningLayerIndex] is where the host was
- * actually resolved) — both JWT and API key, if a layer sets both, not just
- * whichever one credentialAt would prefer. Without this, getEnvJwt() /
- * getPrefixedEnv('API_KEY') — which read one flat, layer-blind value —
- * would still see it and could send it to a host it was never configured
- * for, even though it played no part in choosing that host and (per
- * checkSameLayerConflict) was never validated against it either.
- */
-function suppressUnreachedCredentials(winningLayerIndex: number): void {
-  for (let i = winningLayerIndex + 1; i < ENV_LAYERS.length; i++) {
-    for (const credential of credentialsAt(ENV_LAYERS[i])) {
-      suppressCredential(credential.which);
-    }
-  }
-}
-
-function hostSourceForLayer(layer: EnvLayer): HostSource {
-  if (layer === 'shell') return 'env';
-  const path = layer === 'local' ? getLocalEnvPath() : getGlobalEnvPath();
-  return path ? `dotenv:${path}` : 'env';
+/** An org, normalized into its cloud host the same way every other host value is (in particular, lowercased). */
+function orgToHost(org: string): string {
+  return normalizeHost(`${org}${CLOUD_SUFFIX}`);
 }
 
 /**
@@ -548,73 +440,125 @@ function hostSourceForLayer(layer: EnvLayer): HostSource {
  * Rungs 4-6 check host before org *within* that same rung, then move to the
  * next rung only if NEITHER was set. An org-bound credential (an "org:"
  * prefixed ${PREFIX}_JWT / ${PREFIX}_API_KEY) supplies the org of whichever
- * rung its own env var sits in; if that same rung's host disagrees, that is a
- * HOST_CONFLICT (checkSameLayerConflict) — but a credential at a rung this
- * walk never reaches (an earlier rung already resolved something) is simply
- * not consulted at all, and is actively suppressed from later credential
- * lookups too (suppressUnreachedCredentials), since those read one flat env
- * value with no notion of "rung".
+ * rung its own variable sits in. Within that rung it must agree with the
+ * host and with a bare ORG: a disagreement is a HOST_CONFLICT, thrown, never
+ * a silent pick (preferring the credential would hide a contradiction in the
+ * user's own config; preferring the other would send the credential to a
+ * host it was never issued for). Both credentials are checked, not just the
+ * one that would be used: a project could set both there.
  *
- * `decidedBy` names the env var whose value decided the host (rungs 4-6
- * only), so propagateOrg can file the org it derives in that same rung.
+ * A credential at a rung the walk never reaches (an earlier rung resolved
+ * something) is not consulted at all, and is returned in `unreached`: it is
+ * not used as a credential either (resolveConfig), rather than sent to a host
+ * it played no part in choosing.
  */
-export function resolveHostValue(): {
-  host: string;
-  source: HostSource;
-  decidedBy?: string;
-} | null {
-  const flag = getHostFlag();
-  if (flag) return { host: normalizeHost(flag), source: 'flag' };
+export function chooseHost(inputs: HostInputs): {
+  host: { host: string; source: HostSource } | null;
+  unreached: Which[];
+} {
+  const { prefix, layers, bindings } = inputs;
+  if (inputs.hostFlag) {
+    return {
+      host: { host: normalizeHost(inputs.hostFlag), source: 'flag' },
+      unreached: [],
+    };
+  }
+  if (inputs.tokenHost) {
+    return {
+      host: { host: normalizeHost(inputs.tokenHost), source: 'token' },
+      unreached: [],
+    };
+  }
+  // Normalized like every other branch: `semantius use` stores a normalized
+  // host, but hosts.json is hand-editable.
+  if (inputs.currentHost) {
+    return {
+      host: { host: normalizeHost(inputs.currentHost), source: 'current' },
+      unreached: [],
+    };
+  }
 
-  const tokenArg = getTokenArg();
-  if (tokenArg) return { host: orgToHost(tokenArg.org), source: 'token' };
+  const hostVar = `${prefix}_HOST`;
+  const orgVar = `${prefix}_ORG`;
+  /** `name`'s value, but only if it is genuinely attributed to `layer` (never "" / unset). */
+  const valueAt = (name: string, layer: EnvLayer) =>
+    layers.position(name) === layer ? layers.value(name) : undefined;
+  /** Every bound credential whose own variable sits at `layer`, JWT first. */
+  const credentialsAt = (layer: EnvLayer) =>
+    CREDENTIALS.flatMap((which) => {
+      const binding = bindings[which];
+      return binding && layers.position(binding.varName) === layer
+        ? [{ which, ...binding }]
+        : [];
+    });
+  const unreachedAfter = (index: number) =>
+    ENV_LAYERS.slice(index + 1).flatMap((layer) =>
+      credentialsAt(layer).map((credential) => credential.which),
+    );
 
-  const current = getCurrentHost();
-  // Normalized like every other branch, not assumed pre-normalized: the
-  // normal path (useCommand) always stores an already-normalized host, but
-  // hosts.json is hand-editable (removeHost already defends against a
-  // dangling entry left that way), so this shouldn't be the one source that
-  // skips validation.
-  if (current) return { host: normalizeHost(current), source: 'current' };
-
-  for (let i = 0; i < ENV_LAYERS.length; i++) {
-    const layer = ENV_LAYERS[i];
-
-    const hostVar = prefixedEnvName('HOST');
-    const hostVal = valueAt(hostVar, layer);
-    if (hostVal) {
-      const resolved = normalizeHost(hostVal);
-      checkSameLayerConflict(layer, resolved);
-      suppressUnreachedCredentials(i);
+  for (const [index, layer] of ENV_LAYERS.entries()) {
+    const hostValue = valueAt(hostVar, layer);
+    if (hostValue) {
+      const host = normalizeHost(hostValue);
+      for (const credential of credentialsAt(layer)) {
+        const bound = normalizeHost(credential.host);
+        if (bound !== host) {
+          throw hostConflictError(
+            layers.describe(credential.varName),
+            bound,
+            hostVar,
+            layers.describe(hostVar),
+            host,
+          );
+        }
+      }
       return {
-        host: resolved,
-        source: hostSourceForLayer(layer),
-        decidedBy: hostVar,
+        host: { host, source: layers.source(layer) },
+        unreached: unreachedAfter(index),
       };
     }
 
-    const org = orgAt(layer);
-    if (org) {
-      suppressUnreachedCredentials(i);
+    const [credential] = credentialsAt(layer);
+    const bareOrg = valueAt(orgVar, layer);
+    const bound = credential ? normalizeHost(credential.host) : undefined;
+    if (credential && bound && bareOrg && bound !== orgToHost(bareOrg)) {
+      throw hostConflictError(
+        layers.describe(credential.varName),
+        bound,
+        orgVar,
+        layers.describe(orgVar),
+        orgToHost(bareOrg),
+      );
+    }
+    const host = bound ?? (bareOrg ? orgToHost(bareOrg) : undefined);
+    if (host) {
       return {
-        host: orgToHost(org.org),
-        source: 'org',
-        decidedBy: org.varName,
+        host: { host, source: 'org' },
+        unreached: unreachedAfter(index),
       };
     }
   }
 
-  return null;
+  return { host: null, unreached: [] };
 }
 
-/** The configured host (normalized), or null when none is configured. */
+/**
+ * The configured host (normalized), or null when none is configured. A host
+ * that could not be decided (HOST_CONFLICT, INVALID_HOST) is raised here.
+ */
 export function getHost(): string | null {
-  return resolveHostValue()?.host ?? null;
+  const { host } = getConfig();
+  if (!host) return null;
+  if ('error' in host) throw host.error;
+  return host.host;
 }
 
 /** Where the configured host came from, or null when none is configured. */
 export function getHostSource(): HostSource | null {
-  return resolveHostValue()?.source ?? null;
+  const { host } = getConfig();
+  if (!host) return null;
+  if ('error' in host) throw host.error;
+  return host.source;
 }
 
 /** Cloud-host rule: *.semantius.cloud is the managed cloud, anything else is self-hosted. */
@@ -635,28 +579,6 @@ export function getHostMode(): HostFacts['mode'] | null {
   const host = getHost();
   if (!host) return null;
   return isCloudHost(host) ? 'cloud' : 'selfhosted';
-}
-
-/**
- * On a cloud host, make ${PREFIX}_ORG the host's org (the host wins over an
- * ORG from .env). getDefaultConfig() still interpolates ${PREFIX}_ORG into
- * the cube URL and the remote crud MCP URL.
- *
- * The org is filed in the same place as the variable that decided the host.
- * Every later resolveHostValue() reads it, and as an unattributed — i.e.
- * shell — value it would win the shell rung there, report source 'org', and
- * suppress an org-bound credential from the .env that actually chose the
- * host as "never reached".
- */
-export function propagateOrg(): void {
-  const resolved = resolveHostValue();
-  if (resolved && isCloudHost(resolved.host)) {
-    setDerivedEnv(
-      prefixedEnvName('ORG'),
-      orgFromHost(resolved.host),
-      resolved.decidedBy,
-    );
-  }
 }
 
 // ============================================================================
@@ -696,7 +618,7 @@ export function resolveHost(
  * Resolve an arbitrary, already-normalized host into HostFacts — independent
  * of the configured-host machinery above. Used by `semantius use <host>` to
  * resolve the host it is about to log in to, before it becomes the current
- * one (so getHost()/resolveHostValue() cannot see it yet).
+ * one (so the configuration, resolved at startup, does not name it).
  *
  * `fresh` skips the 24 h cache and the per-process memo and asks the control
  * plane again, rewriting the cache with the answer. A cloud org's CLI client id

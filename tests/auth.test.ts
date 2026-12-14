@@ -57,13 +57,7 @@ import {
 } from '../src/auth/token';
 import { transformConfigWithJwt } from '../src/client';
 import { loginCommand, logoutCommand } from '../src/commands/auth';
-import {
-  getUserConfigDir,
-  getUserSecretsDir,
-  setAuthFlag,
-  setEnvPrefix,
-  setHostFlag,
-} from '../src/config';
+import { getUserConfigDir, getUserSecretsDir } from '../src/config';
 import { ErrorCode, isAuthErrorMessage } from '../src/errors';
 import {
   type HostFacts,
@@ -85,6 +79,7 @@ import {
   setCurrentHost,
   setHostsIndexDirForTests,
 } from '../src/hosts-index';
+import { configForTests } from './helpers/config';
 
 // ============================================================================
 // Mock provider
@@ -501,17 +496,7 @@ async function makeDueForRefresh(host: string): Promise<void> {
 
 // ============================================================================
 
-const VARS = [
-  'SEMANTIUS_HOST',
-  'SEMANTIUS_ORG',
-  'SEMANTIUS_API_KEY',
-  'SEMANTIUS_JWT',
-  'SEMANTIUS_LOGIN_FLOW',
-  'SEMANTIUS_CONNECT_TIMEOUT',
-  'APPDATA',
-  'LOCALAPPDATA',
-  'HOME',
-];
+const VARS = ['APPDATA', 'LOCALAPPDATA', 'HOME'];
 
 describe('oauth login', () => {
   let provider: ProviderState;
@@ -540,11 +525,6 @@ describe('oauth login', () => {
       saved[v] = process.env[v];
       delete process.env[v];
     }
-    // Force the loopback grant. Every login below drives the mock provider
-    // through a stubbed opener, so the browser flow is what is under test —
-    // but CI is set on a runner, where the grant chooser refuses an
-    // interactive login outright (nobody is there to complete one).
-    process.env.SEMANTIUS_LOGIN_FLOW = 'browser';
     configDir = await mkdtemp(join(tmpdir(), 'semantius-auth-cfg-'));
     secretsDir = await mkdtemp(join(tmpdir(), 'semantius-auth-sec-'));
     cacheDir = await mkdtemp(join(tmpdir(), 'semantius-auth-cache-'));
@@ -557,9 +537,6 @@ describe('oauth login', () => {
     process.env.APPDATA = configDir;
     process.env.LOCALAPPDATA = secretsDir;
     process.env.HOME = configDir;
-    setEnvPrefix('SEMANTIUS');
-    setHostFlag(undefined);
-    setAuthFlag(undefined);
     setHostCacheDirForTests(cacheDir);
     // hosts-index.ts caches its file in a module variable; APPDATA/HOME just
     // changed, so force it to forget whatever the previous test's dir held.
@@ -570,7 +547,17 @@ describe('oauth login', () => {
     // A loopback host: self-hosted by the cloud-host rule, so resolveHost()
     // needs no control plane, and the provider serves its .well-known.
     const hostname = provider.origin.replace('http://', '');
-    process.env.SEMANTIUS_HOST = hostname;
+    await configForTests({
+      env: {
+        // Force the loopback grant. Every login below drives the mock
+        // provider through a stubbed opener, so the browser flow is what is
+        // under test — but CI is set on a runner, where the grant chooser
+        // refuses an interactive login outright (nobody is there to
+        // complete one).
+        SEMANTIUS_LOGIN_FLOW: 'browser',
+        SEMANTIUS_HOST: hostname,
+      },
+    });
     host = await resolveHost();
     // For the cloud-specific cases. A session is keyed by host name, but its
     // access token is keyed by the audience the login asked for, so a test
@@ -591,8 +578,6 @@ describe('oauth login', () => {
     setSecretsForTests(undefined);
     setHostCacheDirForTests(undefined);
     setHostsIndexDirForTests(undefined);
-    setHostFlag(undefined);
-    setAuthFlag(undefined);
     for (const v of VARS) {
       if (saved[v] !== undefined) process.env[v] = saved[v];
       else delete process.env[v];
@@ -956,13 +941,12 @@ describe('oauth login', () => {
     // macOS, so DISPLAY cannot express "headless" on two of the three
     // platforms this ships to. The chooser's own wiring is unit-tested in
     // environment.test.ts; what needs a provider is the flow itself.
-    const device = () => {
-      process.env.SEMANTIUS_LOGIN_FLOW = 'device';
-    };
+    const device = () =>
+      configForTests({ env: { SEMANTIUS_LOGIN_FLOW: 'device' } });
 
     test('stores a session without opening anything', async () => {
       provider.cfg.deviceGrant = true;
-      device();
+      await device();
 
       // No openUrl stub, deliberately: the device flow must never reach a
       // browser. On a headless runner the real opener would hang to the
@@ -981,7 +965,7 @@ describe('oauth login', () => {
 
     test('the code request carries the client id and the tenant audience', async () => {
       provider.cfg.deviceGrant = true;
-      device();
+      await device();
 
       await login(loginHost);
 
@@ -997,7 +981,7 @@ describe('oauth login', () => {
 
     test('the session it stores refreshes like any other', async () => {
       provider.cfg.deviceGrant = true;
-      device();
+      await device();
       await login(host);
       const before = provider.tokenGrants.length;
 
@@ -1009,7 +993,7 @@ describe('oauth login', () => {
 
     test('refused when the server advertises no device endpoint', async () => {
       provider.cfg.deviceGrant = false;
-      device();
+      await device();
 
       expect(login(host)).rejects.toThrow(/Authentication required/);
       expect(await hasStoredSession(host)).toBe(false);
@@ -1020,14 +1004,14 @@ describe('oauth login', () => {
       // leg — the origin check at discovery is the only thing standing between
       // a tampered document and a code sent to an attacker.
       provider.cfg.deviceGrant = 'cross-origin';
-      device();
+      await device();
 
       expect(login(host)).rejects.toThrow(/different origin/);
     });
 
     test('auto refuses in CI even when the grant is on offer, and names the way past it', async () => {
       provider.cfg.deviceGrant = true;
-      process.env.SEMANTIUS_LOGIN_FLOW = 'auto';
+      await configForTests({ env: { SEMANTIUS_LOGIN_FLOW: 'auto' } });
       const savedCi = process.env.CI;
       process.env.CI = 'true';
       try {
@@ -1044,7 +1028,7 @@ describe('oauth login', () => {
 
     test('in CI without the grant on offer, the refusal does not name it', async () => {
       provider.cfg.deviceGrant = false;
-      process.env.SEMANTIUS_LOGIN_FLOW = 'auto';
+      await configForTests({ env: { SEMANTIUS_LOGIN_FLOW: 'auto' } });
       const savedCi = process.env.CI;
       process.env.CI = 'true';
       try {
@@ -1067,13 +1051,13 @@ describe('oauth login', () => {
       const stdoutIsTty = (value: boolean) => {
         (process.stdout as { isTTY?: boolean }).isTTY = value;
       };
-      beforeEach(() => {
+      beforeEach(async () => {
         savedCi = process.env.CI;
         savedBrowser = process.env.BROWSER;
         savedTty = process.stdout.isTTY;
         delete process.env.CI;
         process.env.BROWSER = 'test-browser';
-        process.env.SEMANTIUS_LOGIN_FLOW = 'auto';
+        await configForTests({ env: { SEMANTIUS_LOGIN_FLOW: 'auto' } });
       });
       afterEach(() => {
         (process.stdout as { isTTY?: boolean }).isTTY = savedTty;
@@ -1180,9 +1164,9 @@ describe('oauth login', () => {
     const lineOf = (lines: string[], text: string) =>
       lines.findIndex((line) => line.includes(text));
 
-    beforeEach(() => {
+    beforeEach(async () => {
       provider.cfg.deviceGrant = true;
-      process.env.SEMANTIUS_LOGIN_FLOW = 'device';
+      await configForTests({ env: { SEMANTIUS_LOGIN_FLOW: 'device' } });
     });
 
     test('names the host once, then the code request, then shows the code', async () => {
@@ -1336,7 +1320,7 @@ describe('oauth login', () => {
     });
 
     test('outside a login nothing is printed, and the failure still carries the hint', async () => {
-      process.env.SEMANTIUS_CONNECT_TIMEOUT = '1';
+      await configForTests({ env: { SEMANTIUS_CONNECT_TIMEOUT: '1' } });
       provider.cfg.hold = { '/.well-known/oauth-protected-resource': 'gate' };
       // A host name no other test resolves, so no memoized discovery answers.
       const outside: HostFacts = { ...host, host: 'outside-login.test' };
@@ -1626,7 +1610,7 @@ describe('oauth login', () => {
     test('a cloud org without a CLI client refuses, naming the org', async () => {
       // The refetch re-resolves the configured host, so the invocation has to
       // be on the cloud host; only the control plane is stubbed.
-      process.env.SEMANTIUS_HOST = 'acme.semantius.cloud';
+      await configForTests({ env: { SEMANTIUS_HOST: 'acme.semantius.cloud' } });
       const realFetch = globalThis.fetch;
       const controlPlaneCalls: string[] = [];
       globalThis.fetch = (async (
@@ -2218,7 +2202,9 @@ describe('oauth login', () => {
 
       beforeEach(async () => {
         own = startProvider();
-        process.env.SEMANTIUS_HOST = own.origin.replace('http://', '');
+        await configForTests({
+          env: { SEMANTIUS_HOST: own.origin.replace('http://', '') },
+        });
         target = await resolveHost();
         own.cfg.platformDoc = bundledDoc();
         await login(target, { openUrl });
@@ -2452,7 +2438,7 @@ describe('oauth login', () => {
   describe('credential precedence', () => {
     test('the environment JWT wins over a stored session', async () => {
       await login(loginHost, { openUrl });
-      process.env.SEMANTIUS_JWT = 'static-jwt';
+      await configForTests({ env: { SEMANTIUS_JWT: 'static-jwt' } });
 
       expect(await getAccessToken(host)).toBe('static-jwt');
       expect(getUsedCredentialSource()).toBe('jwt');
@@ -2460,8 +2446,10 @@ describe('oauth login', () => {
 
     test('--auth oauth uses the session even with a JWT set', async () => {
       await login(host, { openUrl });
-      process.env.SEMANTIUS_JWT = 'static-jwt';
-      setAuthFlag('oauth');
+      await configForTests({
+        env: { SEMANTIUS_JWT: 'static-jwt' },
+        auth: 'oauth',
+      });
 
       expect(await getAccessToken(host)).toBe('access-1');
       expect(getUsedCredentialSource()).toBe('oauth');
@@ -2475,7 +2463,7 @@ describe('oauth login', () => {
     });
 
     test('--auth jwt without a JWT names the variable', async () => {
-      setAuthFlag('jwt');
+      await configForTests({ auth: 'jwt' });
       expect(getAccessToken(host)).rejects.toThrow(
         /--auth jwt was given but SEMANTIUS_JWT is not set/,
       );
@@ -2684,6 +2672,7 @@ describe('oauth login', () => {
       expect(getCurrentHost()).toBeNull();
 
       setCurrentHost(host.host);
+      await configForTests();
       await loginCommand({ openUrl });
       expect(getCurrentHost()).toBe(host.host);
     });
@@ -2709,6 +2698,7 @@ describe('oauth login', () => {
       await login(host, { openUrl });
       recordHost(host.host, { mode: 'selfhosted', org: null });
       setCurrentHost(host.host);
+      await configForTests();
 
       const lines = await captureError(logoutCommand);
 
@@ -2724,7 +2714,7 @@ describe('oauth login', () => {
       // The current host now outranks SEMANTIUS_HOST, so resolveHost() would
       // otherwise resolve to 'other.example.com' instead of host.host — force
       // it back to host.host with --host, isolating the one thing under test.
-      setHostFlag(host.host);
+      await configForTests({ host: host.host });
 
       const lines = await captureError(logoutCommand);
 

@@ -5,7 +5,7 @@
  */
 
 import { format } from 'node:util';
-import { getPrefixedEnv } from '../../config.js';
+import { getConfig } from '../../config.js';
 
 /**
  * Env vars the vendored getHeaders / makePostgrestRequest / getCurrentUser
@@ -33,7 +33,7 @@ export async function isolateVendoredCall<T>(fn: () => Promise<T>): Promise<T> {
   // writes via console.error, which is redirected here (hence no second prefix
   // for a CLI debug() line that runs inside the window).
   const toDebug = (...args: unknown[]) => {
-    if (!getPrefixedEnv('DEBUG')) return;
+    if (!getConfig().debug) return;
     const text = format(...args);
     originalError(
       text.startsWith('[semantius] ') ? text : `[semantius] ${text}`,

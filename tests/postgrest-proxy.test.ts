@@ -16,6 +16,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   test,
@@ -34,6 +35,7 @@ import {
   resetPostgrestRoutesForTests,
   routePostgrestThroughDaemon,
 } from '../src/postgrest-proxy';
+import { configForTests } from './helpers/config';
 
 const posixOnly = process.platform !== 'win32';
 const indexTs = join(import.meta.dir, '..', 'src', 'index.ts');
@@ -43,7 +45,6 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
   let origin: string;
   const daemons: ReturnType<typeof Bun.spawn>[] = [];
   const hits: string[] = [];
-  let noDaemon: string | undefined;
 
   /** Start a proxy daemon for `target` and wait for its socket. */
   async function startDaemon(target: string): Promise<number> {
@@ -55,6 +56,7 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
       stderr: 'ignore',
       env: {
         ...process.env,
+        SEMANTIUS_NO_DAEMON: '0',
         [DAEMON_CONFIG_ENV]: JSON.stringify({ postgrestProxy: target }),
         SEMANTIUS_DAEMON_TIMEOUT: '60',
       },
@@ -74,8 +76,6 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
   }
 
   beforeAll(() => {
-    noDaemon = process.env.SEMANTIUS_NO_DAEMON;
-    process.env.SEMANTIUS_NO_DAEMON = '0';
     upstream = Bun.serve({
       port: 0,
       async fetch(req) {
@@ -98,6 +98,9 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
     origin = `http://127.0.0.1:${upstream.port}`;
   });
 
+  // Daemons on, which tests/setup.ts turns off for everything else.
+  beforeEach(() => configForTests({ env: { SEMANTIUS_NO_DAEMON: '0' } }));
+
   afterEach(() => {
     resetPostgrestRoutesForTests();
     hits.length = 0;
@@ -109,9 +112,6 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
       await proc.exited;
     }
     upstream.stop(true);
-    if (noDaemon === undefined)
-      Reflect.deleteProperty(process.env, 'SEMANTIUS_NO_DAEMON');
-    else process.env.SEMANTIUS_NO_DAEMON = noDaemon;
   });
 
   test('a request arrives through the daemon unchanged, and its answer back', async () => {

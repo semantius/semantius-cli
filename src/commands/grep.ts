@@ -6,16 +6,16 @@ import {
   type McpConnection,
   type ToolInfo,
   debug,
-  getConcurrencyLimit,
   getConnection,
   safeClose,
 } from '../client.js';
 import {
   type McpServersConfig,
+  getConfig,
   getServerConfig,
   isLocalServer,
   listServerNames,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import { ErrorCode } from '../errors.js';
 import { formatSearchResults } from '../output.js';
@@ -25,7 +25,6 @@ export interface GrepOptions {
   withDescriptions: boolean;
   /** Also search remote servers (--all). Default: only the local crud and utils. */
   all?: boolean;
-  configPath?: string;
 }
 
 interface SearchResult {
@@ -156,7 +155,7 @@ export async function grepCommand(options: GrepOptions): Promise<void> {
   let config: McpServersConfig;
 
   try {
-    config = await loadConfig(options.configPath);
+    config = await loadServers();
   } catch (error) {
     console.error((error as Error).message);
     process.exit(ErrorCode.CLIENT_ERROR);
@@ -185,7 +184,7 @@ export async function grepCommand(options: GrepOptions): Promise<void> {
     return;
   }
 
-  const concurrencyLimit = getConcurrencyLimit();
+  const concurrencyLimit = getConfig().concurrency;
 
   debug(
     `Searching ${serverNames.length} servers for pattern "${options.pattern}" (concurrency: ${concurrencyLimit})`,

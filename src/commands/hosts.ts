@@ -18,7 +18,7 @@ import {
 } from '../auth/session.js';
 import {
   debug,
-  getEnvPrefix,
+  getConfig,
   getLegacyUserSecretsDirs,
   getUserSecretsDir,
 } from '../config.js';
@@ -98,7 +98,7 @@ function unsafeHostName(safe: string): string {
 async function scanSessionsOnce(): Promise<void> {
   if (sessionsScannedAt() !== null) return;
 
-  const prefix = getEnvPrefix();
+  const prefix = getConfig().prefix;
   const roots = [getUserSecretsDir(), ...getLegacyUserSecretsDirs()].filter(
     (root, i, all) => all.indexOf(root) === i,
   );

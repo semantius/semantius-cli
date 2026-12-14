@@ -23,7 +23,7 @@
  * Imports nothing from host.ts, which uses it.
  */
 
-import { getConnectTimeoutOverrideMs } from '../config.js';
+import { getConfig } from '../config.js';
 
 const DEFAULT_NUDGE_MS = 15_000;
 const DEFAULT_LIMIT_MS = 3 * 60_000;
@@ -160,7 +160,7 @@ export class LoginReach {
 
     const limitMs =
       _timingsForTests.limitMs ??
-      getConnectTimeoutOverrideMs() ??
+      getConfig().connectTimeoutMs ??
       DEFAULT_LIMIT_MS;
     const nudgeMs = _timingsForTests.nudgeMs ?? DEFAULT_NUDGE_MS;
     const timeout = limitMs > 0 ? AbortSignal.timeout(limitMs) : undefined;

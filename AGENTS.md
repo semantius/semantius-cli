@@ -224,9 +224,35 @@ upstream, in `postgrest-mcp`'s `src/utils/postgrest.ts`, and the CLI's own clien
 (`--stream`, the transfer tools) import the vendored copy, so every path prints an
 error the same way.
 
+## Configuration is read in one place
+
+`resolveConfig()` (`src/config.ts`) is the only code that reads the CLI's
+configuration: the parsed flags, the environment, every `.env` and the current
+host. It runs once per invocation (`main()`, and a daemon at its own start)
+and returns one `Config`. Every decision lives there and nowhere else: which
+`.env` wins, the host (`chooseHost`, `src/host.ts`), the credential with
+`--auth`, `--login`, `--token` and a session-only host applied, and every
+setting. Everything else reads `getConfig()`.
+
+- **Never add a getter that reads `process.env`** for a setting: add a field
+  to `Config`. `tests/resolve-config.test.ts` fails on any `process.env` in
+  `src/` outside its list: the platform's own variables (`CI`, `BROWSER`,
+  `DISPLAY`, `NO_COLOR`), the profile directories (`APPDATA`, `LOCALAPPDATA`,
+  `HOME`, read at call time, see above), the daemon handoff, `main()`'s
+  snapshot and its one write of `Config.vars`, and the guard around the
+  vendored code.
+- **`Config.vars` is the environment as a child process and a `${VAR}` in a
+  config file see it.** It holds the credential variables with their `org:`
+  prefix stripped (or `''` where they do not apply) and `<PREFIX>_ORG` set to a
+  cloud host's org. `main()` writes it into `process.env` once. Nothing in the
+  CLI reads a setting back from it.
+- **A host that cannot be decided is kept, not thrown** (`Config.host`):
+  help, version, `hosts` and `use` still run, and `getHost()` raises it for
+  everything else.
+
 ## Tests that spawn the CLI
 
-Any test that spawns the CLI as a subprocess must redirect `APPDATA`, `LOCALAPPDATA` and `HOME` to a temp dir in the child's env. The user config dir (`getUserConfigDir()`: `hosts.json`, the global `.env`) and the secrets dir (`getUserSecretsDir()`: stored sessions and their lock files) are derived from those vars, so without the redirect a spawned test can silently pick up a real developer's current host or credentials instead of the hermetic state the test set up. The current host is checked right after `--host`/`--token` (see `src/host.ts`'s `resolveHostValue`), ahead of `SEMANTIUS_HOST`/`SEMANTIUS_ORG`, so a leaked one doesn't just affect host-specific tests — it can silently redirect almost any test that resolves a host at all. In-process tests (not spawning a subprocess) need the same isolation via `setHostsIndexDirForTests` from `src/hosts-index.ts`. When a test seeds files into that dir, don't hardcode `<dir>/semantius/cli/...` — that is only the Windows layout (`%APPDATA%\semantius\cli`); Linux/macOS use `<HOME>/.config/semantius/cli`. Use `getUserConfigDir()` / `getUserSecretsDir()` in-process, or a platform-branching helper for a spawned child (see `semantiusDir` in `tests/acceptance-hosts.test.ts`, whose children point both vars at one dir). Do not reach into the fake keyring for a stored session either — it holds a key, and the file is bound to the name it was written for, so `createSecretStorage(...)` is the only way in or out (see `storedSession` / `copySessionTo` in `tests/auth.test.ts`). Never call a login path without an `openUrl` stub: the real one opens a browser, which happens to complete the flow on Windows but hangs to the timeout on a headless Linux runner. See `tests/token-arg.test.ts`, `tests/acceptance-hosts.test.ts`, or `tests/host.test.ts`'s outer `beforeEach`/`afterEach` for the pattern.
+Any test that spawns the CLI as a subprocess must redirect `APPDATA`, `LOCALAPPDATA` and `HOME` to a temp dir in the child's env. The user config dir (`getUserConfigDir()`: `hosts.json`, the global `.env`) and the secrets dir (`getUserSecretsDir()`: stored sessions and their lock files) are derived from those vars, so without the redirect a spawned test can silently pick up a real developer's current host or credentials instead of the hermetic state the test set up. The current host is checked right after `--host`/`--token` (see `src/host.ts`'s `chooseHost`), ahead of `SEMANTIUS_HOST`/`SEMANTIUS_ORG`, so a leaked one doesn't just affect host-specific tests — it can silently redirect almost any test that resolves a host at all. In-process tests (not spawning a subprocess) configure the CLI with `configForTests()` and read it back with `configView()` / `serversForTests()` (`tests/helpers/config.ts`): never write a configuration variable into `process.env` or call a setter. `tests/setup.ts` resets the invocation before every test and points the hosts index (`setHostsIndexDirForTests`) at an empty directory; a test that changes the current host or another input midway calls `configForTests()` again, as a new process would resolve it. When a test seeds files into that dir, don't hardcode `<dir>/semantius/cli/...` — that is only the Windows layout (`%APPDATA%\semantius\cli`); Linux/macOS use `<HOME>/.config/semantius/cli`. Use `getUserConfigDir()` / `getUserSecretsDir()` in-process, or a platform-branching helper for a spawned child (see `semantiusDir` in `tests/acceptance-hosts.test.ts`, whose children point both vars at one dir). Do not reach into the fake keyring for a stored session either — it holds a key, and the file is bound to the name it was written for, so `createSecretStorage(...)` is the only way in or out (see `storedSession` / `copySessionTo` in `tests/auth.test.ts`). Never call a login path without an `openUrl` stub: the real one opens a browser, which happens to complete the flow on Windows but hangs to the timeout on a headless Linux runner. See `tests/token-arg.test.ts`, `tests/acceptance-hosts.test.ts`, or `tests/host.test.ts`'s outer `beforeEach`/`afterEach` for the pattern.
 
 ## Memory
 

@@ -221,8 +221,8 @@ semantius use --clear                           Unset the current host (session 
 | `-c, --config <path>` | Path to `mcp_servers.json`, instead of searching `./mcp_servers.json`, `~/.mcp_servers.json` and `~/.config/mcp/mcp_servers.json`. A `.env` beside it fills unset variables, but never the host or credential ones (see [Where variables come from](#where-variables-come-from)). Also `SEMANTIUS_CONFIG_PATH` |
 | `--host <hostname>` | Semantius host to talk to, `hostname[:port]` (see [Hosts](#hosts-managed-cloud-and-self-hosted)). Also `SEMANTIUS_HOST`. Not combinable with `--token`/`--token-file` |
 | `--auth <source>` | Use exactly one credential source: `jwt`, `apikey` or `oauth` (the stored browser session). Not combinable with `--host` for `jwt`/`apikey` |
-| `--token <org:jwt \| ->` | A JWT for just this invocation, binding it to `<org>.semantius.cloud` — wins over the current host and any `SEMANTIUS_HOST`/`SEMANTIUS_ORG` from the environment or `.env`. `-` reads it from stdin; a literal value is visible in the shell history and process list, so prefer `-` or `--token-file`. Not combinable with `--host`, `--auth apikey`/`oauth`, or `--login` |
-| `--token-file <path>` | Same as `--token`, read from a file (`org:jwt`, trimmed) |
+| `--token <org:jwt \| jwt@host \| ->` | A JWT for just this invocation, bound to `<org>.semantius.cloud` or to the org or host after the `@` — wins over the current host and any `SEMANTIUS_HOST`/`SEMANTIUS_ORG` from the environment or `.env`. `-` reads it from stdin; a literal value is visible in the shell history and process list, so prefer `-` or `--token-file`. Not combinable with `--host`, `--auth apikey`/`oauth`, or `--login` |
+| `--token-file <path>` | Same as `--token`, read from a file (`org:jwt` or `jwt@host`, trimmed) |
 | `--login` | Sign in first, then run the command with that session (the sign-in is chosen as for `login`, see `--login-flow`). On `cube` and with `--crud-mcp`, an API key or JWT from the environment still takes precedence over the session |
 | `--login-flow <mode>` | How an interactive sign-in happens: `auto` (default), `browser` or `device` (a URL and a code to enter on another device). Use `device` whenever the person signing in is not at this machine — see [Signing in on a headless or always-on machine](#signing-in-on-a-headless-or-always-on-machine). Also `SEMANTIUS_LOGIN_FLOW` |
 | `--crud-mcp` | Route the `crud` server through the Semantius cloud MCP server instead of the local PostgREST layer (cloud only). Also `SEMANTIUS_CRUD_MCP=1` |
@@ -449,9 +449,9 @@ There are four ways to authenticate:
 | Credential | How you set it | Typical use |
 |---|---|---|
 | Browser session | `semantius use <host>`, or `semantius login` | Working as yourself (see [Quick Start](#quick-start)) |
-| API key | `SEMANTIUS_API_KEY`, with `SEMANTIUS_ORG` or an `org:` prefix | Scripts, CI, unattended agents |
+| API key | `SEMANTIUS_API_KEY`, with `SEMANTIUS_ORG`, or written `org:key` or `key@host` | Scripts, CI, unattended agents |
 | Static JWT | `SEMANTIUS_JWT` | A token obtained elsewhere, sent as-is |
-| One-off token | `--token -`, `--token-file <path>`, `--token <org:jwt>` | A single invocation, without any `.env` |
+| One-off token | `--token -`, `--token-file <path>`, `--token <org:jwt>` or `--token <jwt@host>` | A single invocation, without any `.env` |
 
 ```bash
 # An API key and its organization, exported in the shell (or put in a .env, see below)
@@ -461,8 +461,15 @@ export SEMANTIUS_ORG=your-org-name
 # The same in one value: an "org:" prefix names the key's organization
 export SEMANTIUS_API_KEY=your-org-name:your-api-key
 
+# ...or the key, then "@" and its org id or the instance address
+export SEMANTIUS_API_KEY=your-api-key@your-org-name
+export SEMANTIUS_API_KEY=your-api-key@https://your-org-name.semantius.app
+
+# A self-hosted instance (with its port, if it has one)
+export SEMANTIUS_API_KEY=your-api-key@https://semantius.example.com:8443
+
 # A static JWT: sent directly, with no token exchange and no token cache;
-# it takes the "org:" prefix too
+# it takes the same prefixes
 export SEMANTIUS_JWT=your-org-name:eyJhbGciOi...
 
 # A token for just this one invocation
@@ -548,13 +555,22 @@ applies always wins there over the session (`--auth` and `--login` don't
 change that), and the API key is exchanged through the MCP server rather than
 the host's token endpoint.
 
-#### Credentials that name their organization
+#### Credentials that name their host
 
-An `org:` prefix on `SEMANTIUS_API_KEY` or `SEMANTIUS_JWT` makes it a **bound
-credential**: it names its organization, and with it the host
-`<org>.semantius.cloud`, the way `SEMANTIUS_ORG` would. A bound credential
-belongs to the place it is set in — the shell, the project `.env`, or the
-global `.env`:
+`SEMANTIUS_API_KEY` and `SEMANTIUS_JWT` can name the host they were issued
+for, which makes them a **bound credential**:
+
+- `<org>:<key>` names its organization, and with it the host
+  `<org>.semantius.cloud`, the way `SEMANTIUS_ORG` would.
+- `<key>@<target>` names an org id (`key@acme`), the instance address the
+  dashboard shows (`key@https://acme.semantius.app`, which is the org `acme`
+  on the managed cloud) or any other host, with its port if it has one
+  (`key@https://semantius.example.com:8443`, self-hosted). It is split at the
+  `@`, which neither a key, a JWT nor a host can contain; the target is an
+  org id when it is a single name, otherwise a host as `--host` takes it.
+
+A bound credential belongs to the place it is set in — the shell, the
+project `.env`, or the global `.env`:
 
 - A `SEMANTIUS_HOST` or a plain `SEMANTIUS_ORG` **in the same place** that
   names a different host is an error (`HOST_CONFLICT`) naming both.
@@ -590,6 +606,7 @@ unattended agents and CI. Keep keys out of version control: in the global
 |---|---|---|
 | Project `.env`: `SEMANTIUS_HOST=x.example.com` and `SEMANTIUS_API_KEY=k` | `x.example.com` | The API key |
 | A `.env` with only `SEMANTIUS_API_KEY=acme:k` | `acme.semantius.cloud` | The API key |
+| A `.env` with only `SEMANTIUS_API_KEY=k@https://semantius.example.com` | `semantius.example.com` | The API key |
 | `semantius use b.semantius.cloud` was run; project `.env` has `SEMANTIUS_API_KEY=k` | `b.semantius.cloud` | The session stored for it; the key is ignored |
 | Project `.env`: `SEMANTIUS_HOST=x.example.com`; global `.env`: `SEMANTIUS_API_KEY=k` | `x.example.com` | The API key from the global `.env` |
 | Shell: `SEMANTIUS_ORG=acme`; project `.env`: `SEMANTIUS_API_KEY=other:k` | `acme.semantius.cloud` | The session stored for it, if any; the key is bound to `other` and never reached |
@@ -604,10 +621,10 @@ configurations side by side in the same `.env`.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SEMANTIUS_ORG` | Organization on the managed cloud; names the host `<org>.semantius.cloud`. Not needed when something else names the host: `SEMANTIUS_HOST`, `--host`, `--token`, the current host, or an `org:` prefix on the API key or JWT (see [Hosts](#hosts-managed-cloud-and-self-hosted)) | (none) |
+| `SEMANTIUS_ORG` | Organization on the managed cloud; names the host `<org>.semantius.cloud`. Not needed when something else names the host: `SEMANTIUS_HOST`, `--host`, `--token`, the current host, or an API key or JWT written `org:key` or `key@host` (see [Hosts](#hosts-managed-cloud-and-self-hosted)) | (none) |
 | `SEMANTIUS_HOST` | Hostname, same as `--host` (see [Hosts](#hosts-managed-cloud-and-self-hosted)) | `${SEMANTIUS_ORG}.semantius.cloud` |
-| `SEMANTIUS_API_KEY` | API key (see [Credentials](#credentials-sources-and-evaluation-order)). Value may be `org:key`: the prefix names the host like `SEMANTIUS_ORG`, and a `SEMANTIUS_ORG` or `SEMANTIUS_HOST` in the same place that disagrees is a `HOST_CONFLICT` | (none) |
-| `SEMANTIUS_JWT` | Static JWT sent as `Authorization: Bearer` directly — skips the token exchange and the token cache entirely. Value may be `org:jwt`, bound the same way as the API key; it is tried before the API key | (none) |
+| `SEMANTIUS_API_KEY` | API key (see [Credentials](#credentials-sources-and-evaluation-order)). Value may be `org:key` or `key@<org \| host>` (e.g. `key@acme`, `key@https://acme.semantius.app`): it then names the host, and a `SEMANTIUS_ORG` or `SEMANTIUS_HOST` in the same place that disagrees is a `HOST_CONFLICT` | (none) |
+| `SEMANTIUS_JWT` | Static JWT sent as `Authorization: Bearer` directly — skips the token exchange and the token cache entirely. Value may be `org:jwt` or `jwt@<org \| host>`, bound the same way as the API key; it is tried before the API key | (none) |
 | `SEMANTIUS_LOGIN_FLOW` | `auto`, `browser` or `device`: same as `--login-flow`. Set it to `device` in the global `.env` (or the one next to the executable) of a machine nobody sits at | `auto` |
 | `SEMANTIUS_CRUD_MCP` | `1` = same as `--crud-mcp` | `false` |
 | `SEMANTIUS_STREAM` | `1` = `--stream` for every `call crud postgrestRequest` where it is valid (no `--single`/`--diag`/`--crud-mcp`); ignored for other calls | `false` |
@@ -637,10 +654,10 @@ The CLI talks to one Semantius host per invocation, taken from the first of:
    then the project `.env`, then the global `.env` (see
    [Where variables come from](#where-variables-come-from)); host
    is checked before org *within* each of those three, and the walk only
-   moves on to the next one when neither is set there. An `"org:"`-prefixed
-   `SEMANTIUS_API_KEY` / `SEMANTIUS_JWT` (a **bound credential**) supplies the
-   org the same way a bare `SEMANTIUS_ORG` would, for wherever its own
-   variable happens to be set. A `SEMANTIUS_HOST` or a plain `SEMANTIUS_ORG`
+   moves on to the next one when neither is set there. A `SEMANTIUS_API_KEY` /
+   `SEMANTIUS_JWT` written `org:key` or `key@host` (a **bound credential**)
+   supplies its host the same way a bare `SEMANTIUS_ORG` would, for wherever
+   its own variable happens to be set. A `SEMANTIUS_HOST` or a plain `SEMANTIUS_ORG`
    set *alongside* a bound credential in that same place (the same shell, or
    the same `.env` file) that names a *different* host or org is a
    `HOST_CONFLICT` error naming both; a bound credential whose place the walk

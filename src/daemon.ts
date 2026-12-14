@@ -29,13 +29,15 @@ import {
 import {
   type ServerConfig,
   debug,
+  getConfig,
   getConfigHash,
-  getDaemonTimeoutMs,
   getPidPath,
   getSocketDir,
   getSocketPath,
+  resolveConfig,
+  setConfig,
 } from './config.js';
-import { enableFromEnv, logDaemonEvent } from './logger.js';
+import { enableLogging, logDaemonEvent } from './logger.js';
 
 // ============================================================================
 // Types
@@ -60,6 +62,35 @@ export function isPostgrestProxyConfig(
  * read another's command line (/proc/<pid>/cmdline), but not its environment.
  */
 export const DAEMON_CONFIG_ENV = 'SEMANTIUS_DAEMON_CONFIG';
+
+/**
+ * What a daemon is known by in its PID file: its server config and the
+ * settings it runs with (getConfig()), so one started under other timeouts,
+ * retries or debug output is replaced rather than reused. The spawning CLI
+ * and the daemon compute it alike: the daemon resolves its configuration from
+ * the environment the CLI resolved and handed it.
+ */
+export function daemonHash(config: DaemonConfig): string {
+  const {
+    timeoutMs,
+    connectTimeoutMs,
+    maxRetries,
+    retryDelayMs,
+    daemonIdleMs,
+    debug,
+  } = getConfig();
+  return getConfigHash({
+    config,
+    settings: {
+      timeoutMs,
+      connectTimeoutMs,
+      maxRetries,
+      retryDelayMs,
+      daemonIdleMs,
+      debug,
+    },
+  });
+}
 
 /**
  * Set on the 502 a proxy daemon answers when the upstream request itself
@@ -352,14 +383,14 @@ export async function runDaemon(
   config: DaemonConfig,
 ): Promise<void> {
   const socketPath = getSocketPath(serverName, process.pid);
-  const configHash = getConfigHash(config);
-  const timeoutMs = getDaemonTimeoutMs();
+  const configHash = daemonHash(config);
+  const timeoutMs = getConfig().daemonIdleMs;
   const startedAtMs = Date.now();
 
   // Pick up the resolved log path the spawning CLI placed in our environment
   // so daemon_start/daemon_stop events land in the same log file as
   // everything else.
-  enableFromEnv();
+  enableLogging(false);
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let mcpClient: ConnectedClient | null = null;
@@ -693,12 +724,16 @@ export async function runDaemon(
 // ============================================================================
 
 /**
- * Handle `--daemon <serverName>` when this program is launched as a daemon
- * (see spawnDaemon in daemon-client.ts), with its config in
- * DAEMON_CONFIG_ENV. Called by index.ts before normal argument parsing —
+ * Handle `--daemon <serverName> [--env <prefix>]` when this program is
+ * launched as a daemon (see spawnDaemon in daemon-client.ts), with its config
+ * in DAEMON_CONFIG_ENV. Called by index.ts before normal argument parsing —
  * which would otherwise reject `--daemon` as an unknown option and exit,
  * killing the daemon. Returns false when the arguments are not a daemon
  * launch; never returns on a daemon launch.
+ *
+ * The daemon's settings come from resolveConfig, like the CLI's: from the
+ * environment the CLI resolved (handed down whole) under the same --env,
+ * and from nothing else.
  */
 export function runDaemonFromArgv(argv: string[]): boolean {
   if (argv[0] !== '--daemon') return false;
@@ -707,6 +742,18 @@ export function runDaemonFromArgv(argv: string[]): boolean {
   const configJson = process.env[DAEMON_CONFIG_ENV];
   // Not passed on to anything this daemon starts (a stdio MCP server).
   delete process.env[DAEMON_CONFIG_ENV];
+  setConfig(
+    resolveConfig({
+      prefix: argv[2] === '--env' ? argv[3] : undefined,
+      env: process.env,
+      cwd: process.cwd(),
+      execPath: process.execPath,
+      // The CLI read every .env into the environment it handed down; read
+      // again, the files could resolve other settings than it did (another
+      // config file's .env, say), and the daemon would never match its hash.
+      readFiles: false,
+    }),
+  );
 
   if (!serverName || !configJson) {
     console.error(

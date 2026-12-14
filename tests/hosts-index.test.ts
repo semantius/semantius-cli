@@ -9,7 +9,6 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setEnvPrefix } from '../src/config';
 import {
   clearCurrentHost,
   getCurrentHost,
@@ -23,6 +22,7 @@ import {
   setCurrentHost,
   setHostsIndexDirForTests,
 } from '../src/hosts-index';
+import { configForTests } from './helpers/config';
 
 describe('hosts index', () => {
   let dir: string;
@@ -30,12 +30,10 @@ describe('hosts index', () => {
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'semantius-hosts-index-'));
     setHostsIndexDirForTests(dir);
-    setEnvPrefix('SEMANTIUS');
   });
 
   afterEach(async () => {
     setHostsIndexDirForTests(undefined);
-    setEnvPrefix('SEMANTIUS');
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -158,22 +156,22 @@ describe('hosts index', () => {
     expect(sessionsScannedAt()).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
-  test('per-prefix isolation: PROD and SEMANTIUS keep separate current hosts and hosts', () => {
-    setEnvPrefix('SEMANTIUS');
+  test('per-prefix isolation: PROD and SEMANTIUS keep separate current hosts and hosts', async () => {
+    await configForTests({ prefix: 'SEMANTIUS' });
     recordHost('sem.semantius.cloud', { mode: 'cloud', org: 'sem' });
     setCurrentHost('sem.semantius.cloud');
 
-    setEnvPrefix('PROD');
+    await configForTests({ prefix: 'PROD' });
     expect(getCurrentHost()).toBeNull();
     expect(hasHost('sem.semantius.cloud')).toBe(false);
     recordHost('prod.semantius.cloud', { mode: 'cloud', org: 'prod' });
     setCurrentHost('prod.semantius.cloud');
 
-    setEnvPrefix('SEMANTIUS');
+    await configForTests({ prefix: 'SEMANTIUS' });
     expect(getCurrentHost()).toBe('sem.semantius.cloud');
     expect(hasHost('prod.semantius.cloud')).toBe(false);
 
-    setEnvPrefix('PROD');
+    await configForTests({ prefix: 'PROD' });
     expect(getCurrentHost()).toBe('prod.semantius.cloud');
   });
 
@@ -222,10 +220,10 @@ describe('hosts index', () => {
     expect(statSync(getHostsIndexPath()).mode & 0o777).toBe(0o600);
   });
 
-  test('hosts stored under one prefix do not leak into the raw JSON of another', () => {
-    setEnvPrefix('SEMANTIUS');
+  test('hosts stored under one prefix do not leak into the raw JSON of another', async () => {
+    await configForTests({ prefix: 'SEMANTIUS' });
     recordHost('sem.semantius.cloud', { mode: 'cloud', org: 'sem' });
-    setEnvPrefix('PROD');
+    await configForTests({ prefix: 'PROD' });
     recordHost('prod.semantius.cloud', { mode: 'cloud', org: 'prod' });
 
     const raw = JSON.parse(readFileSync(getHostsIndexPath(), 'utf8'));

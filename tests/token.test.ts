@@ -19,16 +19,15 @@ import {
   getCredentialSource,
   isCredentialError,
 } from '../src/auth/token';
-import { setEnvPrefix, setHostFlag, setTokenArg } from '../src/config';
 import { isAuthErrorMessage } from '../src/errors';
 import type { HostFacts } from '../src/host';
 import { setCurrentHost, setHostsIndexDirForTests } from '../src/hosts-index';
 import {
   deleteCachedToken,
   readCachedToken,
-  setJwtCacheDisabled,
   writeCachedToken,
 } from '../src/jwt-cache';
+import { configForTests } from './helpers/config';
 
 const CLOUD: HostFacts = {
   mode: 'cloud',
@@ -72,8 +71,6 @@ interface Captured {
 }
 
 describe('getAccessToken', () => {
-  const VARS = ['SEMANTIUS_JWT', 'SEMANTIUS_API_KEY', 'SEMANTIUS_DISABLE_JWT_CACHE'];
-  let saved: Record<string, string | undefined>;
   let originalFetch: typeof fetch;
   let apiKey: string;
   let calls: Captured[];
@@ -96,14 +93,8 @@ describe('getAccessToken', () => {
       headers: { 'content-type': 'application/json' },
     });
 
-  beforeEach(() => {
-    setEnvPrefix('SEMANTIUS');
-    setJwtCacheDisabled(false);
-    saved = {};
-    for (const v of VARS) {
-      saved[v] = process.env[v];
-      delete process.env[v];
-    }
+  beforeEach(async () => {
+    await configForTests();
     apiKey = `sk-tokentest${randomBytes(4).toString('hex')}-${randomBytes(16).toString('hex')}`;
     calls = [];
     originalFetch = globalThis.fetch;
@@ -113,16 +104,12 @@ describe('getAccessToken', () => {
     globalThis.fetch = originalFetch;
     deleteCachedToken(apiKey, CLOUD.host);
     deleteCachedToken(apiKey, SELF_HOSTED.host);
-    setJwtCacheDisabled(false);
-    for (const v of VARS) {
-      if (saved[v] !== undefined) process.env[v] = saved[v];
-      else delete process.env[v];
-    }
   });
 
   test('a static SEMANTIUS_JWT wins over the API key', async () => {
-    process.env.SEMANTIUS_JWT = 'static.jwt.token';
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({
+      env: { SEMANTIUS_JWT: 'static.jwt.token', SEMANTIUS_API_KEY: apiKey },
+    });
     stubFetch(tokenReply(makeJwt(inOneHour())));
 
     expect(await getAccessToken(CLOUD)).toBe('static.jwt.token');
@@ -131,7 +118,7 @@ describe('getAccessToken', () => {
   });
 
   test('forceRefresh with a static JWT is a no-op', async () => {
-    process.env.SEMANTIUS_JWT = 'org:static.jwt.token';
+    await configForTests({ env: { SEMANTIUS_JWT: 'org:static.jwt.token' } });
     stubFetch(tokenReply(makeJwt(inOneHour())));
     expect(await getAccessToken(CLOUD, { forceRefresh: true })).toBe(
       'static.jwt.token',
@@ -140,7 +127,7 @@ describe('getAccessToken', () => {
   });
 
   test('cache hit → no fetch', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     const cachedJwt = makeJwt(inOneHour(), 'cached');
     await writeCachedToken(
       apiKey,
@@ -155,7 +142,7 @@ describe('getAccessToken', () => {
   });
 
   test('cache miss → one cloud POST exchange, then cached', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     const exp = inOneHour();
     const jwt = makeJwt(exp);
     stubFetch(tokenReply(jwt));
@@ -184,7 +171,7 @@ describe('getAccessToken', () => {
   });
 
   test('parallel callers share one exchange', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     stubFetch(tokenReply(makeJwt(inOneHour())));
     await Promise.all([
       getAccessToken(CLOUD),
@@ -195,7 +182,7 @@ describe('getAccessToken', () => {
   });
 
   test('forceRefresh deletes the cached token and exchanges again', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     const first = makeJwt(inOneHour(), 'first');
     stubFetch(tokenReply(first));
     expect(await getAccessToken(CLOUD)).toBe(first);
@@ -208,7 +195,7 @@ describe('getAccessToken', () => {
   });
 
   test('self-hosted: GET <host>/api/auth/token with x-api-key', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     const jwt = makeJwt(inOneHour());
     stubFetch(tokenReply(jwt));
 
@@ -224,7 +211,7 @@ describe('getAccessToken', () => {
   });
 
   test('expires_in is the fallback when the token has no exp claim', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     stubFetch(tokenReply('opaque-token'));
     const before = Date.now();
     expect(await getAccessToken(CLOUD)).toBe('opaque-token');
@@ -233,32 +220,31 @@ describe('getAccessToken', () => {
   });
 
   test('--disable-jwt-cache: exchanges without reading or writing the cache', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     await writeCachedToken(
       apiKey,
       { jwt: 'cached.jwt.token', expires: new Date(Date.now() + 3_000_000).toISOString() },
       CLOUD.host,
     );
-    setJwtCacheDisabled(true);
+    await configForTests({ disableJwtCache: true });
     const jwt = makeJwt(inOneHour());
     stubFetch(tokenReply(jwt));
 
     expect(await getAccessToken(CLOUD)).toBe(jwt);
     expect(calls.length).toBe(1);
-    setJwtCacheDisabled(false);
+    await configForTests({ disableJwtCache: false });
     expect((await readCachedToken(apiKey, CLOUD.host))?.jwt).toBe('cached.jwt.token');
   });
 
   test('a rejected API key → ApiKeyRejectedError naming host and key (exit 5)', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     stubFetch(
       () => new Response('{"error":"invalid_client"}', { status: 401 }),
     );
     const error = await getAccessToken(CLOUD).catch((e: Error) => e);
     expect(error).toBeInstanceOf(ApiKeyRejectedError);
-    // "SEMANTIUS_API_KEY (from <file>)" when another test loaded a .env with it.
     expect((error as Error).message).toMatch(
-      /^Error \[API_KEY_REJECTED\]: acme\.semantius\.cloud rejected the API key in SEMANTIUS_API_KEY( \(from [^)]+\))? \(401: invalid_client\)\n {2}Suggestion: The key belongs to another organization or was revoked\. Use an API key of acme\.$/,
+      /^Error \[API_KEY_REJECTED\]: acme\.semantius\.cloud rejected the API key in SEMANTIUS_API_KEY \(401: invalid_client\)\n {2}Suggestion: The key belongs to another organization or was revoked\. Use an API key of acme\.$/,
     );
     expect(isCredentialError(error)).toBe(true);
     expect(isAuthErrorMessage((error as Error).message)).toBe(true);
@@ -266,7 +252,7 @@ describe('getAccessToken', () => {
   });
 
   test('a token cached for one host is never sent to another', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     await writeCachedToken(
       apiKey,
       { jwt: 'cloud.tenant.token', expires: new Date(Date.now() + 3_000_000).toISOString() },
@@ -283,7 +269,7 @@ describe('getAccessToken', () => {
   });
 
   test('a non-JSON answer from the token endpoint names the status and the host', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
+    await configForTests({ env: { SEMANTIUS_API_KEY: apiKey } });
     stubFetch(() => new Response('<html>Not here</html>', { status: 404 }));
     await expect(getAccessToken(SELF_HOSTED)).rejects.toThrow(
       'Token exchange failed (404): Not Found from GET https://x.example.com/api/auth/token — is x.example.com a Semantius instance?',
@@ -291,21 +277,18 @@ describe('getAccessToken', () => {
   });
 
   test('with --host the API key and JWT of the environment are never used', async () => {
-    process.env.SEMANTIUS_API_KEY = apiKey;
-    process.env.SEMANTIUS_JWT = 'env.jwt.token';
     stubFetch(tokenReply(makeJwt(inOneHour())));
-    setHostFlag('acme.semantius.cloud');
-    try {
-      expect(getCredentialSource()).toBeNull();
-      const error = await getAccessToken(CLOUD).catch((e: Error) => e);
-      expect(error).toBeInstanceOf(NoCredentialsError);
-      expect((error as Error).message).toBe(
-        'Authentication required: no credentials stored for acme.semantius.cloud. While a host is pinned with --host, API keys and JWTs from the environment or a .env (SEMANTIUS_API_KEY, SEMANTIUS_JWT) are ignored. Run "semantius login --host acme.semantius.cloud" to sign in, or drop --host and set SEMANTIUS_HOST=acme.semantius.cloud next to the key to use it instead.',
-      );
-      expect(calls).toEqual([]);
-    } finally {
-      setHostFlag(undefined);
-    }
+    await configForTests({
+      env: { SEMANTIUS_API_KEY: apiKey, SEMANTIUS_JWT: 'env.jwt.token' },
+      host: 'acme.semantius.cloud',
+    });
+    expect(getCredentialSource()).toBeNull();
+    const error = await getAccessToken(CLOUD).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(NoCredentialsError);
+    expect((error as Error).message).toBe(
+      'Authentication required: no credentials stored for acme.semantius.cloud. While a host is pinned with --host, API keys and JWTs from the environment or a .env (SEMANTIUS_API_KEY, SEMANTIUS_JWT) are ignored. Run "semantius login --host acme.semantius.cloud" to sign in, or drop --host and set SEMANTIUS_HOST=acme.semantius.cloud next to the key to use it instead.',
+    );
+    expect(calls).toEqual([]);
   });
 
   test('no credentials → NoCredentialsError (exit 5 via isAuthErrorMessage)', async () => {
@@ -321,7 +304,7 @@ describe('getAccessToken', () => {
   });
 
   test('an empty API key counts as no credentials', async () => {
-    process.env.SEMANTIUS_API_KEY = '';
+    await configForTests({ env: { SEMANTIUS_API_KEY: '' } });
     await expect(getAccessToken(SELF_HOSTED)).rejects.toBeInstanceOf(
       NoCredentialsError,
     );
@@ -329,52 +312,43 @@ describe('getAccessToken', () => {
 });
 
 describe('getCredentialSource: --token and the current host', () => {
-  const VARS = ['SEMANTIUS_JWT', 'SEMANTIUS_API_KEY', 'SEMANTIUS_ORG', 'SEMANTIUS_HOST'];
-  let saved: Record<string, string | undefined>;
   let hostsDir: string;
 
   beforeEach(async () => {
-    setEnvPrefix('SEMANTIUS');
-    saved = {};
-    for (const v of VARS) {
-      saved[v] = process.env[v];
-      delete process.env[v];
-    }
     hostsDir = await mkdtemp(join(tmpdir(), 'semantius-token-hosts-'));
     setHostsIndexDirForTests(hostsDir);
+    await configForTests();
   });
 
   afterEach(async () => {
-    setEnvPrefix('SEMANTIUS');
-    setHostFlag(undefined);
-    setTokenArg(undefined);
     setHostsIndexDirForTests(undefined);
-    for (const v of VARS) {
-      if (saved[v] !== undefined) process.env[v] = saved[v];
-      else delete process.env[v];
-    }
     await rm(hostsDir, { recursive: true, force: true });
   });
 
-  test('a --token argument is source "jwt", even combined with --host', () => {
-    setTokenArg({ org: 'acme', jwt: 'eyJ.e30.sig' });
-    setHostFlag('acme.semantius.cloud');
+  test('a --token argument is source "jwt", even combined with --host', async () => {
+    await configForTests({
+      token: 'acme:eyJ.e30.sig',
+      host: 'acme.semantius.cloud',
+    });
     expect(getCredentialSource()).toBe('jwt');
   });
 
-  test('the current host is source null: only a session applies', () => {
+  test('the current host is source null: only a session applies', async () => {
     setCurrentHost('acme.semantius.cloud');
+    await configForTests();
     expect(getCredentialSource()).toBeNull();
   });
 
-  test('a bare env JWT with a plain ORG-sourced host is still "jwt"', () => {
-    process.env.SEMANTIUS_JWT = 'eyJ.e30.sig';
-    process.env.SEMANTIUS_ORG = 'acme';
+  test('a bare env JWT with a plain ORG-sourced host is still "jwt"', async () => {
+    await configForTests({
+      env: { SEMANTIUS_JWT: 'eyJ.e30.sig', SEMANTIUS_ORG: 'acme' },
+    });
     expect(getCredentialSource()).toBe('jwt');
   });
 
   test('NoCredentialsError on the current host says the key is ignored, and names both ways out', async () => {
     setCurrentHost(CLOUD.host);
+    await configForTests();
     const error = await getAccessToken(CLOUD).catch((e: Error) => e);
     expect(error).toBeInstanceOf(NoCredentialsError);
     expect((error as Error).message).toBe(
@@ -384,8 +358,9 @@ describe('getCredentialSource: --token and the current host', () => {
   });
 
   test('NoCredentialsError on a pinned host names the --env prefix variables', async () => {
-    setEnvPrefix('PROD');
+    await configForTests({ prefix: 'PROD' });
     setCurrentHost(CLOUD.host);
+    await configForTests();
     const error = await getAccessToken(CLOUD).catch((e: Error) => e);
     expect((error as Error).message).toContain(
       '(PROD_API_KEY, PROD_JWT) are ignored',

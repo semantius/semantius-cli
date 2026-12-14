@@ -2,7 +2,8 @@
  * The host index: `<user config dir>/hosts.json`, recording which hosts this
  * machine has ever logged in to (or been pointed at), and which one — if any
  * — is the *current* host for a given `--env` prefix: the host `semantius
- * use <host>` selected, checked right after --host in getHost()'s order.
+ * use <host>` selected, checked right after --host and --token when the
+ * configuration is resolved (resolveConfig, chooseHost).
  * Read by host.ts and by `semantius hosts` / `semantius use`; written by
  * `use`, `logout` and the self-healing scan in session.ts. `login` no longer
  * touches it — see commands/auth.ts.
@@ -28,7 +29,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { debug, getEnvPrefix, getUserConfigDir } from './config.js';
+import { debug, getConfig, getUserConfigDir } from './config.js';
 
 export interface HostsIndexEntry {
   mode: 'cloud' | 'selfhosted';
@@ -77,7 +78,7 @@ export function getHostsIndexPath(): string {
 /**
  * Read the index from disk once per process and keep it in a module
  * variable — refreshed on every write — so every lookup below stays
- * synchronous and cheap enough for getHost()'s current-host rung.
+ * synchronous and cheap enough for resolveConfig's current-host rung.
  */
 function loadIndex(): HostsIndexFile {
   if (_cache) return _cache;
@@ -136,14 +137,18 @@ function writeIndex(index: HostsIndexFile): void {
   }
 }
 
-function currentProfile(): ProfileIndex {
-  return loadIndex().profiles[getEnvPrefix()] ?? emptyProfile();
+function profileOf(prefix: string): ProfileIndex {
+  return loadIndex().profiles[prefix] ?? emptyProfile();
 }
 
-/** Read-modify-write the active profile (scoped to getEnvPrefix()). */
+function currentProfile(): ProfileIndex {
+  return profileOf(getConfig().prefix);
+}
+
+/** Read-modify-write the active profile (scoped to the --env prefix). */
 function updateProfile(mutate: (profile: ProfileIndex) => void): void {
   const index = loadIndex();
-  const prefix = getEnvPrefix();
+  const { prefix } = getConfig();
   const existing = index.profiles[prefix];
   const profile: ProfileIndex = existing
     ? { ...existing, hosts: { ...existing.hosts } }
@@ -163,6 +168,14 @@ function updateProfile(mutate: (profile: ProfileIndex) => void): void {
 
 export function getCurrentHost(): string | null {
   return currentProfile().currentHost ?? null;
+}
+
+/**
+ * The current host of `prefix`'s profile: what resolveConfig reads, before
+ * there is a configuration to take the prefix from.
+ */
+export function currentHostOf(prefix: string): string | null {
+  return profileOf(prefix).currentHost ?? null;
 }
 
 /** Sets the current host; returns the previous one (null if none). */

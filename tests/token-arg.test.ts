@@ -67,7 +67,48 @@ describe('--token / --token-file', () => {
     ]);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('Error [INVALID_TOKEN]:');
-    expect(result.stderr).toContain('--token requires the form org:jwt');
+    expect(result.stderr).toContain(
+      '--token requires the form org:jwt or jwt@host',
+    );
+  });
+
+  test('--token <jwt>@<host> names a self-hosted host', async () => {
+    const result = await runCli([
+      '--token',
+      `${JWT}@https://semantius.example.com:8443`,
+      '-c',
+      noServersConfig,
+      'info',
+      'utils',
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).not.toContain('Error');
+  });
+
+  test('--token with a target that is not a host is INVALID_HOST, without the token', async () => {
+    const result = await runCli([
+      '--token',
+      `${JWT}@https://semantius.example.com/api`,
+      'info',
+      'utils',
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('Error [INVALID_HOST]:');
+    expect(result.stderr).not.toContain(JWT);
+  });
+
+  test('--token with a host before a colon is INVALID_TOKEN, naming the "@" form', async () => {
+    const result = await runCli([
+      '--token',
+      `semantius.example.com:${JWT}`,
+      'info',
+      'utils',
+    ]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(
+      'Error [INVALID_TOKEN]: --token starts with "semantius.example.com:", which is no organization id',
+    );
+    expect(result.stderr).not.toContain(JWT);
   });
 
   test('--token with no value is a missing argument', async () => {
@@ -241,7 +282,7 @@ describe('--token / --token-file', () => {
   test('--help documents --token and --token-file', async () => {
     const result = await runCli(['--help']);
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain('--token <org:jwt | ->');
+    expect(result.stdout).toContain('--token <org:jwt | jwt@host | ->');
     expect(result.stdout).toContain('--token-file <path>');
   });
 });

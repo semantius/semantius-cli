@@ -15,17 +15,17 @@ import {
   type McpConnection,
   type ToolInfo,
   debug,
-  getConcurrencyLimit,
   getConnection,
   safeClose,
 } from '../client.js';
 import {
   type McpServersConfig,
   type ServerConfig,
+  getConfig,
   getServerConfig,
   isLocalServer,
   listServerNames,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import {
   ErrorCode,
@@ -52,7 +52,6 @@ export interface ShowToolsOptions {
   all?: boolean;
   /** Indent the schema for reading (--pretty); default is compact. */
   pretty?: boolean;
-  configPath?: string;
 }
 
 interface ServerWithTools {
@@ -142,7 +141,7 @@ async function showServers(
     return;
   }
 
-  const concurrencyLimit = getConcurrencyLimit();
+  const concurrencyLimit = getConfig().concurrency;
   debug(
     `Processing ${serverNames.length} servers with concurrency ${concurrencyLimit}`,
   );
@@ -204,7 +203,7 @@ export async function showTools(options: ShowToolsOptions): Promise<void> {
   let config: McpServersConfig;
 
   try {
-    config = await loadConfig(options.configPath);
+    config = await loadServers();
   } catch (error) {
     console.error((error as Error).message);
     process.exit(ErrorCode.CLIENT_ERROR);

@@ -18,7 +18,7 @@ import {
   jitter,
   retryableErrorFromResult,
 } from '../../client.js';
-import { getEnvJwt } from '../../config.js';
+import { getStaticJwt } from '../../config.js';
 import { logRetryEvent } from '../../logger.js';
 
 function sleep(ms: number): Promise<void> {
@@ -29,7 +29,7 @@ function sleep(ms: number): Promise<void> {
 function retryKind(err: unknown): RetryKind | null {
   if (isCredentialError(err)) return null;
   const kind = classifyRetry(err);
-  if (kind === 'jwt' && getEnvJwt()) return null;
+  if (kind === 'jwt' && getStaticJwt()) return null;
   return kind;
 }
 

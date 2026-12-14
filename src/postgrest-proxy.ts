@@ -15,7 +15,7 @@
  * cannot be reached, requests simply go direct.
  */
 
-import { debug, isDaemonEnabled } from './config.js';
+import { debug, getConfig } from './config.js';
 import { ensureDaemon } from './daemon-client.js';
 import {
   PROXY_ERROR_HEADER,
@@ -43,7 +43,7 @@ export function proxyDaemonName(origin: string): string {
  * picks the daemon up once it is ready.
  */
 export function routePostgrestThroughDaemon(postgrestUrl: string): void {
-  if (!isDaemonEnabled()) return;
+  if (!getConfig().daemon) return;
   const origin = new URL(postgrestUrl).origin;
   if (routes.has(origin)) return;
 

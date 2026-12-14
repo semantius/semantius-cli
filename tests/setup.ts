@@ -1,3 +1,6 @@
+import { beforeEach } from 'bun:test';
+import { resetConfigForTests } from './helpers/config';
+
 /**
  * Preloaded before every test file (bunfig.toml [test].preload).
  *
@@ -17,3 +20,11 @@ process.env.NO_COLOR = '1';
  * test's stub servers. Tests of the daemon itself set it to '0'.
  */
 process.env.SEMANTIUS_NO_DAEMON = '1';
+
+/**
+ * Every test starts from a plain invocation: no flags, no configuration it did
+ * not name itself (see tests/helpers/config.ts).
+ */
+beforeEach(() => {
+  resetConfigForTests();
+});

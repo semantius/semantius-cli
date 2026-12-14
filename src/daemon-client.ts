@@ -15,12 +15,10 @@ import { join } from 'node:path';
 import {
   type ServerConfig,
   debug,
-  getConfigHash,
+  getConfig,
   getDaemonStderrPath,
-  getPrefixedEnv,
   getSocketDir,
   getSocketPath,
-  getTimeoutMs,
 } from './config.js';
 import {
   DAEMON_CONFIG_ENV,
@@ -28,6 +26,7 @@ import {
   type DaemonRequest,
   type DaemonResponse,
   createLineReader,
+  daemonHash,
   flushPending,
   isProcessRunning,
   killProcess,
@@ -75,7 +74,7 @@ function generateRequestId(): string {
 async function sendRequest(
   socketPath: string,
   request: DaemonRequest,
-  timeoutMs: number = getTimeoutMs(),
+  timeoutMs: number = getConfig().timeoutMs,
 ): Promise<DaemonResponse> {
   return new Promise((resolve, reject) => {
     const reader = createLineReader();
@@ -207,7 +206,7 @@ export function getDaemonState(
 
   // Check if config matches. A mismatch is routine: a refreshed bearer is
   // part of an HTTP server's config.
-  if (pidInfo.configHash !== getConfigHash(config)) {
+  if (pidInfo.configHash !== daemonHash(config)) {
     debug(
       `[daemon-client] Config hash mismatch for ${serverName}, killing old daemon`,
     );
@@ -273,17 +272,20 @@ function spawnDaemon(serverName: string, config: DaemonConfig): void {
   // and `bun` itself need not be installed. process.execPath is the binary
   // (compiled) or bun (dev mode, where Bun.main is the entry script).
   // index.ts routes `--daemon` to runDaemon before normal arg parsing.
+  // Under this invocation's --env, in the environment it resolved: the
+  // daemon resolves the same settings from it (see runDaemonFromArgv).
+  const { prefix, vars } = getConfig();
   try {
     const proc = Bun.spawn({
-      cmd: [...getSelfCommand(), '--daemon', serverName],
+      cmd: [...getSelfCommand(), '--daemon', serverName, '--env', prefix],
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: Bun.file(getDaemonStderrPath(serverName)),
       detached: true,
       env: {
-        ...process.env,
+        ...vars,
         [DAEMON_CONFIG_ENV]: JSON.stringify(config),
-        ...(logPath ? { SEMANTIUS_LOG_FILE: logPath } : {}),
+        ...(logPath ? { [`${prefix}_LOG_FILE`]: logPath } : {}),
       },
     });
     proc.unref();
@@ -300,7 +302,7 @@ function spawnDaemon(serverName: string, config: DaemonConfig): void {
  * rule.
  */
 function reportDaemonStderr(serverName: string): void {
-  if (!getPrefixedEnv('DEBUG')) return;
+  if (!getConfig().debug) return;
   try {
     const text = readFileSync(getDaemonStderrPath(serverName), 'utf8')
       .trimEnd()
@@ -468,11 +470,11 @@ export async function cleanupOrphanedDaemons(): Promise<void> {
  * Stop every running daemon (all servers, not just one host's). Called after
  * `logout`: an HTTP daemon's PID file holds only an opaque config hash — for
  * an HTTP server, hashed from its URL and headers, bearer included
- * (getConfigHash) — so the daemon serving the just-revoked bearer cannot be
+ * (daemonHash) — so the daemon serving the just-revoked bearer cannot be
  * identified and killed individually. Daemons respawn on demand, so this
  * only costs the next command a fresh connection.
  *
- * No-op on Windows: isDaemonEnabled() is always false there (no Unix domain
+ * No-op on Windows: the daemon setting is always off there (no Unix domain
  * sockets, no process.getuid), so no daemon can exist to stop.
  */
 export async function stopAllDaemons(): Promise<void> {

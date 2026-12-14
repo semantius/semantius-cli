@@ -10,22 +10,18 @@ import { dirname, join } from 'node:path';
 import {
   type McpConnection,
   type ToolInfo,
-  getConcurrencyLimit,
   getConnection,
   safeClose,
 } from '../client.js';
 import {
   type McpServersConfig,
+  getConfig,
   getServerConfig,
   listServerNames,
-  loadConfig,
+  loadServers,
 } from '../config.js';
 import { ErrorCode } from '../errors.js';
 import { type JsonSchemaProperty, schemaTypeLabel } from '../output.js';
-
-export interface MarkdownOptions {
-  configPath?: string;
-}
 
 export interface ServerWithTools {
   name: string;
@@ -203,7 +199,7 @@ export function formatServersMarkdown(servers: ServerWithTools[]): string {
 /**
  * Execute the markdown dump command
  */
-export async function markdownCommand(options: MarkdownOptions): Promise<void> {
+export async function markdownCommand(): Promise<void> {
   // 1. README.md — emitted before any network I/O. Server discovery below
   // connects to every configured server and can stall on an unresponsive
   // host; the local documentation must not be held hostage to that. Buffering
@@ -214,7 +210,7 @@ export async function markdownCommand(options: MarkdownOptions): Promise<void> {
   // 2. All servers with all tools and descriptions
   let config: McpServersConfig;
   try {
-    config = await loadConfig(options.configPath);
+    config = await loadServers();
   } catch (error) {
     console.error((error as Error).message);
     process.exit(ErrorCode.CLIENT_ERROR);
@@ -225,7 +221,7 @@ export async function markdownCommand(options: MarkdownOptions): Promise<void> {
     return;
   }
 
-  const concurrencyLimit = getConcurrencyLimit();
+  const concurrencyLimit = getConfig().concurrency;
   const servers = await processWithConcurrency(
     serverNames,
     (name) => fetchServerTools(name, config),

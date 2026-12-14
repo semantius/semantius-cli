@@ -8,32 +8,24 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
-  loadConfig,
   getServerConfig,
   listServerNames,
   isHttpServer,
   isStdioServer,
   getDefaultConfig,
-  setEnvPrefix,
-  getEnvPrefix,
-  getRequiredEnvVarNames,
   getMissingRequiredEnvVars,
-  getEnvJwt,
-  splitOrgPrefix,
-  normalizeCredentialEnv,
   getUserConfigDir,
   getUserSecretsDir,
   migrateUserConfigDir,
-  getJwtOrgInfo,
-  getApiKeyOrgInfo,
-  setTokenArg,
-  getTokenArg,
-  ignoreEnvCredentials,
   isSessionOnlyHost,
-  setHostFlag,
 } from '../src/config';
-import { propagateOrg } from '../src/host';
+import { getHost } from '../src/host';
 import { setCurrentHost, setHostsIndexDirForTests } from '../src/hosts-index';
+import {
+  configForTests,
+  configView,
+  serversForTests,
+} from './helpers/config';
 
 describe('config', () => {
   let tempDir: string;
@@ -58,53 +50,33 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       expect(config.mcpServers.test).toBeDefined();
       expect((config.mcpServers.test as any).command).toBe('echo');
     });
 
     test('throws on missing config file', async () => {
       const configPath = join(tempDir, 'nonexistent.json');
-      await expect(loadConfig(configPath)).rejects.toThrow('not found');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('not found');
     });
 
     test('uses built-in default config when no config file is found', async () => {
-      // Run loadConfig from a temp directory that has no mcp_servers.json
-      // to verify the default config is returned instead of throwing.
-      const originalCwd = process.cwd();
-      process.chdir(tempDir);
-      try {
-        // Unset SEMANTIUS_CONFIG_PATH to avoid using it
-        const savedConfigPath = process.env.SEMANTIUS_CONFIG_PATH;
-        delete process.env.SEMANTIUS_CONFIG_PATH;
+      // Run from a temp directory that has no mcp_servers.json to verify the
+      // default config is returned instead of throwing.
+      await configForTests({
+        cwd: tempDir,
+        env: { SEMANTIUS_API_KEY: 'test-key', SEMANTIUS_ORG: 'test-org' },
+      });
 
-        // Set env vars so substitution works. Clear any ambient SEMANTIUS_JWT
-        // so credential normalization can't hoist a different org.
-        const savedJwt = process.env.SEMANTIUS_JWT;
-        delete process.env.SEMANTIUS_JWT;
-        process.env.SEMANTIUS_API_KEY = 'test-key';
-        process.env.SEMANTIUS_ORG = 'test-org';
+      const config = await serversForTests();
 
-        const config = await loadConfig();
-
-        expect(config.mcpServers.crud).toEqual({ postgrest: true });
-        expect(config.mcpServers.cube).toBeDefined();
-        expect((config.mcpServers.utils as any).builtin).toBe(true);
-        expect((config.mcpServers.cube as any).url).toBe('https://test-org.semantius.io/mcp');
-        expect((config.mcpServers.cube as any).headers['x-api-key']).toBe('test-key');
-
-        // Restore
-        if (savedConfigPath !== undefined) {
-          process.env.SEMANTIUS_CONFIG_PATH = savedConfigPath;
-        }
-        if (savedJwt !== undefined) {
-          process.env.SEMANTIUS_JWT = savedJwt;
-        }
-        delete process.env.SEMANTIUS_API_KEY;
-        delete process.env.SEMANTIUS_ORG;
-      } finally {
-        process.chdir(originalCwd);
-      }
+      expect(config.mcpServers.crud).toEqual({ postgrest: true });
+      expect(config.mcpServers.cube).toBeDefined();
+      expect((config.mcpServers.utils as any).builtin).toBe(true);
+      expect((config.mcpServers.cube as any).url).toBe('https://test-org.semantius.io/mcp');
+      expect((config.mcpServers.cube as any).headers['x-api-key']).toBe('test-key');
     });
 
     test('injects the built-in utils server', async () => {
@@ -118,7 +90,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       expect((config.mcpServers.utils as any).builtin).toBe(true);
       expect(listServerNames(config)).toContain('utils');
     });
@@ -134,7 +107,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       const utils = config.mcpServers.utils as any;
       expect(utils.url).toBe('https://example.com/mcp');
       expect(utils.builtin).toBeUndefined();
@@ -151,7 +125,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       const utils = config.mcpServers.utils as any;
       expect(utils.builtin).toBe(true);
       expect(utils.allowedTools).toEqual(['get_csvschema']);
@@ -168,26 +143,27 @@ describe('config', () => {
         })
       );
 
-      await expect(loadConfig(configPath)).rejects.toThrow('both');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('both');
     });
 
     test('throws on invalid JSON', async () => {
       const configPath = join(tempDir, 'invalid.json');
       await writeFile(configPath, 'not valid json');
 
-      await expect(loadConfig(configPath)).rejects.toThrow('Invalid JSON');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('Invalid JSON');
     });
 
     test('throws on missing mcpServers key', async () => {
       const configPath = join(tempDir, 'bad_structure.json');
       await writeFile(configPath, JSON.stringify({ servers: {} }));
 
-      await expect(loadConfig(configPath)).rejects.toThrow('mcpServers');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('mcpServers');
     });
 
     test('substitutes environment variables', async () => {
-      process.env.TEST_MCP_TOKEN = 'secret123';
-
       const configPath = join(tempDir, 'env_config.json');
       await writeFile(
         configPath,
@@ -201,17 +177,16 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({
+        configPath,
+        env: { TEST_MCP_TOKEN: 'secret123' },
+      });
+      const config = await serversForTests();
       const server = config.mcpServers.test as any;
       expect(server.headers.Authorization).toBe('Bearer secret123');
-
-      delete process.env.TEST_MCP_TOKEN;
     });
 
     test('handles missing env vars gracefully with SEMANTIUS_STRICT_ENV=false', async () => {
-      // Set non-strict mode to allow missing env vars with warning
-      process.env.SEMANTIUS_STRICT_ENV = 'false';
-
       const configPath = join(tempDir, 'missing_env.json');
       await writeFile(
         configPath,
@@ -225,17 +200,18 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      // Set non-strict mode to allow missing env vars with warning
+      await configForTests({
+        configPath,
+        env: { SEMANTIUS_STRICT_ENV: 'false' },
+      });
+      const config = await serversForTests();
       const server = config.mcpServers.test as any;
       expect(server.env.TOKEN).toBe('');
-
-      delete process.env.SEMANTIUS_STRICT_ENV;
     });
 
     test('throws error on missing env vars in strict mode (default)', async () => {
-      // Ensure strict mode is enabled (default)
-      delete process.env.SEMANTIUS_STRICT_ENV;
-
+      // Strict mode is the default: nothing sets SEMANTIUS_STRICT_ENV.
       const configPath = join(tempDir, 'missing_env_strict.json');
       await writeFile(
         configPath,
@@ -249,7 +225,8 @@ describe('config', () => {
         })
       );
 
-      await expect(loadConfig(configPath)).rejects.toThrow('MISSING_ENV_VAR');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('MISSING_ENV_VAR');
     });
 
     test('throws error on empty server config', async () => {
@@ -263,7 +240,8 @@ describe('config', () => {
         })
       );
 
-      await expect(loadConfig(configPath)).rejects.toThrow('missing required field');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('missing required field');
     });
 
     test('throws error on server with both command and url', async () => {
@@ -280,7 +258,8 @@ describe('config', () => {
         })
       );
 
-      await expect(loadConfig(configPath)).rejects.toThrow('both "command" and "url"');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('both "command" and "url"');
     });
 
     test('throws error on null server config', async () => {
@@ -294,7 +273,8 @@ describe('config', () => {
         })
       );
 
-      await expect(loadConfig(configPath)).rejects.toThrow('Invalid server configuration');
+      await configForTests({ configPath });
+      await expect(serversForTests()).rejects.toThrow('Invalid server configuration');
     });
   });
 
@@ -311,7 +291,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       const server = getServerConfig(config, 'server1');
       expect((server as any).command).toBe('cmd1');
     });
@@ -325,7 +306,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       expect(() => getServerConfig(config, 'unknown')).toThrow('not found');
     });
   });
@@ -344,7 +326,8 @@ describe('config', () => {
         })
       );
 
-      const config = await loadConfig(configPath);
+      await configForTests({ configPath });
+      const config = await serversForTests();
       const names = listServerNames(config);
       expect(names).toContain('alpha');
       expect(names).toContain('beta');
@@ -368,9 +351,6 @@ describe('config', () => {
   });
 
   describe('getDefaultConfig', () => {
-    beforeEach(() => setEnvPrefix('SEMANTIUS'));
-    afterEach(() => setEnvPrefix('SEMANTIUS'));
-
     test('has crud and cube servers', () => {
       const config = getDefaultConfig();
       expect(config.mcpServers.crud).toBeDefined();
@@ -392,8 +372,8 @@ describe('config', () => {
       expect(cube.headers['x-api-key']).toBe('${SEMANTIUS_API_KEY}');
     });
 
-    test('respects custom env prefix', () => {
-      setEnvPrefix('PROD');
+    test('respects custom env prefix', async () => {
+      await configForTests({ prefix: 'PROD' });
       const config = getDefaultConfig();
       const cube = config.mcpServers.cube as any;
       expect(cube.url).toContain('${PROD_ORG}');
@@ -402,384 +382,519 @@ describe('config', () => {
   });
 
   describe('env prefix state', () => {
-    afterEach(() => setEnvPrefix('SEMANTIUS'));
-
-    test('getEnvPrefix returns SEMANTIUS by default', () => {
-      setEnvPrefix('SEMANTIUS');
-      expect(getEnvPrefix()).toBe('SEMANTIUS');
+    test('the prefix is SEMANTIUS by default', () => {
+      expect(configView().prefix).toBe('SEMANTIUS');
     });
 
-    test('setEnvPrefix uppercases the prefix', () => {
-      setEnvPrefix('prod');
-      expect(getEnvPrefix()).toBe('PROD');
-    });
-
-    test('getRequiredEnvVarNames returns the host vars with default prefix', () => {
-      setEnvPrefix('SEMANTIUS');
-      expect(getRequiredEnvVarNames()).toEqual(['SEMANTIUS_ORG', 'SEMANTIUS_HOST']);
-    });
-
-    test('getRequiredEnvVarNames reflects custom prefix', () => {
-      setEnvPrefix('STAGING');
-      expect(getRequiredEnvVarNames()).toEqual(['STAGING_ORG', 'STAGING_HOST']);
+    test('--env uppercases the prefix', async () => {
+      await configForTests({ prefix: 'prod' });
+      expect(configView().prefix).toBe('PROD');
     });
   });
 
-  describe('splitOrgPrefix', () => {
-    test('value without colon is returned unchanged', () => {
-      expect(splitOrgPrefix('sk-abc-secret')).toEqual({ value: 'sk-abc-secret' });
-    });
+  // An "org:" prefix on a credential: what the CLI binds it to, and the value
+  // it then sends.
+  describe('credential prefix', () => {
+    async function apiKey(raw: string) {
+      await configForTests({ env: { SEMANTIUS_API_KEY: raw } });
+      const { host, credential } = configView();
+      return { host, value: credential?.value };
+    }
 
-    test('splits org:value at the first colon', () => {
-      expect(splitOrgPrefix('my-org:sk-abc-secret')).toEqual({
-        org: 'my-org',
+    test('value without colon is returned unchanged', async () => {
+      expect(await apiKey('sk-abc-secret')).toEqual({
+        host: null,
         value: 'sk-abc-secret',
       });
     });
 
-    test('empty org side is treated as malformed (unchanged)', () => {
-      expect(splitOrgPrefix(':sk-abc')).toEqual({ value: ':sk-abc' });
+    test('splits org:value at the first colon', async () => {
+      expect(await apiKey('my-org:sk-abc-secret')).toEqual({
+        host: 'my-org.semantius.cloud',
+        value: 'sk-abc-secret',
+      });
     });
 
-    test('empty value side is treated as malformed (unchanged)', () => {
-      expect(splitOrgPrefix('my-org:')).toEqual({ value: 'my-org:' });
+    test('empty org side is treated as malformed (unchanged)', async () => {
+      expect(await apiKey(':sk-abc')).toEqual({ host: null, value: ':sk-abc' });
     });
 
-    test('splits at the FIRST colon, preserving the rest', () => {
-      expect(splitOrgPrefix('a:b:c')).toEqual({ org: 'a', value: 'b:c' });
+    test('empty value side is treated as malformed (unchanged)', async () => {
+      expect(await apiKey('my-org:')).toEqual({ host: null, value: 'my-org:' });
+    });
+
+    test('splits at the FIRST colon, preserving the rest', async () => {
+      expect(await apiKey('a:b:c')).toEqual({
+        host: 'a.semantius.cloud',
+        value: 'b:c',
+      });
+    });
+
+    // <key>@<target>: an org id, the app URL, or any other host.
+    test('key@<org id> binds that org', async () => {
+      expect(await apiKey('sk-abc-secret@tests')).toEqual({
+        host: 'tests.semantius.cloud',
+        value: 'sk-abc-secret',
+      });
+    });
+
+    test('key@<app URL> binds its org, with or without the scheme', async () => {
+      for (const raw of [
+        'sk-abc-secret@https://tests.semantius.app',
+        'sk-abc-secret@tests.semantius.app',
+        'sk-abc-secret@HTTPS://Tests.Semantius.App/',
+      ]) {
+        expect(await apiKey(raw)).toEqual({
+          host: 'tests.semantius.cloud',
+          value: 'sk-abc-secret',
+        });
+      }
+    });
+
+    test('key@<private URL> binds that host, port and all', async () => {
+      expect(
+        await apiKey('sk-abc-secret@https://semantius.example.com:8443'),
+      ).toEqual({ host: 'semantius.example.com:8443', value: 'sk-abc-secret' });
+      expect(await apiKey('sk-a@semantius.example.com')).toEqual({
+        host: 'semantius.example.com',
+        value: 'sk-a',
+      });
+      expect(await apiKey('sk-a@http://localhost:3000')).toEqual({
+        host: 'localhost:3000',
+        value: 'sk-a',
+      });
+      expect(await apiKey('sk-a@https://[::1]:8443')).toEqual({
+        host: '[::1]:8443',
+        value: 'sk-a',
+      });
+    });
+
+    test('an empty side of the "@" is malformed (unchanged)', async () => {
+      expect(await apiKey('sk-abc@')).toEqual({ host: null, value: 'sk-abc@' });
+      expect(await apiKey('@acme')).toEqual({ host: null, value: '@acme' });
+    });
+
+    test('a host name before a colon is no org id: an error, not another org', async () => {
+      for (const raw of [
+        'semantius.example.com:sk-abc-secret',
+        'semantius.example.com:8443:sk-abc-secret',
+      ]) {
+        await configForTests({ env: { SEMANTIUS_API_KEY: raw } });
+        expect(configView().hostError).toBe(
+          'Error [INVALID_CREDENTIAL]: SEMANTIUS_API_KEY starts with "semantius.example.com:", which is no organization id\n  Suggestion: Bind it to a host with an "@": <API key>@semantius.example.com',
+        );
+        expect(configView().credential).toBeNull();
+      }
+    });
+
+    test('a target that is not a host is INVALID_HOST, without the key in the message', async () => {
+      await configForTests({
+        env: { SEMANTIUS_API_KEY: 'sk-abc-secret@https://acme.semantius.app/settings' },
+      });
+      expect(configView().hostError).toContain('Error [INVALID_HOST]');
+      expect(configView().hostError).not.toContain('sk-abc-secret');
+
+      await configForTests({ env: { SEMANTIUS_API_KEY: 'sk-abc-secret@ftp://x.example.com' } });
+      expect(configView().hostError).toContain('unsupported scheme "ftp:"');
+    });
+  });
+
+  // A credential bound with key@host follows the same rules as one bound to
+  // an org: its own layer, and no silent pick against a HOST or ORG there.
+  describe('credential bound with key@host', () => {
+    beforeEach(() => configForTests());
+
+    test('a self-hosted binding: self-hosted mode, source "org", the API key is the credential', async () => {
+      await configForTests({
+        env: { SEMANTIUS_API_KEY: 'sk-secret@https://semantius.example.com:8443' },
+      });
+      const view = configView();
+      expect(view.host).toBe('semantius.example.com:8443');
+      expect(view.hostMode).toBe('selfhosted');
+      expect(view.hostSource).toBe('org');
+      expect(view.credential).toEqual({ kind: 'apikey', value: 'sk-secret' });
+      expect(view.vars.SEMANTIUS_API_KEY).toBe('sk-secret');
+      // No org for a self-hosted host: a child process gets the host instead,
+      // beside the stripped key.
+      expect(view.vars.SEMANTIUS_ORG).toBeUndefined();
+      expect(view.vars.SEMANTIUS_HOST).toBe('semantius.example.com:8443');
+    });
+
+    test('a semantius.app binding names the org', async () => {
+      await configForTests({
+        env: { SEMANTIUS_JWT: 'eyJ.e30.sig@https://tests.semantius.app' },
+      });
+      expect(configView().host).toBe('tests.semantius.cloud');
+      expect(configView().hostMode).toBe('cloud');
+      expect(configView().vars.SEMANTIUS_ORG).toBe('tests');
+      expect(configView().credential).toEqual({ kind: 'jwt', value: 'eyJ.e30.sig' });
+    });
+
+    test('a HOST beside it that names the same host agrees; another host is a HOST_CONFLICT', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_HOST: 'semantius.example.com:8443',
+          SEMANTIUS_API_KEY: 'sk-secret@https://semantius.example.com:8443',
+        },
+      });
+      expect(configView().host).toBe('semantius.example.com:8443');
+
+      await configForTests({ env: { SEMANTIUS_HOST: 'other.example.com' } });
+      expect(configView().hostError).toMatch(
+        /^Error \[HOST_CONFLICT\]: SEMANTIUS_API_KEY is bound to semantius\.example\.com:8443, but SEMANTIUS_HOST names other\.example\.com/,
+      );
+    });
+
+    test('an ORG beside it that names the same org agrees; another org is a HOST_CONFLICT', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_ORG: 'tests',
+          SEMANTIUS_API_KEY: 'sk-secret@https://tests.semantius.app',
+        },
+      });
+      expect(configView().host).toBe('tests.semantius.cloud');
+
+      await configForTests({ env: { SEMANTIUS_ORG: 'other' } });
+      expect(configView().hostError).toMatch(
+        /^Error \[HOST_CONFLICT\]: SEMANTIUS_API_KEY is bound to tests\.semantius\.cloud, but SEMANTIUS_ORG names other\.semantius\.cloud/,
+      );
+    });
+
+    test('--auth apikey never sends a key bound to one host to another', async () => {
+      // The JWT names the host at the org rung; the key beside it is bound
+      // elsewhere.
+      await configForTests({
+        env: {
+          SEMANTIUS_JWT: 'acme:eyJ.e30.sig',
+          SEMANTIUS_API_KEY: 'sk-secret@https://x.example.com',
+        },
+        auth: 'apikey',
+      });
+      expect(configView().hostError).toBe(
+        'Error [HOST_CONFLICT]: SEMANTIUS_API_KEY is bound to x.example.com, but the host of this invocation is acme.semantius.cloud\n  Suggestion: Use a credential issued for acme.semantius.cloud, or make x.example.com the host',
+      );
+      expect(configView().credential).toBeNull();
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-secret');
+
+      // Without --auth the JWT is the credential, and it belongs there.
+      await configForTests({ auth: undefined });
+      expect(configView().host).toBe('acme.semantius.cloud');
+      expect(configView().credential).toEqual({
+        kind: 'jwt',
+        value: 'eyJ.e30.sig',
+      });
+    });
+
+    test('a bad binding at a layer the walk never reaches is not consulted', async () => {
+      const projectDir = await mkdtemp(join(tmpdir(), 'semantius-cfg-url-'));
+      try {
+        await writeFile(
+          join(projectDir, '.env'),
+          'SEMANTIUS_API_KEY=forgotten.example.com:sk-secret\n',
+        );
+        await configForTests({
+          env: { SEMANTIUS_HOST: 'x.example.com' },
+          cwd: projectDir,
+        });
+        expect(configView().host).toBe('x.example.com');
+        expect(configView().hostError).toBeUndefined();
+        expect(configView().credential).toBeNull();
+      } finally {
+        await rm(projectDir, { recursive: true, force: true });
+      }
+    });
+
+    test('with --host the environment credential is unused, bad binding or not', async () => {
+      await configForTests({
+        env: { SEMANTIUS_API_KEY: 'semantius.example.com:sk-secret' },
+        host: 'x.example.com',
+      });
+      expect(configView().hostError).toBeUndefined();
+      expect(configView().credential).toBeNull();
     });
   });
 
   describe('credential env normalization', () => {
-    const VARS = [
-      'SEMANTIUS_API_KEY',
-      'SEMANTIUS_ORG',
-      'SEMANTIUS_JWT',
-      'SEMANTIUS_HOST',
-      'PROD_API_KEY',
-      'PROD_ORG',
-      'PROD_JWT',
-    ];
-    let saved: Record<string, string | undefined>;
+    beforeEach(() => configForTests());
 
-    beforeEach(() => {
-      setEnvPrefix('SEMANTIUS');
-      saved = {};
-      for (const v of VARS) {
-        saved[v] = process.env[v];
-        delete process.env[v];
-      }
-    });
-
-    afterEach(() => {
-      setEnvPrefix('SEMANTIUS');
-      for (const v of VARS) {
-        if (saved[v] !== undefined) {
-          process.env[v] = saved[v];
-        } else {
-          delete process.env[v];
-        }
-      }
-    });
-
-    test('hoists org prefix from API key into getApiKeyOrgInfo, leaving SEMANTIUS_ORG untouched', () => {
-      process.env.SEMANTIUS_API_KEY = 'key-org:sk-abc-secret';
-      process.env.SEMANTIUS_ORG = 'env-org';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
-      expect(process.env.SEMANTIUS_ORG).toBe('env-org');
-      expect(getApiKeyOrgInfo()).toEqual({
-        org: 'key-org',
-        varName: 'SEMANTIUS_API_KEY',
+    test('strips the org prefix from the API key, leaving SEMANTIUS_ORG untouched', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_API_KEY: 'key-org:sk-abc-secret',
+          SEMANTIUS_ORG: 'env-org',
+        },
       });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
+      expect(configView().vars.SEMANTIUS_ORG).toBe('env-org');
+      // The key stays bound to its own org: here that contradicts the org
+      // beside it, which is a conflict, never a silent pick.
+      expect(configView().hostError).toContain(
+        'SEMANTIUS_API_KEY is bound to key-org.semantius.cloud',
+      );
     });
 
-    test('bare API key leaves SEMANTIUS_ORG untouched', () => {
-      process.env.SEMANTIUS_API_KEY = 'sk-abc-secret';
-      process.env.SEMANTIUS_ORG = 'env-org';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
-      expect(process.env.SEMANTIUS_ORG).toBe('env-org');
-    });
-
-    test('hoists org prefix from JWT into getJwtOrgInfo, leaving SEMANTIUS_ORG untouched', () => {
-      process.env.SEMANTIUS_JWT = 'jwt-org:eyJhbGciOiJIUzI1NiJ9.e30.sig';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_JWT).toBe('eyJhbGciOiJIUzI1NiJ9.e30.sig');
-      expect(process.env.SEMANTIUS_ORG).toBeUndefined();
-      expect(getJwtOrgInfo()).toEqual({
-        org: 'jwt-org',
-        varName: 'SEMANTIUS_JWT',
+    test('bare API key leaves SEMANTIUS_ORG untouched', async () => {
+      await configForTests({
+        env: { SEMANTIUS_API_KEY: 'sk-abc-secret', SEMANTIUS_ORG: 'env-org' },
       });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
+      expect(configView().vars.SEMANTIUS_ORG).toBe('env-org');
     });
 
-    test('both JWT and API key org prefixes are recorded independently; SEMANTIUS_ORG stays untouched', () => {
-      process.env.SEMANTIUS_API_KEY = 'key-org:sk-abc-secret';
-      process.env.SEMANTIUS_JWT = 'jwt-org:eyJ.e30.sig';
-      process.env.SEMANTIUS_ORG = 'env-org';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_ORG).toBe('env-org');
-      expect(getApiKeyOrgInfo()).toEqual({
-        org: 'key-org',
-        varName: 'SEMANTIUS_API_KEY',
+    test('strips the org prefix from the JWT, which then names the host', async () => {
+      await configForTests({
+        env: { SEMANTIUS_JWT: 'jwt-org:eyJhbGciOiJIUzI1NiJ9.e30.sig' },
       });
-      expect(getJwtOrgInfo()).toEqual({
-        org: 'jwt-org',
-        varName: 'SEMANTIUS_JWT',
+      expect(configView().vars.SEMANTIUS_JWT).toBe(
+        'eyJhbGciOiJIUzI1NiJ9.e30.sig',
+      );
+      expect(getHost()).toBe('jwt-org.semantius.cloud');
+    });
+
+    test('both JWT and API key org prefixes are kept apart; SEMANTIUS_ORG stays untouched', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_API_KEY: 'key-org:sk-abc-secret',
+          SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig',
+          SEMANTIUS_ORG: 'env-org',
+        },
       });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('env-org');
+      expect(configView().hostError).toContain(
+        'SEMANTIUS_JWT is bound to jwt-org.semantius.cloud',
+      );
     });
 
-    test('malformed prefixed values are left untouched', () => {
-      process.env.SEMANTIUS_API_KEY = ':sk-abc';
-      process.env.SEMANTIUS_JWT = 'my-org:';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe(':sk-abc');
-      expect(process.env.SEMANTIUS_JWT).toBe('my-org:');
-      expect(process.env.SEMANTIUS_ORG).toBeUndefined();
+    test('malformed prefixed values are left untouched', async () => {
+      await configForTests({
+        env: { SEMANTIUS_API_KEY: ':sk-abc', SEMANTIUS_JWT: 'my-org:' },
+      });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe(':sk-abc');
+      expect(configView().vars.SEMANTIUS_JWT).toBe('my-org:');
+      expect(configView().vars.SEMANTIUS_ORG).toBeUndefined();
     });
 
-    test('backfills empty API key in JWT-only mode', () => {
-      process.env.SEMANTIUS_JWT = 'eyJ.e30.sig';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe('');
+    test('backfills empty API key in JWT-only mode', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'eyJ.e30.sig' } });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
     });
 
-    test('backfills empty API key without any credential (OAuth-only sessions)', () => {
-      process.env.SEMANTIUS_JWT = '';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe('');
+    test('backfills empty API key without any credential (OAuth-only sessions)', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: '' } });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
     });
 
-    test('does not overwrite a set API key', () => {
-      process.env.SEMANTIUS_API_KEY = 'sk-abc-secret';
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
+    test('does not overwrite a set API key', async () => {
+      await configForTests({ env: { SEMANTIUS_API_KEY: 'sk-abc-secret' } });
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-abc-secret');
     });
 
-    test('is idempotent', () => {
-      process.env.SEMANTIUS_API_KEY = 'key-org:sk-abc-secret';
-      process.env.SEMANTIUS_JWT = 'jwt-org:eyJ.e30.sig';
-      normalizeCredentialEnv();
+    test('is idempotent', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_API_KEY: 'key-org:sk-abc-secret',
+          SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig',
+        },
+      });
+      const vars = configView().vars;
       const after = {
-        key: process.env.SEMANTIUS_API_KEY,
-        org: process.env.SEMANTIUS_ORG,
-        jwt: process.env.SEMANTIUS_JWT,
+        key: vars.SEMANTIUS_API_KEY,
+        org: vars.SEMANTIUS_ORG,
+        jwt: vars.SEMANTIUS_JWT,
       };
-      normalizeCredentialEnv();
-      expect(process.env.SEMANTIUS_API_KEY).toBe(after.key!);
-      expect(process.env.SEMANTIUS_ORG).toBe(after.org!);
-      expect(process.env.SEMANTIUS_JWT).toBe(after.jwt!);
+      await configForTests();
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe(after.key!);
+      expect(configView().vars.SEMANTIUS_ORG).toBe(after.org!);
+      expect(configView().vars.SEMANTIUS_JWT).toBe(after.jwt!);
     });
 
-    test('respects the active env prefix and leaves other prefixes alone', () => {
-      setEnvPrefix('PROD');
-      process.env.PROD_JWT = 'prod-org:eyJ.e30.sig';
-      process.env.SEMANTIUS_JWT = 'sem-org:other.jwt.sig';
-      normalizeCredentialEnv();
-      expect(process.env.PROD_JWT).toBe('eyJ.e30.sig');
-      expect(getJwtOrgInfo()).toEqual({ org: 'prod-org', varName: 'PROD_JWT' });
-      expect(process.env.PROD_API_KEY).toBe('');
-      expect(process.env.SEMANTIUS_JWT).toBe('sem-org:other.jwt.sig');
-      expect(process.env.PROD_ORG).toBeUndefined();
-      expect(process.env.SEMANTIUS_ORG).toBeUndefined();
+    test('respects the active env prefix and leaves other prefixes alone', async () => {
+      await configForTests({
+        prefix: 'PROD',
+        env: {
+          PROD_JWT: 'prod-org:eyJ.e30.sig',
+          SEMANTIUS_JWT: 'sem-org:other.jwt.sig',
+          SEMANTIUS_ORG: undefined,
+        },
+      });
+      const vars = configView().vars;
+      expect(vars.PROD_JWT).toBe('eyJ.e30.sig');
+      expect(getHost()).toBe('prod-org.semantius.cloud');
+      expect(vars.PROD_API_KEY).toBe('');
+      expect(vars.SEMANTIUS_JWT).toBe('sem-org:other.jwt.sig');
+      expect(vars.PROD_ORG).toBe('prod-org');
+      expect(vars.SEMANTIUS_ORG).toBeUndefined();
     });
 
-    test('getEnvJwt returns undefined when unset or empty', () => {
-      expect(getEnvJwt()).toBeUndefined();
-      process.env.SEMANTIUS_JWT = '';
-      expect(getEnvJwt()).toBeUndefined();
+    test('no JWT when unset or empty', async () => {
+      expect(configView().credential).toBeNull();
+      await configForTests({ env: { SEMANTIUS_JWT: '' } });
+      expect(configView().credential).toBeNull();
     });
 
-    test('getEnvJwt returns the bare token', () => {
-      process.env.SEMANTIUS_JWT = 'eyJ.e30.sig';
-      expect(getEnvJwt()).toBe('eyJ.e30.sig');
+    test('the JWT is the bare token', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'eyJ.e30.sig' } });
+      expect(configView().credential).toEqual({
+        kind: 'jwt',
+        value: 'eyJ.e30.sig',
+      });
     });
 
-    test('getEnvJwt strips an org prefix defensively', () => {
-      process.env.SEMANTIUS_JWT = 'my-org:eyJ.e30.sig';
-      expect(getEnvJwt()).toBe('eyJ.e30.sig');
+    test('the JWT has its org prefix stripped', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'my-org:eyJ.e30.sig' } });
+      expect(configView().credential).toEqual({
+        kind: 'jwt',
+        value: 'eyJ.e30.sig',
+      });
     });
 
     test('getMissingRequiredEnvVars: nothing set → the host is missing', () => {
       expect(getMissingRequiredEnvVars()).toEqual(['SEMANTIUS_ORG']);
     });
 
-    test('getMissingRequiredEnvVars: ORG alone suffices (credentials are checked later)', () => {
-      process.env.SEMANTIUS_ORG = 'test-org';
+    test('getMissingRequiredEnvVars: ORG alone suffices (credentials are checked later)', async () => {
+      await configForTests({ env: { SEMANTIUS_ORG: 'test-org' } });
       expect(getMissingRequiredEnvVars()).toEqual([]);
     });
 
-    test('getMissingRequiredEnvVars: HOST alone suffices', () => {
-      process.env.SEMANTIUS_HOST = 'https://x.example.com';
+    test('getMissingRequiredEnvVars: HOST alone suffices', async () => {
+      await configForTests({ env: { SEMANTIUS_HOST: 'https://x.example.com' } });
       expect(getMissingRequiredEnvVars()).toEqual([]);
     });
 
-    test('getMissingRequiredEnvVars: JWT alone still requires a host', () => {
-      process.env.SEMANTIUS_JWT = 'eyJ.e30.sig';
+    test('getMissingRequiredEnvVars: JWT alone still requires a host', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'eyJ.e30.sig' } });
       expect(getMissingRequiredEnvVars()).toEqual(['SEMANTIUS_ORG']);
     });
 
-    test('loadConfig resolves the default config in JWT-only mode', async () => {
-      const originalCwd = process.cwd();
-      process.chdir(tempDir);
-      try {
-        const savedConfigPath = process.env.SEMANTIUS_CONFIG_PATH;
-        delete process.env.SEMANTIUS_CONFIG_PATH;
+    test('the default config resolves in JWT-only mode', async () => {
+      await configForTests({
+        cwd: tempDir,
+        env: { SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig' },
+      });
 
-        process.env.SEMANTIUS_JWT = 'jwt-org:eyJ.e30.sig';
-        normalizeCredentialEnv();
-        // loadConfig's own internal loadDotEnv() call only re-loads .env
-        // files and re-hoists (both no-ops here); it never resolves the
-        // host, so ${SEMANTIUS_ORG} in the cube URL template needs
-        // propagateOrg() to have already set it from the credential-resolved
-        // host — same as main() does before ever dispatching to a command
-        // that calls loadConfig().
-        propagateOrg();
-
-        const config = await loadConfig();
-        const cube = config.mcpServers.cube as any;
-        expect(cube.url).toBe('https://jwt-org.semantius.io/mcp');
-        // API key was backfilled to '' so strict substitution succeeds
-        expect(cube.headers['x-api-key']).toBe('');
-
-        if (savedConfigPath !== undefined) {
-          process.env.SEMANTIUS_CONFIG_PATH = savedConfigPath;
-        }
-      } finally {
-        process.chdir(originalCwd);
-      }
+      const config = await serversForTests();
+      const cube = config.mcpServers.cube as any;
+      expect(cube.url).toBe('https://jwt-org.semantius.io/mcp');
+      // API key was backfilled to '' so strict substitution succeeds
+      expect(cube.headers['x-api-key']).toBe('');
     });
   });
 
   describe('credential binding, --token argument, session-only hosts', () => {
-    const VARS = ['SEMANTIUS_API_KEY', 'SEMANTIUS_ORG', 'SEMANTIUS_JWT', 'SEMANTIUS_HOST'];
-    let saved: Record<string, string | undefined>;
     let hostsDir: string;
 
     beforeEach(async () => {
-      setEnvPrefix('SEMANTIUS');
-      saved = {};
-      for (const v of VARS) {
-        saved[v] = process.env[v];
-        delete process.env[v];
-      }
       hostsDir = await mkdtemp(join(tmpdir(), 'semantius-cfg-hosts-'));
       setHostsIndexDirForTests(hostsDir);
+      await configForTests();
     });
 
     afterEach(async () => {
-      setEnvPrefix('SEMANTIUS');
-      setHostFlag(undefined);
-      setTokenArg(undefined);
       setHostsIndexDirForTests(undefined);
-      for (const v of VARS) {
-        if (saved[v] !== undefined) process.env[v] = saved[v];
-        else delete process.env[v];
-      }
       await rm(hostsDir, { recursive: true, force: true });
     });
 
-    describe('getJwtOrgInfo / getApiKeyOrgInfo', () => {
-      test('undefined when nothing is bound', () => {
-        expect(getJwtOrgInfo()).toBeUndefined();
-        expect(getApiKeyOrgInfo()).toBeUndefined();
+    describe('what a credential binds', () => {
+      test('nothing when nothing is bound', () => {
+        expect(getHost()).toBeNull();
       });
 
-      test('an org-prefixed API key binds, naming the var', () => {
-        process.env.SEMANTIUS_API_KEY = 'acme:sk-secret';
-        normalizeCredentialEnv();
-        expect(getApiKeyOrgInfo()).toEqual({
-          org: 'acme',
-          varName: 'SEMANTIUS_API_KEY',
-        });
-        expect(getJwtOrgInfo()).toBeUndefined();
-      });
-
-      test('an org-prefixed JWT binds, naming the var', () => {
-        process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-        normalizeCredentialEnv();
-        expect(getJwtOrgInfo()).toEqual({
-          org: 'acme',
-          varName: 'SEMANTIUS_JWT',
+      test('an org-prefixed API key binds its org', async () => {
+        await configForTests({ env: { SEMANTIUS_API_KEY: 'acme:sk-secret' } });
+        expect(getHost()).toBe('acme.semantius.cloud');
+        expect(configView().credential).toEqual({
+          kind: 'apikey',
+          value: 'sk-secret',
         });
       });
 
-      test('both bind independently, from their own vars', () => {
-        process.env.SEMANTIUS_API_KEY = 'key-org:sk-secret';
-        process.env.SEMANTIUS_JWT = 'jwt-org:eyJ.e30.sig';
-        normalizeCredentialEnv();
-        expect(getJwtOrgInfo()).toEqual({
-          org: 'jwt-org',
-          varName: 'SEMANTIUS_JWT',
-        });
-        expect(getApiKeyOrgInfo()).toEqual({
-          org: 'key-org',
-          varName: 'SEMANTIUS_API_KEY',
-        });
+      test('an org-prefixed JWT binds its org', async () => {
+        await configForTests({ env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' } });
+        expect(getHost()).toBe('acme.semantius.cloud');
       });
 
-      test('a bare (unprefixed) credential does not bind', () => {
-        process.env.SEMANTIUS_API_KEY = 'sk-secret';
-        process.env.SEMANTIUS_JWT = 'eyJ.e30.sig';
-        normalizeCredentialEnv();
-        expect(getJwtOrgInfo()).toBeUndefined();
-        expect(getApiKeyOrgInfo()).toBeUndefined();
+      test('with both bound, the JWT names the host', async () => {
+        await configForTests({
+          env: {
+            SEMANTIUS_API_KEY: 'key-org:sk-secret',
+            SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig',
+          },
+        });
+        expect(getHost()).toBe('jwt-org.semantius.cloud');
+      });
+
+      test('a bare (unprefixed) credential does not bind', async () => {
+        await configForTests({
+          env: { SEMANTIUS_API_KEY: 'sk-secret', SEMANTIUS_JWT: 'eyJ.e30.sig' },
+        });
+        expect(getHost()).toBeNull();
       });
     });
 
-    describe('setTokenArg / getEnvJwt', () => {
-      test('getEnvJwt returns the token-arg jwt, ignoring SEMANTIUS_JWT', () => {
-        process.env.SEMANTIUS_JWT = 'env-org:env.jwt.sig';
-        setTokenArg({ org: 'token-org', jwt: 'token.jwt.sig' });
-        expect(getEnvJwt()).toBe('token.jwt.sig');
-        expect(getTokenArg()).toEqual({ org: 'token-org', jwt: 'token.jwt.sig' });
+    describe('--token', () => {
+      test('the token is the credential, not SEMANTIUS_JWT', async () => {
+        await configForTests({
+          env: { SEMANTIUS_JWT: 'env-org:env.jwt.sig' },
+          token: 'token-org:token.jwt.sig',
+        });
+        expect(configView().credential).toEqual({
+          kind: 'jwt',
+          value: 'token.jwt.sig',
+        });
+        expect(getHost()).toBe('token-org.semantius.cloud');
       });
 
-      test('getEnvJwt falls back to SEMANTIUS_JWT when no token-arg is set', () => {
-        process.env.SEMANTIUS_JWT = 'env-org:env.jwt.sig';
-        expect(getEnvJwt()).toBe('env.jwt.sig');
+      test('SEMANTIUS_JWT is the credential when no token is given', async () => {
+        await configForTests({ env: { SEMANTIUS_JWT: 'env-org:env.jwt.sig' } });
+        expect(configView().credential).toEqual({
+          kind: 'jwt',
+          value: 'env.jwt.sig',
+        });
       });
     });
 
-    describe('ignoreEnvCredentials', () => {
-      test('clears the recorded org info along with the env vars', () => {
-        process.env.SEMANTIUS_API_KEY = 'acme:sk-secret';
-        normalizeCredentialEnv();
-        expect(getApiKeyOrgInfo()).not.toBeUndefined();
-
-        ignoreEnvCredentials();
-
-        expect(getApiKeyOrgInfo()).toBeUndefined();
-        expect(process.env.SEMANTIUS_API_KEY).toBe('');
-        expect(process.env.SEMANTIUS_JWT).toBe('');
-        expect(process.env.SEMANTIUS_ORG).toBe('');
+    describe('session-only hosts ignore the environment credentials', () => {
+      test('--host leaves the API key, JWT and org of the environment unused', async () => {
+        await configForTests({
+          env: { SEMANTIUS_API_KEY: 'acme:sk-secret' },
+          host: 'x.example.com',
+        });
+        expect(configView().credential).toBeNull();
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
+        expect(configView().vars.SEMANTIUS_JWT).toBe('');
+        expect(configView().vars.SEMANTIUS_ORG).toBe('');
       });
 
-      test('never clears a --token argument', () => {
-        setTokenArg({ org: 'token-org', jwt: 'token.jwt.sig' });
-        ignoreEnvCredentials();
-        expect(getTokenArg()).toEqual({ org: 'token-org', jwt: 'token.jwt.sig' });
+      test('a --token is still the credential over the current host', async () => {
+        setCurrentHost('acme.semantius.cloud');
+        await configForTests({ token: 'token-org:token.jwt.sig' });
+        expect(configView().credential).toEqual({
+          kind: 'jwt',
+          value: 'token.jwt.sig',
+        });
       });
     });
 
     describe('isSessionOnlyHost', () => {
-      test('true with --host', () => {
-        setHostFlag('acme.semantius.cloud');
+      test('true with --host', async () => {
+        await configForTests({ host: 'acme.semantius.cloud' });
         expect(isSessionOnlyHost()).toBe(true);
       });
 
-      test('true for the current host', () => {
+      test('true for the current host', async () => {
         setCurrentHost('acme.semantius.cloud');
+        await configForTests();
         expect(isSessionOnlyHost()).toBe(true);
       });
 
-      test('false when a --token argument is set (no --host)', () => {
-        setTokenArg({ org: 'acme', jwt: 'eyJ.e30.sig' });
+      test('false when a --token argument is set (no --host)', async () => {
+        await configForTests({ token: 'acme:eyJ.e30.sig' });
         expect(isSessionOnlyHost()).toBe(false);
       });
 
-      test('false for a plain SEMANTIUS_ORG host', () => {
-        process.env.SEMANTIUS_ORG = 'acme';
+      test('false for a plain SEMANTIUS_ORG host', async () => {
+        await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
         expect(isSessionOnlyHost()).toBe(false);
       });
 

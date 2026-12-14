@@ -14,13 +14,12 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { version as VERSION } from '../../../package.json' with {
   type: 'json',
 };
-import { getAccessToken, getCredentialSource } from '../../auth/token.js';
+import { getAccessToken } from '../../auth/token.js';
 import type { McpConnection, ToolInfo } from '../../client.js';
 import {
   type ServerConfig,
   filterTools,
-  getPrefixedEnv,
-  getTimeoutMs,
+  getConfig,
   isToolAllowed,
 } from '../../config.js';
 import type { HostFacts } from '../../host.js';
@@ -110,8 +109,8 @@ export async function createCrudConnection(
   config: ServerConfig,
   host: HostFacts,
 ): Promise<McpConnection> {
-  const apiKey =
-    getCredentialSource() === 'apikey' ? getPrefixedEnv('API_KEY') : undefined;
+  const { credential } = getConfig();
+  const apiKey = credential?.kind === 'apikey' ? credential.value : undefined;
   const token = await getAccessToken(host);
   recordUrl(host.postgrestUrl);
   recordJwt(token);
@@ -137,7 +136,7 @@ export async function createCrudConnection(
       recordFetchFailures(failures, () =>
         // The SDK's default request timeout (60 s) is too short for bulk calls.
         client.callTool({ name: toolName, arguments: args }, undefined, {
-          timeout: getTimeoutMs(),
+          timeout: getConfig().timeoutMs,
         }),
       ),
     );

@@ -13,7 +13,6 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Ajv from 'ajv';
-import { setEnvPrefix, setHostFlag } from '../src/config';
 import { resolveHost } from '../src/host';
 import { setHostsIndexDirForTests } from '../src/hosts-index';
 import { createBuiltinConnection } from '../src/local-tools/connection';
@@ -44,16 +43,7 @@ import {
   type Row,
   installFakes,
 } from './helpers/fake-postgrest';
-
-const VARS = [
-  'SEMANTIUS_HOST',
-  'SEMANTIUS_ORG',
-  'SEMANTIUS_JWT',
-  'SEMANTIUS_API_KEY',
-  'SEMANTIUS_TIMEOUT',
-  'SEMANTIUS_DEBUG',
-  'SEMANTIUS_CRUD_MCP',
-];
+import { configForTests } from './helpers/config';
 
 function makeJwt(): string {
   const b64 = (o: unknown) =>
@@ -67,26 +57,18 @@ interface ToolResult {
   isError?: boolean;
 }
 
-let saved: Record<string, string | undefined>;
 let dir: string;
 let hostsDir: string;
 let fakes: FakePostgrest[];
 let restoreFetch: () => void;
 
 beforeEach(async () => {
-  saved = {};
-  for (const v of VARS) {
-    saved[v] = process.env[v];
-    delete process.env[v];
-  }
-  setEnvPrefix('SEMANTIUS');
-  setHostFlag(undefined);
   // Per AGENTS.md: a real current host in hosts.json would win over
   // SEMANTIUS_HOST and send the tools elsewhere.
   hostsDir = await mkdtemp(join(tmpdir(), 'semantius-transfer-hosts-'));
   setHostsIndexDirForTests(hostsDir);
   dir = await mkdtemp(join(tmpdir(), 'semantius-transfer-'));
-  process.env.SEMANTIUS_JWT = makeJwt();
+  await configForTests({ env: { SEMANTIUS_JWT: makeJwt() } });
   fakes = [];
   restoreFetch = installFakes(fakes);
 });
@@ -94,10 +76,6 @@ beforeEach(async () => {
 afterEach(async () => {
   restoreFetch();
   setHostsIndexDirForTests(undefined);
-  for (const v of VARS) {
-    if (saved[v] !== undefined) process.env[v] = saved[v];
-    else delete process.env[v];
-  }
   await rm(dir, { recursive: true, force: true });
   await rm(hostsDir, { recursive: true, force: true });
 });
@@ -124,7 +102,7 @@ async function call(
 }
 
 async function callRaw(host: FakePostgrest, tool: string, args: Row) {
-  process.env.SEMANTIUS_HOST = host.host;
+  await configForTests({ env: { SEMANTIUS_HOST: host.host } });
   const conn = await createBuiltinConnection('utils', { builtin: true });
   try {
     return await conn.callTool(tool, args);
@@ -1683,28 +1661,27 @@ describe('import: retries and failures', () => {
   test('a 401 refreshes the token once, and the request goes through', async () => {
     const source = fake('source.example.test');
     seedCrm(source);
-    delete process.env.SEMANTIUS_JWT;
-    process.env.SEMANTIUS_API_KEY = 'key-secret';
-    process.env.SEMANTIUS_DISABLE_JWT_CACHE = '1';
-    try {
-      let expired = false;
-      source.intercept = (r) => {
-        if (r.method === 'GET' && r.target === 'accounts' && !expired) {
-          expired = true;
-          source.rejected.add(source.issued[0]);
-        }
-        return undefined;
-      };
-      const result = await call(source, 'export_entities', {
-        names: 'accounts',
-        path: join(dir, 'a.json'),
-      });
-      expect(result.entities[0].records).toBe(5);
-      expect(source.issued).toHaveLength(2);
-    } finally {
-      delete process.env.SEMANTIUS_API_KEY;
-      delete process.env.SEMANTIUS_DISABLE_JWT_CACHE;
-    }
+    await configForTests({
+      env: {
+        SEMANTIUS_JWT: undefined,
+        SEMANTIUS_API_KEY: 'key-secret',
+        SEMANTIUS_DISABLE_JWT_CACHE: '1',
+      },
+    });
+    let expired = false;
+    source.intercept = (r) => {
+      if (r.method === 'GET' && r.target === 'accounts' && !expired) {
+        expired = true;
+        source.rejected.add(source.issued[0]);
+      }
+      return undefined;
+    };
+    const result = await call(source, 'export_entities', {
+      names: 'accounts',
+      path: join(dir, 'a.json'),
+    });
+    expect(result.entities[0].records).toBe(5);
+    expect(source.issued).toHaveLength(2);
   });
 
   test('an insert is retried on 503 (it never ran), not on 502', async () => {
@@ -1766,7 +1743,7 @@ describe('import: retries and failures', () => {
   test('cancelling an export removes its temp file', async () => {
     const source = fake('source.example.test');
     seedCrm(source, { accounts: 2500 });
-    process.env.SEMANTIUS_HOST = source.host;
+    await configForTests({ env: { SEMANTIUS_HOST: source.host } });
     const controller = new AbortController();
     const pg = new PostgrestClient(
       await resolveHost(),
@@ -3336,7 +3313,7 @@ describe('call timeout', () => {
   test('a run longer than SEMANTIUS_TIMEOUT completes while it makes progress', async () => {
     const source = fake('source.example.test');
     seedCrm(source, { accounts: 2500 });
-    process.env.SEMANTIUS_TIMEOUT = '1';
+    await configForTests({ env: { SEMANTIUS_TIMEOUT: '1' } });
     // Well over a second in total, every answer within it.
     source.latency = 150;
     const started = Date.now();
@@ -3351,7 +3328,7 @@ describe('call timeout', () => {
   test('a host that stops answering still times out', async () => {
     const source = fake('source.example.test');
     seedCrm(source);
-    process.env.SEMANTIUS_TIMEOUT = '1';
+    await configForTests({ env: { SEMANTIUS_TIMEOUT: '1' } });
     source.latency = 1500;
     await expect(
       callRaw(source, 'export_entities', {

@@ -9,24 +9,21 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { version as VERSION } from '../package.json' with { type: 'json' };
 import { authLayerExitCode } from './auth/token.js';
 import {
+  DEFAULT_CONNECT_TIMEOUT_MS,
   type HttpServerConfig,
+  type McpServersConfig,
   type PostgrestServerConfig,
   type ServerConfig,
   type StdioServerConfig,
   debug,
   filterTools,
-  getConcurrencyLimit,
-  getConnectTimeoutMs,
-  getEnvJwt,
-  getLastLoadedConfig,
-  getMaxRetries,
-  getRetryDelayMs,
-  getTimeoutMs,
+  getConfig,
+  getStaticJwt,
   isBuiltinServer,
-  isDaemonEnabled,
   isHttpServer,
   isPostgrestServer,
   isToolAllowed,
+  loadServers,
 } from './config.js';
 import {
   type DaemonConnection,
@@ -39,14 +36,13 @@ import { getHostMode, resolveHost } from './host.js';
 import {
   type CachedToken,
   deleteCachedToken,
-  isJwtCacheDisabled,
   readCachedToken,
   writeCachedToken,
 } from './jwt-cache.js';
 import { logRetryEvent, recordJwt, recordUrl, timeMcp } from './logger.js';
 
 // Re-export config utilities for convenience
-export { debug, getTimeoutMs, getConcurrencyLimit };
+export { debug };
 
 export interface ConnectedClient {
   client: Client;
@@ -93,9 +89,11 @@ interface RetryConfig {
  * Get retry config respecting SEMANTIUS_TIMEOUT budget
  */
 function getRetryConfig(): RetryConfig {
-  const totalBudgetMs = getTimeoutMs();
-  const maxRetries = getMaxRetries();
-  const baseDelayMs = getRetryDelayMs();
+  const {
+    timeoutMs: totalBudgetMs,
+    maxRetries,
+    retryDelayMs: baseDelayMs,
+  } = getConfig();
 
   // Reserve at least 5s for the final attempt
   const retryBudgetMs = Math.max(0, totalBudgetMs - 5000);
@@ -338,7 +336,9 @@ export async function connectToServer(
       await connectWithCeiling(
         client,
         transport,
-        isHttpServer(config) ? getConnectTimeoutMs() : 0,
+        isHttpServer(config)
+          ? (getConfig().connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+          : 0,
       );
     } catch (error) {
       const err = error as Error;
@@ -393,13 +393,9 @@ function createHttpTransport(
  * Uses stderr: 'pipe' to capture server output for debugging
  */
 function createStdioTransport(config: StdioServerConfig): StdioClientTransport {
-  // Merge process.env with config.env, filtering out undefined values
-  const mergedEnv: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined) {
-      mergedEnv[key] = value;
-    }
-  }
+  // The invocation's environment (the shell's and every .env's), then the
+  // server's own entries.
+  const mergedEnv: Record<string, string> = { ...getConfig().vars };
   if (config.env) {
     Object.assign(mergedEnv, config.env);
   }
@@ -453,7 +449,7 @@ export async function callTool(
         arguments: args,
       },
       undefined,
-      { timeout: getTimeoutMs() },
+      { timeout: getConfig().timeoutMs },
     );
     return result;
   }, `call tool ${toolName}`);
@@ -524,11 +520,15 @@ function parseTokenResult(result: unknown): CachedToken | null {
  * (so we know where to call get_cli_token). Prefers a server named "crud"
  * — the canonical token issuer — but falls back to any matching server.
  */
-function findJwtIssuer(
+async function findJwtIssuer(
   apiKey: string,
-): { name: string; config: HttpServerConfig } | null {
-  const loaded = getLastLoadedConfig();
-  if (!loaded) return null;
+): Promise<{ name: string; config: HttpServerConfig } | null> {
+  let loaded: McpServersConfig;
+  try {
+    loaded = await loadServers();
+  } catch {
+    return null;
+  }
 
   const candidates: Array<{ name: string; config: HttpServerConfig }> = [];
   for (const [name, cfg] of Object.entries(loaded.mcpServers)) {
@@ -558,7 +558,7 @@ async function resolveJwt(
     const cached = await readCachedToken(apiKey);
     if (cached) return cached;
 
-    const issuer = findJwtIssuer(apiKey) ?? fallbackIssuer;
+    const issuer = (await findJwtIssuer(apiKey)) ?? fallbackIssuer;
     debug(
       `JWT cache miss; fetching via ${issuer.name}/${TOKEN_TOOL} (${issuer.config.url})`,
     );
@@ -586,16 +586,24 @@ async function resolveJwt(
   return promise;
 }
 
+/** The config without its x-api-key header (any casing). */
+function withoutApiKey(config: HttpServerConfig): HttpServerConfig {
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries(config.headers ?? {})) {
+    if (k.toLowerCase() !== API_KEY_HEADER) headers[k] = v;
+  }
+  return { ...config, headers };
+}
+
 /**
  * Replace the x-api-key header (any casing) with `Authorization: Bearer <jwt>`.
  */
 function withBearer(config: HttpServerConfig, jwt: string): HttpServerConfig {
-  const newHeaders: Record<string, string> = {};
-  for (const [k, v] of Object.entries(config.headers ?? {})) {
-    if (k.toLowerCase() !== API_KEY_HEADER) newHeaders[k] = v;
-  }
-  newHeaders.Authorization = `Bearer ${jwt}`;
-  return { ...config, headers: newHeaders };
+  const bare = withoutApiKey(config);
+  return {
+    ...bare,
+    headers: { ...bare.headers, Authorization: `Bearer ${jwt}` },
+  };
 }
 
 /**
@@ -604,7 +612,7 @@ function withBearer(config: HttpServerConfig, jwt: string): HttpServerConfig {
  * on any failure so a broken cache layer never blocks the actual command.
  *
  * A static ${PREFIX}_JWT takes precedence over everything (including
- * isJwtCacheDisabled — it involves no cache): the token is sent as-is, with
+ * a disabled JWT cache — it involves no cache): the token is sent as-is, with
  * no get_cli_token call and no cache read or write. Exported for tests.
  */
 export async function transformConfigWithJwt(
@@ -615,18 +623,22 @@ export async function transformConfigWithJwt(
 
   // Gate on header-KEY presence, not value truthiness: in JWT-only mode the
   // substituted x-api-key value is '' but the server is still Semantius-auth.
-  const envJwt = getEnvJwt();
+  const envJwt = getStaticJwt();
   const hasApiKeyHeader = Object.keys(config.headers ?? {}).some(
     (k) => k.toLowerCase() === API_KEY_HEADER,
   );
   if (envJwt && hasApiKeyHeader) return withBearer(config, envJwt);
 
   const apiKey = config.headers?.[API_KEY_HEADER];
+  // --login, --auth oauth and --auth jwt rule the API key out, here as on
+  // the local layer: the invocation's credential decides (getAccessToken).
+  const { authFlag } = getConfig();
+  const keyRuledOut = authFlag === 'oauth' || authFlag === 'jwt';
 
   // Same gate for a browser session: the header key marks a Semantius server,
   // and with --host (or no API key at all) its value is ''. The bearer then
   // comes from the stored session — the only credential that applies.
-  if (hasApiKeyHeader && !apiKey) {
+  if (hasApiKeyHeader && (!apiKey || keyRuledOut)) {
     try {
       const [{ getAccessToken }, { resolveHost }] = await Promise.all([
         import('./auth/token.js'),
@@ -635,13 +647,13 @@ export async function transformConfigWithJwt(
       return withBearer(config, await getAccessToken(await resolveHost()));
     } catch (error) {
       // No session either: let the server answer 401 with its own message,
-      // exactly as before.
+      // exactly as before — without a key the flags ruled out.
       debug(`No bearer for ${serverName}: ${(error as Error).message}`);
-      return config;
+      return apiKey ? withoutApiKey(config) : config;
     }
   }
 
-  if (isJwtCacheDisabled()) return config;
+  if (!getConfig().jwtCache) return config;
   if (!apiKey) return config;
 
   const token = await resolveJwt(apiKey, { name: serverName, config });
@@ -791,7 +803,7 @@ async function withRetries<T>(args: {
     if (!k) throw err;
     // A static ${PREFIX}_JWT cannot be re-fetched — retrying the same token
     // against a JWT rejection is pointless, so fail immediately.
-    if (k === 'jwt' && getEnvJwt()) throw err;
+    if (k === 'jwt' && getStaticJwt()) throw err;
     kind = k;
     lastError = err instanceof Error ? err : new Error(String(err));
   }
@@ -851,7 +863,7 @@ async function withRetries<T>(args: {
       // (possibly changed) kind into the next attempt. A shift to 'jwt' under
       // a static ${PREFIX}_JWT is equally unrecoverable — stop there too.
       const nextKind = classifyRetry(err);
-      if (!nextKind || (nextKind === 'jwt' && getEnvJwt())) throw lastError;
+      if (!nextKind || (nextKind === 'jwt' && getStaticJwt())) throw lastError;
       kind = nextKind;
     }
   }
@@ -970,7 +982,7 @@ export async function getConnection(
   }
 
   // Try daemon connection if enabled
-  if (isDaemonEnabled()) {
+  if (getConfig().daemon) {
     try {
       const daemonConn = await getDaemonConnection(serverName, resolvedConfig);
       if (daemonConn) {
@@ -1030,7 +1042,7 @@ export async function getConnection(
   const { client, close } = await connectToServer(serverName, resolvedConfig);
 
   // Only now, for the next invocation (see getDaemonConnection for why).
-  if (isDaemonEnabled()) {
+  if (getConfig().daemon) {
     try {
       ensureDaemon(serverName, resolvedConfig);
     } catch (err) {

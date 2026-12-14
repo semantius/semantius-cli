@@ -15,18 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getCredentialSource } from '../src/auth/token';
 import {
-  getApiKeyOrgInfo,
   getDefaultConfig,
-  getJwtOrgInfo,
   getMissingRequiredEnvVars,
   isSessionOnlyHost,
-  loadConfig,
-  loadDotEnv,
-  normalizeCredentialEnv,
-  setCrudMcpFlag,
-  setEnvPrefix,
-  setHostFlag,
-  setTokenArg,
 } from '../src/config';
 import {
   HOST_CACHE_TTL_MS,
@@ -38,21 +29,16 @@ import {
   hostAliasNote,
   hostBaseUrl,
   normalizeHost,
-  propagateOrg,
   resolveHost,
   setHostCacheDirForTests,
 } from '../src/host';
 import { setCurrentHost, setHostsIndexDirForTests } from '../src/hosts-index';
 import { formatServerDetails } from '../src/output';
-
-const VARS = [
-  'SEMANTIUS_HOST',
-  'SEMANTIUS_ORG',
-  'SEMANTIUS_API_KEY',
-  'SEMANTIUS_JWT',
-  'SEMANTIUS_CRUD_MCP',
-  'SEMANTIUS_CONFIG_PATH',
-];
+import {
+  configForTests,
+  configView,
+  serversForTests,
+} from './helpers/config';
 
 const RECORD = {
   id: '0123456789abcdef0123456789abcdef',
@@ -71,7 +57,6 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('host resolution', () => {
-  let saved: Record<string, string | undefined>;
   let originalFetch: typeof fetch;
   let cacheDir: string;
   let hostsIndexDir: string;
@@ -89,14 +74,6 @@ describe('host resolution', () => {
   }
 
   beforeEach(async () => {
-    saved = {};
-    for (const v of VARS) {
-      saved[v] = process.env[v];
-      delete process.env[v];
-    }
-    setEnvPrefix('SEMANTIUS');
-    setHostFlag(undefined);
-    setCrudMcpFlag(false);
     cacheDir = await mkdtemp(join(tmpdir(), 'semantius-host-test-'));
     setHostCacheDirForTests(cacheDir);
     // Redirected for every test in this describe block, not just the "current
@@ -106,19 +83,14 @@ describe('host resolution', () => {
     // here that expects it to fall through to the environment / .env layers.
     hostsIndexDir = await mkdtemp(join(tmpdir(), 'semantius-host-index-test-'));
     setHostsIndexDirForTests(hostsIndexDir);
+    await configForTests();
     originalFetch = globalThis.fetch;
   });
 
   afterEach(async () => {
     globalThis.fetch = originalFetch;
-    setHostFlag(undefined);
-    setCrudMcpFlag(false);
     setHostCacheDirForTests(undefined);
     setHostsIndexDirForTests(undefined);
-    for (const v of VARS) {
-      if (saved[v] !== undefined) process.env[v] = saved[v];
-      else delete process.env[v];
-    }
     await rm(cacheDir, { recursive: true, force: true });
     await rm(hostsIndexDir, { recursive: true, force: true });
   });
@@ -197,16 +169,20 @@ describe('host resolution', () => {
   });
 
   describe('precedence', () => {
-    test('--host beats SEMANTIUS_HOST beats the org default', () => {
-      process.env.SEMANTIUS_ORG = 'org-default';
-      process.env.SEMANTIUS_HOST = 'env.example.com';
-      setHostFlag('flag.example.com');
+    test('--host beats SEMANTIUS_HOST beats the org default', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_ORG: 'org-default',
+          SEMANTIUS_HOST: 'env.example.com',
+        },
+        host: 'flag.example.com',
+      });
       expect(getHost()).toBe('flag.example.com');
 
-      setHostFlag(undefined);
+      await configForTests({ host: undefined });
       expect(getHost()).toBe('env.example.com');
 
-      delete process.env.SEMANTIUS_HOST;
+      await configForTests({ env: { SEMANTIUS_HOST: undefined } });
       expect(getHost()).toBe('org-default.semantius.cloud');
     });
 
@@ -217,37 +193,37 @@ describe('host resolution', () => {
 
     describe('.env layer', () => {
       let projectDir: string;
-      let originalCwd: string;
 
       beforeEach(async () => {
-        originalCwd = process.cwd();
         projectDir = await mkdtemp(join(tmpdir(), 'semantius-host-env-'));
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_HOST=dotenv.example.com\nSEMANTIUS_ORG=dotenv-org\n',
         );
-        process.chdir(projectDir);
       });
 
       afterEach(async () => {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       });
 
       test('a project .env HOST beats the org default', async () => {
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(getHost()).toBe('dotenv.example.com');
       });
 
       test('shell SEMANTIUS_HOST beats the project .env', async () => {
-        process.env.SEMANTIUS_HOST = 'shell.example.com';
-        await loadDotEnv();
+        await configForTests({
+          env: { SEMANTIUS_HOST: 'shell.example.com' },
+          cwd: projectDir,
+        });
         expect(getHost()).toBe('shell.example.com');
       });
 
       test('--host beats the project .env', async () => {
-        setHostFlag('https://flag.example.com');
-        await loadDotEnv();
+        await configForTests({
+          host: 'https://flag.example.com',
+          cwd: projectDir,
+        });
         expect(getHost()).toBe('flag.example.com');
       });
     });
@@ -260,120 +236,103 @@ describe('host resolution', () => {
     // — unlike a resolved *host* value, which distinguishes 'env' (shell)
     // from `dotenv:<path>` (a .env file). See host.ts's HostSource docstring.
 
-    test('an org-prefixed API key alone binds the host, source "org"', () => {
-      process.env.SEMANTIUS_API_KEY = 'acme:sk-secret';
-      normalizeCredentialEnv();
+    test('an org-prefixed API key alone binds the host, source "org"', async () => {
+      await configForTests({ env: { SEMANTIUS_API_KEY: 'acme:sk-secret' } });
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('org');
       // The value is stripped for actual use, same as before this feature.
-      expect(process.env.SEMANTIUS_API_KEY).toBe('sk-secret');
+      expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-secret');
     });
 
-    test('an org-prefixed JWT alone binds the host, source "org"', () => {
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
+    test('an org-prefixed JWT alone binds the host, source "org"', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' } });
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('org');
     });
 
-    test('a --token argument binds the host, source "token"', () => {
-      setTokenArg({ org: 'acme', jwt: 'eyJ.e30.sig' });
+    test('a --token argument binds the host, source "token"', async () => {
+      await configForTests({ token: 'acme:eyJ.e30.sig' });
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('token');
     });
 
-    test('a --token argument wins over an org-prefixed env credential', () => {
-      process.env.SEMANTIUS_JWT = 'env-org:eyJ.e30.sig';
-      normalizeCredentialEnv();
-      setTokenArg({ org: 'token-org', jwt: 'eyJ.e30.sig' });
+    test('a --token argument wins over an org-prefixed env credential', async () => {
+      await configForTests({
+        env: { SEMANTIUS_JWT: 'env-org:eyJ.e30.sig' },
+        token: 'token-org:eyJ.e30.sig',
+      });
       expect(getHost()).toBe('token-org.semantius.cloud');
       expect(getHostSource()).toBe('token');
     });
 
-    test('a JWT-prefixed org wins over an API-key-prefixed org for the binding', () => {
-      process.env.SEMANTIUS_API_KEY = 'from-key:sk-secret';
-      process.env.SEMANTIUS_JWT = 'from-jwt:eyJ.e30.sig';
-      normalizeCredentialEnv();
+    test('a JWT-prefixed org wins over an API-key-prefixed org for the binding', async () => {
+      await configForTests({
+        env: {
+          SEMANTIUS_API_KEY: 'from-key:sk-secret',
+          SEMANTIUS_JWT: 'from-jwt:eyJ.e30.sig',
+        },
+      });
       expect(getHost()).toBe('from-jwt.semantius.cloud');
     });
 
     test('an org-prefixed credential in a project .env still resolves the host, source "org"', async () => {
       const projectDir = await mkdtemp(join(tmpdir(), 'semantius-host-bind-'));
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_API_KEY=acme:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(getHost()).toBe('acme.semantius.cloud');
         expect(getHostSource()).toBe('org');
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
     test("a bare ${PREFIX}_HOST from a project .env has source dotenv:<path> (unlike a credential's org)", async () => {
       const projectDir = await mkdtemp(join(tmpdir(), 'semantius-host-bind-'));
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_HOST=dotenv.example.com\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(getHost()).toBe('dotenv.example.com');
         expect(getHostSource()).toMatch(/^dotenv:.*\.env$/);
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
     test('a bare shell SEMANTIUS_ORG is not clobbered by an org-prefixed credential at a later .env layer, and that credential is suppressed', async () => {
-      // Regression test: normalizeCredentialEnv's hoist used to overwrite
-      // ${PREFIX}_ORG with a credential's org unconditionally, wherever that
-      // credential's own var lived — so a legitimate shell-set ORG could be
-      // silently clobbered by an unrelated, lower-precedence .env file's
-      // stale credential. Hoisting no longer touches ${PREFIX}_ORG at all
-      // (see normalizeCredentialEnv's docstring); orgAt reads it directly.
-      //
-      // A private prefix, not SEMANTIUS: getEnvVarPosition keys off
-      // _envSources, which — unlike process.env — is never reset between
-      // tests in this file, and an earlier describe block's ".env layer"
-      // tests already load a project .env containing a bare SEMANTIUS_ORG.
-      // Reusing that name here would read as attributed to THAT old file,
-      // not to the shell, making this test's "shell" premise flaky. A prefix
-      // no earlier test ever touches has no such stale entry to collide with.
+      // Regression test: a credential's "org:" prefix used to overwrite
+      // ${PREFIX}_ORG unconditionally, wherever that credential's own var
+      // lived — so a legitimate shell-set ORG could be silently clobbered by
+      // an unrelated, lower-precedence .env file's stale credential. A
+      // binding never writes ${PREFIX}_ORG: resolveConfig sets it only from
+      // the host that won.
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-suppress-'),
       );
-      const originalCwd = process.cwd();
       try {
-        setEnvPrefix('HOSTSUPPRESS1');
         await writeFile(
           join(projectDir, '.env'),
-          'HOSTSUPPRESS1_API_KEY=later-org:sk-secret\n',
+          'SEMANTIUS_API_KEY=later-org:sk-secret\n',
         );
-        process.chdir(projectDir);
-        process.env.HOSTSUPPRESS1_ORG = 'shell-org'; // resolves first, at the shell layer
-        await loadDotEnv();
+        await configForTests({
+          env: { SEMANTIUS_ORG: 'shell-org' }, // resolves first, at the shell layer
+          cwd: projectDir,
+        });
 
         expect(getHost()).toBe('shell-org.semantius.cloud');
         expect(getHostSource()).toBe('org');
         // The .env's API key was never reached, and is actively suppressed —
         // not just skipped for the conflict check — so it can't be silently
         // sent to a host it was never configured for.
-        expect(getApiKeyOrgInfo()).toBeUndefined();
-        expect(process.env.HOSTSUPPRESS1_API_KEY).toBe('');
+        expect(configView().credential).toBeNull();
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
       } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTSUPPRESS1_ORG;
-        delete process.env.HOSTSUPPRESS1_API_KEY;
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
@@ -382,62 +341,55 @@ describe('host resolution', () => {
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-suppress-2-'),
       );
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_API_KEY=later-org:sk-secret\n',
         );
-        process.chdir(projectDir);
-        process.env.SEMANTIUS_JWT = 'shell-org:eyJ.e30.sig';
-        await loadDotEnv();
+        await configForTests({
+          env: { SEMANTIUS_JWT: 'shell-org:eyJ.e30.sig' },
+          cwd: projectDir,
+        });
 
         expect(getHost()).toBe('shell-org.semantius.cloud');
         expect(getHostSource()).toBe('org');
-        expect(getApiKeyOrgInfo()).toBeUndefined();
-        expect(process.env.SEMANTIUS_API_KEY).toBe('');
+        expect(configView().credential).toEqual({
+          kind: 'jwt',
+          value: 'eyJ.e30.sig',
+        });
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
     test('both a JWT and an API key at an unreached later layer are suppressed, not just whichever credentialAt would prefer', async () => {
-      // A private prefix, not SEMANTIUS — see the previous test's comment on
-      // why a bare shell ORG needs one to avoid a stale _envSources entry.
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-suppress-both-'),
       );
-      const originalCwd = process.cwd();
       try {
-        setEnvPrefix('HOSTSUPPRESS2');
         await writeFile(
           join(projectDir, '.env'),
-          'HOSTSUPPRESS2_JWT=later-jwt-org:eyJ.e30.sig\nHOSTSUPPRESS2_API_KEY=later-key-org:sk-secret\n',
+          'SEMANTIUS_JWT=later-jwt-org:eyJ.e30.sig\nSEMANTIUS_API_KEY=later-key-org:sk-secret\n',
         );
-        process.chdir(projectDir);
-        process.env.HOSTSUPPRESS2_ORG = 'shell-org'; // resolves first, at the shell layer
-        await loadDotEnv();
+        await configForTests({
+          env: { SEMANTIUS_ORG: 'shell-org' }, // resolves first, at the shell layer
+          cwd: projectDir,
+        });
 
         expect(getHost()).toBe('shell-org.semantius.cloud');
-        expect(getJwtOrgInfo()).toBeUndefined();
-        expect(getApiKeyOrgInfo()).toBeUndefined();
-        expect(process.env.HOSTSUPPRESS2_JWT).toBe('');
-        expect(process.env.HOSTSUPPRESS2_API_KEY).toBe('');
+        expect(configView().credential).toBeNull();
+        expect(configView().vars.SEMANTIUS_JWT).toBe('');
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('');
       } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTSUPPRESS2_ORG;
-        delete process.env.HOSTSUPPRESS2_JWT;
-        delete process.env.HOSTSUPPRESS2_API_KEY;
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
     test('a bare ORG agreeing with a same-layer credential (even in a different case) is not a conflict', async () => {
-      process.env.SEMANTIUS_ORG = 'ACME';
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
+      await configForTests({
+        env: { SEMANTIUS_ORG: 'ACME', SEMANTIUS_JWT: 'acme:eyJ.e30.sig' },
+      });
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('org');
     });
@@ -446,65 +398,55 @@ describe('host resolution', () => {
       // Regression test: Bun auto-loads the cwd's .env before the CLI's own
       // code runs, so loadEnvFile can only *guess* (by matching values) that
       // an already-set variable came from the file it's reading rather than
-      // the shell — a guess good enough for describeEnvVar's cosmetic error
-      // hints, and trusted the same way for layer attribution too (the
-      // common case: the cwd's .env, which is exactly what Bun's auto-load
-      // already read). The residual risk that guess carries — the shell
-      // coincidentally exporting the same value a project's own .env also
-      // happens to carry, next to a differently-bound credential — is what
-      // this test pins down: orgAt must not silently prefer either side,
-      // the same way checkSameLayerConflict already refuses to for
-      // ${PREFIX}_HOST.
-      //
-      // A private prefix, not SEMANTIUS — see the earlier suppression
-      // tests' comment on why a var this test needs read as "local" needs a
-      // name no earlier test has already attributed to some other file.
+      // the shell — a guess good enough for the "(from <file>)" of an error,
+      // and trusted the same way for layer attribution too (the common case:
+      // the cwd's .env, which is exactly what Bun's auto-load already read).
+      // The residual risk that guess carries — the shell coincidentally
+      // exporting the same value a project's own .env also happens to carry,
+      // next to a differently-bound credential — is what this test pins down:
+      // chooseHost must not silently prefer either side, the same way it
+      // refuses to for ${PREFIX}_HOST.
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-shell-match-'),
       );
-      const originalCwd = process.cwd();
       try {
-        setEnvPrefix('HOSTSHELLMATCH');
         await writeFile(
           join(projectDir, '.env'),
-          'HOSTSHELLMATCH_ORG=acme\nHOSTSHELLMATCH_JWT=other-org:eyJ.e30.sig\n',
+          'SEMANTIUS_ORG=acme\nSEMANTIUS_JWT=other-org:eyJ.e30.sig\n',
         );
-        process.chdir(projectDir);
-        // Simulates Bun's own auto-load already having set this exact value
-        // before the CLI's own loadDotEnv ever runs — indistinguishable, by
-        // value alone, from a genuine shell export of the same org.
-        process.env.HOSTSHELLMATCH_ORG = 'acme';
-        await loadDotEnv();
+        await configForTests({
+          // Simulates Bun's own auto-load already having set this exact value
+          // before the CLI reads any .env — indistinguishable, by
+          // value alone, from a genuine shell export of the same org.
+          env: { SEMANTIUS_ORG: 'acme' },
+          cwd: projectDir,
+        });
 
         expect(() => getHost()).toThrow(/^Error \[HOST_CONFLICT\]:/);
         expect(() => getHost()).toThrow(
-          /HOSTSHELLMATCH_JWT \(from .*\.env\) is bound to other-org\.semantius\.cloud, but HOSTSHELLMATCH_ORG \(from .*\.env\) names acme\.semantius\.cloud/,
+          /SEMANTIUS_JWT \(from .*\.env\) is bound to other-org\.semantius\.cloud, but SEMANTIUS_ORG \(from .*\.env\) names acme\.semantius\.cloud/,
         );
       } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTSHELLMATCH_ORG;
-        delete process.env.HOSTSHELLMATCH_JWT;
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
-    test('a bound credential is the host when nothing else names one', () => {
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
+    test('a bound credential is the host when nothing else names one', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' } });
       expect(getHost()).toBe('acme.semantius.cloud');
     });
 
-    test('--host wins over a credential bound at a lower-precedence layer, even naming a different org (never reached, so never a conflict)', () => {
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
-      setHostFlag('other.semantius.cloud');
+    test('--host wins over a credential bound at a lower-precedence layer, even naming a different org (never reached, so never a conflict)', async () => {
+      await configForTests({
+        env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' },
+        host: 'other.semantius.cloud',
+      });
       expect(getHost()).toBe('other.semantius.cloud');
       expect(getHostSource()).toBe('flag');
     });
 
-    test('a --token argument alone normalizes a mixed-case org to lowercase', () => {
-      setTokenArg({ org: 'Acme', jwt: 'eyJ.e30.sig' });
+    test('a --token argument alone normalizes a mixed-case org to lowercase', async () => {
+      await configForTests({ token: 'Acme:eyJ.e30.sig' });
       expect(getHost()).toBe('acme.semantius.cloud');
     });
 
@@ -512,20 +454,17 @@ describe('host resolution', () => {
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-conflict-'),
       );
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_HOST=other.example.com\nSEMANTIUS_API_KEY=acme:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(() => getHost()).toThrow(/^Error \[HOST_CONFLICT\]:/);
         expect(() => getHost()).toThrow(
           /SEMANTIUS_API_KEY \(from .*\.env\) is bound to acme\.semantius\.cloud, but SEMANTIUS_HOST \(from .*\.env\) names other\.example\.com/,
         );
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
@@ -534,7 +473,6 @@ describe('host resolution', () => {
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-conflict-alias-'),
       );
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
@@ -543,12 +481,10 @@ describe('host resolution', () => {
           // comparison (normalizeHost / orgToHost), so this must not conflict.
           'SEMANTIUS_HOST=ACME.semantius.app\nSEMANTIUS_API_KEY=acme:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(getHost()).toBe('acme.semantius.cloud');
         expect(getHostSource()).toMatch(/^dotenv:.*\.env$/);
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
@@ -557,14 +493,12 @@ describe('host resolution', () => {
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-conflict-apikey-'),
       );
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_HOST=acme.semantius.cloud\nSEMANTIUS_JWT=acme:eyJ.e30.sig\nSEMANTIUS_API_KEY=other-org:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         // credentialAt() alone (JWT-preferred) would see only the matching
         // JWT and miss the API key's conflicting org entirely.
         expect(() => getHost()).toThrow(/^Error \[HOST_CONFLICT\]:/);
@@ -572,54 +506,43 @@ describe('host resolution', () => {
           /SEMANTIUS_API_KEY \(from .*\.env\) is bound to other-org\.semantius\.cloud, but SEMANTIUS_HOST \(from .*\.env\) names acme\.semantius\.cloud/,
         );
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
-    test('getMissingRequiredEnvVars is empty for a binding alone (no ORG, no HOST)', () => {
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
+    test('getMissingRequiredEnvVars is empty for a binding alone (no ORG, no HOST)', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' } });
       expect(getMissingRequiredEnvVars()).toEqual([]);
     });
 
     test('getMissingRequiredEnvVars is empty (not throwing) when getHost() would throw a same-layer conflict', async () => {
-      // A fresh project .env, not plain process.env vars: getEnvVarPosition
-      // keys off _envSources, which (unlike process.env) is never reset
-      // between tests in this file — a var set directly here could still
-      // read as attributed to some earlier test's .env, which would make the
-      // "same layer" conflict this test wants to force flaky. A freshly
-      // loaded file always re-attributes the vars it actually finds.
+      // Both in one project .env: the same layer.
       const projectDir = await mkdtemp(
         join(tmpdir(), 'semantius-host-conflict-missing-'),
       );
-      const originalCwd = process.cwd();
       try {
         await writeFile(
           join(projectDir, '.env'),
           'SEMANTIUS_HOST=other.example.com\nSEMANTIUS_JWT=acme:eyJ.e30.sig\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
         expect(getMissingRequiredEnvVars()).toEqual([]);
         expect(() => getHost()).toThrow('HOST_CONFLICT');
       } finally {
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
-    test('propagateOrg writes the bound org', () => {
-      process.env.SEMANTIUS_JWT = 'acme:eyJ.e30.sig';
-      normalizeCredentialEnv();
-      propagateOrg();
-      expect(process.env.SEMANTIUS_ORG).toBe('acme');
+    test('propagateOrg writes the bound org', async () => {
+      await configForTests({ env: { SEMANTIUS_JWT: 'acme:eyJ.e30.sig' } });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('acme');
     });
   });
 
   describe('current host', () => {
-    test('the current host alone resolves it, source "current"', () => {
+    test('the current host alone resolves it, source "current"', async () => {
       setCurrentHost('acme.semantius.cloud');
+      await configForTests();
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('current');
     });
@@ -628,24 +551,25 @@ describe('host resolution', () => {
     // the old design the stored host was the LAST rung (env/.env always won);
     // now `semantius use` is meant to be the ultimate decision until changed,
     // so it must beat the shell environment instead of losing to it.
-    test('the current host beats SEMANTIUS_ORG and SEMANTIUS_HOST from the shell', () => {
+    test('the current host beats SEMANTIUS_ORG and SEMANTIUS_HOST from the shell', async () => {
       setCurrentHost('acme.semantius.cloud');
-      process.env.SEMANTIUS_ORG = 'other';
-      process.env.SEMANTIUS_HOST = 'other.example.com';
+      await configForTests({
+        env: { SEMANTIUS_ORG: 'other', SEMANTIUS_HOST: 'other.example.com' },
+      });
       expect(getHost()).toBe('acme.semantius.cloud');
       expect(getHostSource()).toBe('current');
     });
 
-    test('--host beats the current host', () => {
+    test('--host beats the current host', async () => {
       setCurrentHost('acme.semantius.cloud');
-      setHostFlag('other.example.com');
+      await configForTests({ host: 'other.example.com' });
       expect(getHost()).toBe('other.example.com');
       expect(getHostSource()).toBe('flag');
     });
 
-    test('a --token argument beats the current host', () => {
+    test('a --token argument beats the current host', async () => {
       setCurrentHost('acme.semantius.cloud');
-      setTokenArg({ org: 'other', jwt: 'eyJ.e30.sig' });
+      await configForTests({ token: 'other:eyJ.e30.sig' });
       expect(getHost()).toBe('other.semantius.cloud');
       expect(getHostSource()).toBe('token');
     });
@@ -655,15 +579,16 @@ describe('host resolution', () => {
       expect(getHostSource()).toBeNull();
     });
 
-    test('getMissingRequiredEnvVars is empty when only the current host supplies it', () => {
+    test('getMissingRequiredEnvVars is empty when only the current host supplies it', async () => {
       setCurrentHost('acme.semantius.cloud');
+      await configForTests();
       expect(getMissingRequiredEnvVars()).toEqual([]);
     });
   });
 
   describe('cloud hosts', () => {
     test('resolves the control-plane record into host facts', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       const calls = stubFetch(() => json(RECORD));
 
       const facts = await resolveHost();
@@ -689,8 +614,10 @@ describe('host resolution', () => {
     });
 
     test('--host <org>.semantius.cloud is cloud with that org', async () => {
-      process.env.SEMANTIUS_ORG = 'other';
-      setHostFlag('acme.semantius.cloud');
+      await configForTests({
+        env: { SEMANTIUS_ORG: 'other' },
+        host: 'acme.semantius.cloud',
+      });
       const calls = stubFetch(() => json(RECORD));
       const facts = await resolveHost();
       expect(facts.mode).toBe('cloud');
@@ -699,7 +626,7 @@ describe('host resolution', () => {
     });
 
     test('writes a cache without secrets and serves the next resolution from it', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       stubFetch(() => json(RECORD));
       const first = await resolveHost();
 
@@ -725,7 +652,7 @@ describe('host resolution', () => {
     });
 
     test('an expired cache entry (older than 24 h) is refetched', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       const path = getHostCachePath('acme.semantius.cloud');
       await writeFile(
         path,
@@ -747,7 +674,7 @@ describe('host resolution', () => {
     });
 
     test('deleteHostCache (the --reset-cache action) forces a refetch', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       stubFetch(() => json(RECORD));
       await resolveHost();
       const path = deleteHostCache('acme.semantius.cloud');
@@ -759,14 +686,14 @@ describe('host resolution', () => {
     });
 
     test('parallel resolutions share one control-plane request', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       const calls = stubFetch(() => json(RECORD));
       await Promise.all([resolveHost(), resolveHost(), resolveHost()]);
       expect(calls.length).toBe(1);
     });
 
     test('unknown org → HOST_RESOLUTION_FAILED', async () => {
-      process.env.SEMANTIUS_ORG = 'nope';
+      await configForTests({ env: { SEMANTIUS_ORG: 'nope' } });
       stubFetch(() => new Response('not found', { status: 404 }));
       await expect(resolveHost()).rejects.toThrow(
         /^Error \[HOST_RESOLUTION_FAILED\]: organization "nope" not found/,
@@ -774,7 +701,7 @@ describe('host resolution', () => {
     });
 
     test('server error and unreachable control plane → HOST_RESOLUTION_FAILED', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       stubFetch(() => new Response('boom', { status: 502 }));
       await expect(resolveHost()).rejects.toThrow(
         /^Error \[HOST_RESOLUTION_FAILED\]: .*returned 502/,
@@ -789,7 +716,7 @@ describe('host resolution', () => {
     });
 
     test('a record without postgrest_url → HOST_RESOLUTION_FAILED', async () => {
-      process.env.SEMANTIUS_ORG = 'acme';
+      await configForTests({ env: { SEMANTIUS_ORG: 'acme' } });
       stubFetch(() => json({ id: 'x', name: 'Acme' }));
       await expect(resolveHost()).rejects.toThrow('HOST_RESOLUTION_FAILED');
     });
@@ -803,7 +730,7 @@ describe('host resolution', () => {
 
   describe('self-hosted hosts', () => {
     test('--host https://x.example.com resolves from fixed paths without network', async () => {
-      setHostFlag('https://x.example.com');
+      await configForTests({ host: 'https://x.example.com' });
       const calls = stubFetch(() => {
         throw new Error('self-hosted resolution must not fetch');
       });
@@ -830,19 +757,19 @@ describe('host resolution', () => {
       expect(existsSync(getHostCachePath('x.example.com'))).toBe(false);
     });
 
-    test('any host outside the Semantius cloud domains is self-hosted', () => {
-      setHostFlag('x.example.com');
+    test('any host outside the Semantius cloud domains is self-hosted', async () => {
+      await configForTests({ host: 'x.example.com' });
       expect(getHostMode()).toBe('selfhosted');
-      setHostFlag('acme.semantius.cloud');
+      await configForTests({ host: 'acme.semantius.cloud' });
       expect(getHostMode()).toBe('cloud');
       // The web-app name of a cloud org is mapped, not treated as self-hosted.
-      setHostFlag('acme.semantius.app');
+      await configForTests({ host: 'acme.semantius.app' });
       expect(getHostMode()).toBe('cloud');
       expect(getHost()).toBe('acme.semantius.cloud');
     });
 
-    test('the default config has no cube server', () => {
-      setHostFlag('https://x.example.com');
+    test('the default config has no cube server', async () => {
+      await configForTests({ host: 'https://x.example.com' });
       const config = getDefaultConfig();
       expect(Object.keys(config.mcpServers)).toEqual(['crud']);
       expect(config.mcpServers.crud).toEqual({ postgrest: true });
@@ -850,136 +777,111 @@ describe('host resolution', () => {
   });
 
   describe('org propagation', () => {
-    test('a cloud --host overrides SEMANTIUS_ORG', () => {
-      process.env.SEMANTIUS_ORG = 'from-dotenv';
-      setHostFlag('acme.semantius.cloud');
-      propagateOrg();
-      expect(process.env.SEMANTIUS_ORG).toBe('acme');
+    test('a cloud --host overrides SEMANTIUS_ORG', async () => {
+      await configForTests({
+        env: { SEMANTIUS_ORG: 'from-dotenv' },
+        host: 'acme.semantius.cloud',
+      });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('acme');
     });
 
-    test('a cloud SEMANTIUS_HOST sets an unset SEMANTIUS_ORG', () => {
-      process.env.SEMANTIUS_HOST = 'https://acme.semantius.cloud';
-      propagateOrg();
-      expect(process.env.SEMANTIUS_ORG).toBe('acme');
+    test('a cloud SEMANTIUS_HOST sets an unset SEMANTIUS_ORG', async () => {
+      await configForTests({
+        env: { SEMANTIUS_HOST: 'https://acme.semantius.cloud' },
+      });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('acme');
     });
 
-    test('a self-hosted host leaves SEMANTIUS_ORG alone', () => {
-      process.env.SEMANTIUS_ORG = 'keep';
-      setHostFlag('https://x.example.com');
-      propagateOrg();
-      expect(process.env.SEMANTIUS_ORG).toBe('keep');
+    test('a self-hosted host leaves SEMANTIUS_ORG alone', async () => {
+      // SEMANTIUS_HOST, not --host: with --host the environment's org is not
+      // used at all (session-only), so there would be nothing left to keep.
+      await configForTests({
+        env: {
+          SEMANTIUS_ORG: 'keep',
+          SEMANTIUS_HOST: 'https://x.example.com',
+        },
+      });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('keep');
     });
 
-    // Regression: propagateOrg() used to write ${PREFIX}_ORG with no source
-    // attribution, so the next resolution (main()'s checkRequiredEnvVars ->
-    // getHost) read it as a *shell* value, resolved at the shell layer, and
-    // suppressed the .env's own org-bound credential as "never reached".
-    //
-    // Private prefixes, for the reason the suppression test above gives:
-    // _envSources outlives every test in this file, so a name an earlier test
-    // already loaded from a .env would carry that stale attribution.
-    // setEnvPrefix also clears any --token and credential orgs left behind.
-    // Each call mirrors main()'s order: isSessionOnlyHost(), propagateOrg(),
-    // then the host and credential lookups.
+    // Regression: the org derived from the host used to be written with no
+    // source attribution, so the next resolution read it as a *shell* value,
+    // resolved at the shell layer, and suppressed the .env's own org-bound
+    // credential as "never reached". The configuration is now resolved once:
+    // the host, then the credential and the org that follow from it.
 
     test("a .env's org-bound API key survives propagateOrg (source org)", async () => {
       const projectDir = await mkdtemp(join(tmpdir(), 'semantius-host-prop-'));
-      const originalCwd = process.cwd();
       try {
-        setEnvPrefix('HOSTPROP1');
         await writeFile(
           join(projectDir, '.env'),
-          'HOSTPROP1_API_KEY=acme:sk-secret\n',
+          'SEMANTIUS_API_KEY=acme:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
 
         expect(isSessionOnlyHost()).toBe(false);
-        propagateOrg();
-
-        expect(process.env.HOSTPROP1_ORG).toBe('acme');
+        expect(configView().vars.SEMANTIUS_ORG).toBe('acme');
         expect(getHost()).toBe('acme.semantius.cloud');
         expect(getHostSource()).toBe('org');
-        expect(process.env.HOSTPROP1_API_KEY).toBe('sk-secret');
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-secret');
         expect(getCredentialSource()).toBe('apikey');
       } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTPROP1_ORG;
-        delete process.env.HOSTPROP1_API_KEY;
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
     test("a .env's cloud HOST keeps its dotenv source after propagateOrg, and its bound key", async () => {
       const projectDir = await mkdtemp(join(tmpdir(), 'semantius-host-prop-'));
-      const originalCwd = process.cwd();
       try {
-        setEnvPrefix('HOSTPROP2');
         await writeFile(
           join(projectDir, '.env'),
-          'HOSTPROP2_HOST=acme.semantius.cloud\nHOSTPROP2_API_KEY=acme:sk-secret\n',
+          'SEMANTIUS_HOST=acme.semantius.cloud\nSEMANTIUS_API_KEY=acme:sk-secret\n',
         );
-        process.chdir(projectDir);
-        await loadDotEnv();
+        await configForTests({ cwd: projectDir });
 
         expect(isSessionOnlyHost()).toBe(false);
-        propagateOrg();
-
         expect(getHost()).toBe('acme.semantius.cloud');
         expect(getHostSource()).toMatch(/^dotenv:.*\.env$/);
-        expect(process.env.HOSTPROP2_API_KEY).toBe('sk-secret');
+        expect(configView().vars.SEMANTIUS_API_KEY).toBe('sk-secret');
         expect(getCredentialSource()).toBe('apikey');
       } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTPROP2_HOST;
-        delete process.env.HOSTPROP2_ORG;
-        delete process.env.HOSTPROP2_API_KEY;
-        process.chdir(originalCwd);
         await rm(projectDir, { recursive: true, force: true });
       }
     });
 
-    test('a shell-only ORG still resolves after propagateOrg', () => {
-      setEnvPrefix('HOSTPROP3');
-      try {
-        process.env.HOSTPROP3_ORG = 'Acme';
-        propagateOrg();
-        expect(process.env.HOSTPROP3_ORG).toBe('acme');
-        expect(getHost()).toBe('acme.semantius.cloud');
-        expect(getHostSource()).toBe('org');
-      } finally {
-        setEnvPrefix('SEMANTIUS');
-        delete process.env.HOSTPROP3_ORG;
-      }
+    test('a shell-only ORG still resolves after propagateOrg', async () => {
+      await configForTests({
+        env: { SEMANTIUS_ORG: 'Acme' },
+      });
+      expect(configView().vars.SEMANTIUS_ORG).toBe('acme');
+      expect(getHost()).toBe('acme.semantius.cloud');
+      expect(getHostSource()).toBe('org');
     });
   });
 
   describe('--crud-mcp config routing', () => {
-    let originalCwd: string;
     let emptyDir: string;
 
     beforeEach(async () => {
-      originalCwd = process.cwd();
       emptyDir = await mkdtemp(join(tmpdir(), 'semantius-host-cfg-'));
-      process.chdir(emptyDir); // no mcp_servers.json → built-in default config
-      process.env.SEMANTIUS_ORG = 'test-org';
-      process.env.SEMANTIUS_API_KEY = 'test-key';
+      await configForTests({
+        cwd: emptyDir, // no mcp_servers.json → built-in default config
+        env: { SEMANTIUS_ORG: 'test-org', SEMANTIUS_API_KEY: 'test-key' },
+      });
     });
 
     afterEach(async () => {
-      process.chdir(originalCwd);
       await rm(emptyDir, { recursive: true, force: true });
     });
 
     test('without --crud-mcp crud is the local PostgREST layer', async () => {
-      const config = await loadConfig();
+      const config = await serversForTests();
       expect(config.mcpServers.crud).toEqual({ postgrest: true });
     });
 
     test('--crud-mcp routes crud through the remote MCP server', async () => {
-      setCrudMcpFlag(true);
-      const config = await loadConfig();
+      await configForTests({ crudMcp: true });
+      const config = await serversForTests();
       expect(config.mcpServers.crud).toEqual({
         url: 'https://test-org.semantius.ai/mcp',
         headers: { 'x-api-key': 'test-key' },
@@ -987,7 +889,6 @@ describe('host resolution', () => {
     });
 
     test('SEMANTIUS_CRUD_MCP=1 does the same and keeps tool filters', async () => {
-      process.env.SEMANTIUS_CRUD_MCP = '1';
       const configPath = join(emptyDir, 'mcp_servers.json');
       await writeFile(
         configPath,
@@ -997,7 +898,8 @@ describe('host resolution', () => {
           },
         }),
       );
-      const config = await loadConfig(configPath);
+      await configForTests({ env: { SEMANTIUS_CRUD_MCP: '1' }, configPath });
+      const config = await serversForTests();
       expect(config.mcpServers.crud).toEqual({
         url: 'https://test-org.semantius.ai/mcp',
         headers: { 'x-api-key': 'test-key' },
@@ -1006,7 +908,6 @@ describe('host resolution', () => {
     });
 
     test('an explicit url crud entry is left as configured', async () => {
-      setCrudMcpFlag(true);
       const configPath = join(emptyDir, 'mcp_servers.json');
       await writeFile(
         configPath,
@@ -1014,7 +915,8 @@ describe('host resolution', () => {
           mcpServers: { crud: { url: 'https://custom.example.com/mcp' } },
         }),
       );
-      const config = await loadConfig(configPath);
+      await configForTests({ crudMcp: true, configPath });
+      const config = await serversForTests();
       expect(config.mcpServers.crud).toEqual({
         url: 'https://custom.example.com/mcp',
       });
@@ -1094,7 +996,7 @@ describe('host CLI surface', () => {
   });
 
   test('--host matching a bound credential works even with a conflicting stray SEMANTIUS_HOST', async () => {
-    // resolveHostValue() returns on --host before the env-layer loop (where
+    // chooseHost() returns on --host before the env-layer loop (where
     // SEMANTIUS_HOST / the bound credential would be compared) ever runs, so
     // that stray conflict is never reached, let alone reported.
     const result = await runCli(

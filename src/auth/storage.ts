@@ -28,7 +28,7 @@ import { dirname, join } from 'node:path';
 import { type Storage, type TokenSet, fileLock, fileStorage } from 'cli-auth';
 import {
   debug,
-  getEnvPrefix,
+  getConfig,
   getLegacyUserSecretsDirs,
   getUserSecretsDir,
 } from '../config.js';
@@ -69,7 +69,7 @@ export function setSecretsForTests(secrets: SecretsApi | undefined): void {
 
 /** Storage name for a host: "<env prefix>:<host>", e.g. SEMANTIUS:acme.semantius.cloud. */
 export function sessionName(host: string): string {
-  return `${getEnvPrefix()}:${host}`;
+  return `${getConfig().prefix}:${host}`;
 }
 
 /** File-system-safe form of a session name (":" is invalid on Windows). */
