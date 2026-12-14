@@ -23,7 +23,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
+import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecycleValueProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
 import { FIELD_FORMATS as FORMATS, attachProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
 import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
 
@@ -279,6 +279,7 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  * - a `computed_fields` entry that fills neither a field of the model nor the label column;
  * - a `computed_fields` or `validation_rules` rule that reads `_label` or `<fk>_label`, which the record being written does not hold;
  * - an entity whose `edit_permission` is not the write tier of its class (`catalog` at `:admin`, an operational class at `:manage`);
+ * - a lifecycle under another name, by its name or by its values, on an entity with no `workflow_state` (`lifecycleValueProblems`);
  * - a `workflow_state` whose states the access record does not cover, and every problem of the record itself;
  * - a `parent` field without an entry in the relationship record whose facts make it a parent, an entry whose format
  *   is not its field's, and every other problem of that record (`relationship-rules.ts`);
@@ -327,6 +328,7 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   }
   out.push(...labelReadProblems(entities, fields));
   out.push(...entityPermissionProblems(entities), ...writeTierProblems(entities));
+  out.push(...lifecycleValueProblems(entities, fields));
   out.push(...accessProblems(entities, fields, access));
   out.push(...relationshipProblems(fields, relationships, access, "relationships (writeModel)"));
   out.push(...parentChainProblems(fields), ...otherParentProblems(fields, relationships, access), ...cascadeProblems(fields));

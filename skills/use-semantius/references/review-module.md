@@ -32,7 +32,7 @@ One call per kind of record, never one per record. These catalog reads are the s
 
 ```bash
 semantius call crud read_module '{"filters": "module_slug=eq.<slug>"}'
-semantius call crud read_entity '{"filters": "module_id=eq.<module_id>", "select": "table_name,singular_label,plural_label,description,icon_name,entity_type,view_permission,edit_permission,id_type,type_prefix,type_digits,id_refentity,label_column,label_parent,audit_log,attachable,attachables_get,computed_fields,validation_rules,select_rule,catalog_entity_code"}'
+semantius call crud read_entity '{"filters": "module_id=eq.<module_id>", "select": "table_name,singular_label,plural_label,description,icon_name,entity_type,view_permission,edit_permission,id_type,type_prefix,type_digits,id_refentity,label_column,label_parent,audit_log,attachable,attachables_get,computed_fields,validation_rules,select_rule,catalog_entity_code,name_sort,is_child"}'
 semantius call crud read_field '{"filters": "table_name=in.(<tables>)", "select": "table_name,field_name,title,format,input_type,input_type_rule,default_value,enum_values,precision,width,field_order,ctype,searchable,unique_value,reference_table,reference_delete_mode,relationship_label,singular_label_parent,plural_label_parent,rollup,filter"}'
 semantius call crud read_field '{"filters": "or=(reference_table.in.(<tables>),reference_table.like.<table 1>:*,reference_table.like.<table 2>:*)&table_name=not.in.(<tables>)&format=in.(reference,parent)", "select": "table_name,field_name,format,reference_table,input_type,reference_delete_mode"}'
 semantius call crud read_permission '{"filters": "module_id=eq.<module_id>", "select": "permission_name,description,module_id"}'
@@ -104,6 +104,7 @@ Settle two things first:
 | `label_parent` is set where a record's own name repeats across the records of a parent, never to a record its composed label already names, and never on a junction. A based entity shows its base's value, which is correct | `data-modeling.md` → "Key Entity Fields", "Choosing the label" |
 | The label field's `title` is the platform's default for its label column (`enrollment_name` on enrollments → "Name", `offer_number` → "Offer Number") or a `label_column_label` given on purpose. An entity created before the platform titled its label field may read `Name` on a column whose default is another title (`offer_number`): set it with `update_field` | `data-modeling.md` → "Customizing the label field's title" |
 | `icon_name` is set, unless no icon fits, and passes the checker | `data-modeling.md` → "Key Entity Fields" |
+| `name_sort` is optional, and a module without it is no finding. When some entries of the navigation (entities with no `parent` field that are not attachable) have it, every entry has it, with values of one width; an empty one among set ones, or a `90` beside a `100`, lands at a place nobody chose. Fix: a value for each such entry in the module's order, or every entry's cleared | `data-modeling.md` → "Navigation order" |
 | Attachments follow the rules: `files` on records people collect documents for, `comments` on records people discuss, `tasks` on records that lead to work but are not work items themselves; none on a junction, a `catalog` or `computed` entity (To fix), a `parent` child shown on its parent's page, or records a system writes. A new entity named for tasks, documents or notes that the platform's `tasks`, `files` or `comments` would hold goes under To confirm | `attachments-and-files.md` → "Which entities get tasks, files and comments", "The platform's tasks, files and comments" |
 | A family is the right tool: a classification that can change is an enum, kinds that differ by a few fields stay one entity, and entities that only share field names are not a family | `entity-families.md` → "Choose the right tool" |
 
@@ -182,6 +183,7 @@ Compare the module with its domain the way `build-module.md` → "Model it like 
 - a step only some users should take that the gate test does not already name, as a gate
 - `audit_log` on an entity where change history matters (contracts, financial records, policy data)
 - `searchable` on an entity users look up by name
+- a navigation order (`name_sort` on every entry) when the module's entities are steps of a process or a cycle that the default order breaks. The default lists the operational entities first, then the catalogs, then the rest, each alphabetically, so catalogs after the operational entities, or entities with no step leading to the next, are no reason for it (`data-modeling.md` → "Navigation order")
 - tasks, files or comments on an entity whose records the rules of `attachments-and-files.md` give them and that lacks them
 - a `multi-reference` on a pure junction, on the entity whose form people pick from (`multi-reference-and-filters.md`)
 - a named condition people filter by (overdue, mine), as a filter field

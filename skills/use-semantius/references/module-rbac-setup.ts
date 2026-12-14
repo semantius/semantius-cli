@@ -28,7 +28,8 @@
  *          per kind, the icon, the color and the role ids. For a module that has entities, the
  *          verify report follows: a `report module` line with its access_scope, one `report entity` line per entity (class, key
  *          type and prefix, view and edit permission, the names of its validation rules and computed fields, whether it has a
- *          select_rule), one `report hierarchy` line per row whose
+ *          select_rule), a `report navigation` line with the entries of the module's navigation in the order the web app
+ *          shows them, each with its name_sort (`navigationOrder`), one `report hierarchy` line per row whose
  *          including permission is `<slug>:*`, and one `report role` line per role of the
  *          module with its grants, then the `first line:` line, the first sentence of the final response: "Built your
  *          <Module Name> module with" the module's entities, fields, rules and relationships (`moduleCounts`, `builtLine`). With --access, `access …` lines say what was created, set or kept, and
@@ -61,7 +62,7 @@ const NOTHING = "Nothing created or changed.";
 // With --access, the run after one that wrote is the verification; a run that changed nothing needs no other.
 const DONE_ACCESS = "Done. Run this once more: that run is the verification.";
 const FIELD_COLUMNS = "table_name,field_name,title,format,enum_values,reference_table,reference_delete_mode,input_type,input_type_rule,filter,ctype,rollup,field_order,default_value";
-const ENTITY_COLUMNS = "table_name,singular,singular_label,plural_label,label_column,entity_type,id_type,type_prefix,type_digits,id_refentity,view_permission,edit_permission,computed_fields,validation_rules,select_rule,attachable,attachables_get";
+const ENTITY_COLUMNS = "table_name,singular,singular_label,plural_label,label_column,entity_type,id_type,type_prefix,type_digits,id_refentity,view_permission,edit_permission,computed_fields,validation_rules,select_rule,attachable,attachables_get,name_sort,is_child";
 const MODULE_COLUMNS = "id,module_name,module_slug,description,icon_name,logo_color,domain_code,access_scope,view_permission,manage_permission,admin_permission,default_viewer_role_id,default_manager_role_id,default_admin_role_id,created_at";
 const NEXT: Record<1 | 2 | 3, string> = {
   1: "Stop and tell the user what is named above; do not edit those rows. Never create these records by hand.",
@@ -88,6 +89,19 @@ function hslToHex(h: number, s: number, l: number): string {
     return Math.round(255 * (l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, "0");
   };
   return `#${channel(0)}${channel(8)}${channel(4)}`;
+}
+
+/**
+ * The entries of a module's navigation in the order the web app shows them: its entities with no parent field
+ * (`is_child`) that are not attachable, sorted as text by `name_sort` followed by the plural label. An empty
+ * `name_sort` takes a rank of the entity's class in its place: `10` operational, `80` catalog, `90` any other
+ * (data-modeling.md, "Navigation order").
+ */
+export function navigationOrder(entities: ReadonlyArray<Row>): Row[] {
+  const label = (e: Row) => String(e.plural_label || e.singular_label || e.table_name);
+  const rank = (e: Row) => (String(e.entity_type ?? "").startsWith("operational_") ? "10" : e.entity_type === "catalog" ? "80" : "90");
+  const key = (e: Row) => (isEmpty(e.name_sort) ? rank(e) : String(e.name_sort)) + label(e);
+  return entities.filter((e) => e.is_child !== true && e.attachable !== true).sort((a, b) => key(a).localeCompare(key(b), "en-US"));
 }
 
 /** A dark red, orange, green or blue shade picked by an FNV-1a hash of the slug: the same slug always gives the same color. */
@@ -555,7 +569,15 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
       const attached = Array.isArray(e.attachables_get) ? e.attachables_get : [];
       print(`report entity ${e.table_name}: ${e.entity_type}, key ${e.id_type}${e.type_prefix ? ` ${e.type_prefix}` : ""}${e.type_digits ? ` (${e.type_digits} digits)` : ""}, attachments: ${attached.length ? attached.join(", ") : "none"}, view ${e.view_permission}, edit ${e.edit_permission}; validation rules: ${names(e.validation_rules)}; computed fields: ${names(e.computed_fields)}; ${hasRule(e.select_rule) ? "a select_rule" : "no select_rule"}`);
     }
-    // Notes, not warnings: choices of the model that a build makes by rule (attachments-and-files.md; data-modeling.md, "Relationships to users").
+    const navigation = navigationOrder(entities);
+    if (navigation.length) print(`report navigation: ${navigation.map((e) => `${e.plural_label || e.singular_label || e.table_name} (${isEmpty(e.name_sort) ? "no name_sort" : e.name_sort})`).join(", ")}`);
+    // Notes, not warnings: choices of the model that a build makes by rule (attachments-and-files.md; data-modeling.md, "Relationships to users", "Navigation order").
+    // name_sort is optional, for a module whose entities are steps of a process or a cycle; only a mix of set and empty values is a note.
+    const unsorted = navigation.filter((e) => isEmpty(e.name_sort));
+    if (unsorted.length && unsorted.length < navigation.length) {
+      const one = unsorted.length === 1;
+      print(`report note navigation: ${unsorted.map((e) => e.table_name).join(", ")} ${one ? "has" : "have"} no name_sort while the other entries have one, so the navigation sorts ${one ? "it" : "them"} by class rank and label among their values, a place nobody chose; give ${one ? "it a value" : "each a value"} in the module's order, or clear every entry's (data-modeling.md, "Navigation order")`);
+    }
     for (const e of entities) {
       const attached = Array.isArray(e.attachables_get) ? e.attachables_get : [];
       if (attached.length && ["junction", "catalog", "computed"].includes(e.entity_type)) {

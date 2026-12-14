@@ -392,7 +392,56 @@ export function lifecycleNameProblems(fields: ReadonlyArray<{ table_name?: strin
     const own = !stem || ["lifecycle", "workflow", "current", "pipeline"].includes(stem)
       || [stem, `${stem}s`, `${stem}es`, stem.endsWith("y") ? `${stem.slice(0, -1)}ies` : ""].some((p) => p && (t === p || t.endsWith(`_${p}`)))
       || t.includes(`_${stem}_`) || t.startsWith(`${stem}_`);
-    if (own) out.push(`${t}.${f.field_name}: an entity's lifecycle is its enum workflow_state (data-modeling.md, "default_value"). Name this field workflow_state, and say in the access record who moves a record into each of its states (rbac.md, "The access record"); an enum about something else is named for what it is about`);
+    if (own) out.push(`${t}.${f.field_name}: an entity's lifecycle is its enum workflow_state (data-modeling.md, "default_value"). Name this field workflow_state, and say in the access record who moves a record into each of its states (rbac.md, "The access record"). Any other name for this field does not answer this`);
+  }
+  return out;
+}
+
+/** Values a lifecycle's states take, and those of them that end it. */
+const LIFECYCLE_WORDS = new Set([
+  "plan", "planned", "draft", "proposed", "emerging", "active", "supported", "mature", "aging", "contained", "deprecated",
+  "phase_in", "phase_out", "sunset", "retired", "end_of_life", "obsolete", "decommissioned", "closed", "archived",
+]);
+const LIFECYCLE_END_WORDS = new Set(["retired", "end_of_life", "decommissioned", "obsolete", "sunset", "archived", "closed"]);
+
+/**
+ * A lifecycle that the name check does not see, in a new model (`writeModel`): on an entity with no `workflow_state`,
+ * on its base either for a subtype, an enum named `phase`, `lifecycle` or `<…>_phase`, `<…>_lifecycle`, or one with
+ * 3 or more lifecycle words among its values, one of them a word that ends a lifecycle (`fields.md` → "`default_value`").
+ */
+export function lifecycleValueProblems(
+  entities: ReadonlyArray<{ table_name?: string; id_refentity?: unknown }>,
+  fields: ReadonlyArray<{ table_name?: string; field_name?: string; format?: string; enum_values?: unknown }>,
+): string[] {
+  const baseOf = new Map<string, string>();
+  for (const e of entities) if (typeof e?.table_name === "string" && typeof e.id_refentity === "string") baseOf.set(e.table_name, e.id_refentity);
+  const inModel = new Set(entities.map((e) => e?.table_name).filter((t): t is string => typeof t === "string"));
+  const withState = new Set(fields.filter((f) => f?.field_name === WS).map((f) => f.table_name));
+  /** True when the entity or one of its bases has a workflow_state; undefined when a base is not in the model. */
+  const hasLifecycle = (table: string): boolean | undefined => {
+    const seen = new Set<string>();
+    let t: string | undefined = table;
+    while (t !== undefined && !seen.has(t)) {
+      if (!inModel.has(t)) return undefined;
+      if (withState.has(t)) return true;
+      seen.add(t);
+      t = baseOf.get(t);
+    }
+    return false;
+  };
+  const out: string[] = [];
+  for (const f of fields) {
+    const isEnum = f?.format === "enum" || (f?.format === undefined && Array.isArray(f?.enum_values) && f.enum_values.length > 0);
+    if (!isEnum || typeof f.field_name !== "string" || typeof f.table_name !== "string" || f.field_name === WS) continue;
+    if (!inModel.has(f.table_name) || hasLifecycle(f.table_name) !== false || lifecycleNameProblems([f]).length) continue;
+    const values = (Array.isArray(f.enum_values) ? f.enum_values : [])
+      .map((v) => String(typeof v === "object" && v !== null ? (v as { value?: unknown }).value ?? "" : v ?? "").toLowerCase());
+    const words = values.filter((v) => LIFECYCLE_WORDS.has(v));
+    const byName = /(^|_)(phase|lifecycle)$/.test(f.field_name);
+    const byValues = words.length >= 3 && words.some((v) => LIFECYCLE_END_WORDS.has(v));
+    if (!byName && !byValues) continue;
+    const why = byName ? "its name makes it a lifecycle" : `its values (${values.join(", ")}) are the states of a lifecycle`;
+    out.push(`${f.table_name}.${f.field_name}: ${why}, and an entity's lifecycle is its enum workflow_state (fields.md, "default_value"). Name this field workflow_state, and say in the access record who moves a record into each of its states (rbac.md, "The access record"). Any other name for this field does not answer this`);
   }
   return out;
 }
@@ -646,13 +695,13 @@ function userFieldProblems(c: Ctx, raw: AccessRecord, gates: Gate[]): string[] {
       const stem = f.field_name.replace(/_user_id$|_id$/, "");
       const personNamed = stem !== everyday && !GENERIC_PERSON.test(stem);
       if (roles[by] && personNamed && by !== stem) {
-        out.push(`${id} is named for a kind of person, "${stem.replace(/_/g, " ")}", so it names that person, not the ${roles[by].title.toLowerCase()}. Give it to the role "${stem}" (add it to "roles" when it is missing: a person who takes some steps, or one who does only part of the work)`);
+        out.push(`${id} is named for a kind of person, "${stem.replace(/_/g, " ")}", so it names that person, not the ${roles[by].title.toLowerCase()}. Give it to the role "${stem}" (add it to "roles" when it is missing: a person who takes some steps, or one who does only part of the work). A new name for the field does not change whom it names`);
       } else if (roles[by]) {
         // A role that does part of the work is limited by the field that names its holders; a role that takes steps may simply be named.
         if (roles[by].writes?.length) out.push(`${id} names the ${roles[by].title.toLowerCase()}, who does part of the work: use it in role ${by}'s "limitedTo", so they see and write the records that name them`);
       } else if (by !== everyday && by !== "manager") out.push(`"userFields" gives ${id} to "${by}", which is neither the everyday person ("${everyday}") nor a key of "roles"`);
       else if (personNamed) {
-        out.push(`${id} is named for a kind of person, "${stem.replace(/_/g, " ")}", so it names that person, not whoever fills it in. Add the role "${stem}" (a person who takes some steps, or one who does only part of the work, rbac.md "Roles that do part of the work") and give the field to it; it is the everyday person ("${everyday}") only when that is the person's name in the record`);
+        out.push(`${id} is named for a kind of person, "${stem.replace(/_/g, " ")}", so it names that person, not whoever fills it in. Add the role "${stem}" (a person who takes some steps, or one who does only part of the work, rbac.md "Roles that do part of the work") and give the field to it; it is the everyday person ("${everyday}") only when that is the person's name in the record. A new name for the field does not change whom it names`);
       } else if (stem !== everyday && because.length < 12) {
         out.push(`${id} names "${stem.replace(/_/g, " ")}": say whom, { "by": "${everyday}", "because": "<why it is the person doing the everyday work>" }, or give it to a role`);
       }
