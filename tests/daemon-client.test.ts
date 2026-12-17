@@ -24,7 +24,12 @@ import {
   getSocketDir,
   getSocketPath,
 } from '../src/config';
-import { claimPidFile, isProcessRunning, readPidFile } from '../src/daemon';
+import {
+  claimPidFile,
+  daemonHash,
+  isProcessRunning,
+  readPidFile,
+} from '../src/daemon';
 import {
   getDaemonState,
   getSelfCommand,
@@ -127,12 +132,15 @@ describe.skipIf(!posixOnly)('daemon files', () => {
     removeQuietly(getPidPath(serverName));
   });
 
+  // As a daemon writes it: its server config and the settings it runs with
+  // (daemonHash). A bare getConfigHash(config) matches no live daemon, so
+  // every state would read as a config change and come back 'absent'.
   function writePidFile(pid: number, startedAt = new Date()): void {
     writeFileSync(
       getPidPath(serverName),
       JSON.stringify({
         pid,
-        configHash: getConfigHash(config),
+        configHash: daemonHash(config),
         startedAt: startedAt.toISOString(),
       }),
     );

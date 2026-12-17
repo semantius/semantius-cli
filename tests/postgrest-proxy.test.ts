@@ -40,6 +40,31 @@ import { configForTests } from './helpers/config';
 const posixOnly = process.platform !== 'win32';
 const indexTs = join(import.meta.dir, '..', 'src', 'index.ts');
 
+/**
+ * The settings this process and the daemon it starts both resolve. A daemon
+ * is reused only when its PID file's hash matches the caller's (daemonHash),
+ * and that hash covers the settings as well as the config: a daemon started
+ * under another idle timeout, or with a developer's own SEMANTIUS_DEBUG, is
+ * killed and the request goes direct.
+ */
+const DAEMON_SETTINGS = {
+  SEMANTIUS_NO_DAEMON: '0',
+  SEMANTIUS_DAEMON_TIMEOUT: '60',
+};
+
+/**
+ * The daemon's environment, as configForTests builds this process's: the
+ * shell's without its SEMANTIUS_ variables, plus the ones named here. The
+ * daemon reads no .env (runDaemonFromArgv), so this is all it resolves.
+ */
+function daemonEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith('SEMANTIUS_')) env[key] = value;
+  }
+  return { ...env, ...DAEMON_SETTINGS };
+}
+
 describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
   let upstream: ReturnType<typeof Bun.serve>;
   let origin: string;
@@ -55,10 +80,8 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
       stdout: 'ignore',
       stderr: 'ignore',
       env: {
-        ...process.env,
-        SEMANTIUS_NO_DAEMON: '0',
+        ...daemonEnv(),
         [DAEMON_CONFIG_ENV]: JSON.stringify({ postgrestProxy: target }),
-        SEMANTIUS_DAEMON_TIMEOUT: '60',
       },
     });
     daemons.push(proc);
@@ -99,7 +122,7 @@ describe.skipIf(!posixOnly)('PostgREST through its daemon', () => {
   });
 
   // Daemons on, which tests/setup.ts turns off for everything else.
-  beforeEach(() => configForTests({ env: { SEMANTIUS_NO_DAEMON: '0' } }));
+  beforeEach(() => configForTests({ env: DAEMON_SETTINGS }));
 
   afterEach(() => {
     resetPostgrestRoutesForTests();
