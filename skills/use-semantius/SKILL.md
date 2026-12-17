@@ -178,7 +178,7 @@ The scripts under `references/` (`.ts`) are run or imported, never read. A read 
 → Layer 1, read `references/select-rule.md`. Caution: a non-empty rule REPLACES `view_permission` for reads — a rule without a `has_permission` disjunct locks out admins
 
 **Inserting, reading, updating, or deleting records in a single table?**
-→ Layer 2, use `postgrestRequest`, see `references/crud-tools.md`
+→ Layer 2, use `postgrestRequest`, see `references/crud-tools.md`. A read that names a list ("my open tickets", "overdue invoices", "contracts expiring soon") first reads the entity's filter fields and queries the one that means it (`?is_my_open=eq.true`), or several together (`?is_mine=eq.true&is_overdue=eq.true`); only a condition no filter field holds is written out (`references/multi-reference-and-filters.md` → "Filter fields")
 
 **Who changed a record, when, or what it held before (its history)?**
 → Who created it and who changed it last, and when, are on the record for anyone who may read it: `select=created_by_label,created_at,updated_by_label,updated_at`. Its earlier changes and what it held before: Layer 2, read `audit_record_logs` with `postgrestRequest`, see `references/crud-tools.md` § "Reading the audit logs". Only a holder of `admin` reads it; anyone else gets `[]`

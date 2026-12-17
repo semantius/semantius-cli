@@ -279,7 +279,7 @@ function shapeParts(record: unknown): { all: string[]; blocking: string[] } {
     for (const k of Object.keys(entity)) if (!ENTITY_KEYS.includes(k)) out.push(`${table}: unknown key "${k}" (the keys are ${listOf(ENTITY_KEYS, "and")})`);
     if (entity.create !== undefined && (!isList(entity.create) || !entity.create.length)) out.push(`${table}: "create" lists the roles that may create a record`);
     const word = (w: unknown) => typeof w === "string" && LIST_WORD.test(w.trim()) && !/^(my|mine)\b/i.test(w.trim());
-    const wordRule = 'a word as the title shows it, in letters, spaces and hyphens ("Open", "Active", "Overdue", "End-of-life"); the setup adds "My" itself';
+    const wordRule = 'one adjective, with a compound hyphenated ("Open", "Overdue", "End-of-life"), which the title puts before the plural, or a phrase that reads after it ("Ending soon", "On hold"), in letters, spaces and hyphens; the setup adds "My" itself';
     const open: any = entity.open;
     if (open !== undefined && (!isMap(open) || !word(open.word) || !isList(open.states) || !open.states.length || Object.keys(open).some((k) => !["word", "states"].includes(k)))) {
       out.push(`${table}: "open" is { "word": "<${wordRule}>", "states": ["<state>", …] }, the states its records are in while people work them or while they are in effect`);
@@ -779,10 +779,17 @@ const LIST_SYNONYMS: Record<"open" | "mine" | "queue" | "past" | "next", string[
   past: ["overdue", "past due", "late", "expired"],
   next: ["upcoming", "due soon", "coming up", "expiring"],
 };
-/** A word as the first word of a title: "active" → "Active", "End-of-life" stays. */
-const titleWord = (w: string) => cap(w.trim());
-/** A verb phrase in a title: "send_back" → "Send Back". */
-const titleVerb = (verb: string) => words(verb).split(" ").map(cap).join(" ");
+/** Words inside a sentence-case title: each lowercased, except one with a capital after its first letter (IT, SaaS). */
+const inSentence = (text: string) => text.trim().split(/\s+/).map((w) => (/^.[^A-Z]*$/.test(w) ? w.toLowerCase() : w)).join(" ");
+/**
+ * A list's title in sentence case, from the entity's plural and the list's word: one word (a hyphenated compound counts
+ * as one) goes before the plural, a phrase after it, and "My" starts the title of a "mine" version: "Open purchase
+ * requests", "End-of-life technology platforms", "Technology platforms ending soon", "My requisitions on hold".
+ */
+const listTitle = (plural: string, word: string, my = false): string => {
+  const body = /\s/.test(word.trim()) ? `${plural} ${inSentence(word)}` : `${inSentence(word)} ${plural}`;
+  return cap(my ? `my ${body}` : body);
+};
 
 type ListFilter = { field_name: string; title: string; description: string; rule: L };
 
@@ -794,42 +801,43 @@ type ListFilter = { field_name: string; title: string; description: string; rule
  *   record itself, `is_mine_to_<verb>`: and it names the reader;
  * - for each date list, `is_<word>`: the date is before today (`past`) or within the next `days` days (`next`), while the
  *   record is in the everyday list when the entity has one; with `mine`, `is_my_<word>`: and the record is the reader's.
- * A date-time field is compared with the moment (`$now`), a date with the day (`$today`). `titles` replaces a title.
+ * A date-time field is compared with the moment (`$now`), a date with the day (`$today`). Each title is in sentence case
+ * (`listTitle`), `titles` replaces one, and each description starts with the title and a colon, then the condition and
+ * its synonyms, as the web app's filter menu shows it under the title.
  */
 function listFilters(c: Ctx, table: string, entity: EntityAccess, gates: Gate[]): ListFilter[] {
   const out: ListFilter[] = [];
-  const Plural = c.byTable.get(table)?.plural_label ?? cap(table.replace(/_/g, " "));
+  const plural = inSentence(c.byTable.get(table)?.plural_label ?? table.replace(/_/g, " "));
   const titleOf = (field: string) => (fieldOf(c, table, field)?.title ?? field.replace(/(_user)?_id$/, "").replace(/_/g, " ")).toLowerCase();
   const synonyms = (kind: keyof typeof LIST_SYNONYMS, word = "") => LIST_SYNONYMS[kind].filter((s) => s !== word.trim().toLowerCase()).join(", ");
   const one = (parts: L[]): L => (parts.length === 1 ? parts[0] : AND(...parts));
-  const add = (field_name: string, title: string, description: string, parts: L[]) =>
-    out.push({ field_name, title: entity.titles?.[field_name] ?? title, description, rule: one(parts) });
+  const add = (field_name: string, generated: string, condition: string, synonymList: string, parts: L[]) => {
+    const title = entity.titles?.[field_name] ?? generated;
+    out.push({ field_name, title, description: `${title}: ${condition}. Synonyms: ${synonymList}.`, rule: one(parts) });
+  };
 
   const open = entity.open && Array.isArray(entity.open.states) && entity.open.states.length ? entity.open : undefined;
   const openRule = open ? [isOneOf(V(WS), open.states)] : [];
-  const openWords = open ? `whose state is ${listOf(open.states.map((s) => stateLabel(c, table, s)), "or")}` : "";
+  const openWords = open ? `state is ${listOf(open.states.map((s) => stateLabel(c, table, s)), "or")}` : "";
   const mine = typeof entity.mine === "string" && entity.mine ? entity.mine : undefined;
   const mineRule = mine ? [EQ(V(mine), USER)] : [];
-  const mineWords = mine ? (mine === CREATOR ? "created by the signed-in user" : `whose ${titleOf(mine)} is the signed-in user`) : "";
+  const mineWords = mine ? (mine === CREATOR ? "created by the signed-in user" : `the ${titleOf(mine)} is the signed-in user`) : "";
 
   if (open) {
-    const name = snake(open.word);
-    add(`is_${name}`, `${titleWord(open.word)} ${Plural}`, `${Plural} ${openWords}. Synonyms: ${synonyms("open", open.word)}.`, openRule);
+    add(`is_${snake(open.word)}`, listTitle(plural, open.word), openWords, synonyms("open", open.word), openRule);
   }
   if (mine) {
-    add("is_mine", `My ${Plural}`, `${Plural} ${mineWords}. Synonyms: ${synonyms("mine")}.`, mineRule);
-    if (open) {
-      add(`is_my_${snake(open.word)}`, `My ${titleWord(open.word)} ${Plural}`, `${Plural} ${openWords}, ${mineWords}. Synonyms: my ${open.word.trim().toLowerCase()} ${Plural.toLowerCase()}, ${synonyms("mine")}.`, [...openRule, ...mineRule]);
-    }
+    add("is_mine", cap(`my ${plural}`), mineWords, synonyms("mine"), mineRule);
+    if (open) add(`is_my_${snake(open.word)}`, listTitle(plural, open.word, true), `${openWords}, and ${mineWords}`, synonyms("mine"), [...openRule, ...mineRule]);
   }
   for (const g of gates.filter((x) => x.table === table && x.kind === "approval" && x.spec.waiting)) {
     const verb = words(g.spec.verb);
     const waiting = stateLabel(c, table, g.spec.waiting!);
     const waits = EQ(V(WS), g.spec.waiting!);
-    add(`is_to_${g.spec.verb}`, `${Plural} to ${titleVerb(g.spec.verb)}`, `${Plural} waiting in ${waiting} for someone to ${verb} them. Synonyms: ${synonyms("queue")}, to ${verb}.`, [waits]);
+    add(`is_to_${g.spec.verb}`, cap(`${plural} to ${verb}`), `state is ${waiting}, waiting for someone to ${verb} it`, `${synonyms("queue")}, to ${verb}`, [waits]);
     if (g.named && !g.named.chain.length) {
       const who = roleTitle(c, g.spec.takenBy[0]).toLowerCase();
-      add(`is_mine_to_${g.spec.verb}`, `${Plural} for Me to ${titleVerb(g.spec.verb)}`, `${Plural} waiting in ${waiting} whose ${who} is the signed-in user. Synonyms: waiting for me, my queue, mine to ${verb}.`, [waits, EQ(V(g.named.field), USER)]);
+      add(`is_mine_to_${g.spec.verb}`, cap(`${plural} for me to ${verb}`), `state is ${waiting}, and the ${who} is the signed-in user`, `waiting for me, my queue, mine to ${verb}`, [waits, EQ(V(g.named.field), USER)]);
     }
   }
   for (const d of Array.isArray(entity.dates) ? entity.dates : []) {
@@ -839,13 +847,11 @@ function listFilters(c: Ctx, table: string, entity: EntityAccess, gates: Gate[])
     const date = d.when === "next"
       ? [{ ">=": [V(d.field), V(at)] }, { "<=": [V(d.field), { date_add: [V(at), d.days, "day"] }] }]
       : [{ "<": [V(d.field), V(at)] }];
-    const dateWords = d.when === "next" ? `whose ${titleOf(d.field)} is within the next ${d.days} day${d.days === 1 ? "" : "s"}` : `whose ${titleOf(d.field)} is before ${at === "$now" ? "now" : "today"}`;
+    const dateWords = d.when === "next" ? `the ${titleOf(d.field)} is within the next ${d.days} day${d.days === 1 ? "" : "s"}` : `the ${titleOf(d.field)} is before ${at === "$now" ? "now" : "today"}`;
     const kind = d.when === "next" ? "next" : "past";
-    const whileOpen = open ? `, while ${listOf(open.states.map((s) => stateLabel(c, table, s)), "or")}` : "";
-    add(`is_${name}`, `${titleWord(d.word)} ${Plural}`, `${Plural} ${dateWords}${whileOpen}. Synonyms: ${synonyms(kind, d.word)}.`, [...date, ...openRule]);
-    if (mine) {
-      add(`is_my_${name}`, `My ${titleWord(d.word)} ${Plural}`, `${Plural} ${dateWords}${whileOpen}, ${mineWords}. Synonyms: my ${d.word.trim().toLowerCase()} ${Plural.toLowerCase()}, ${synonyms(kind, d.word)}.`, [...date, ...openRule, ...mineRule]);
-    }
+    const whileOpen = open ? `, while ${openWords}` : "";
+    add(`is_${name}`, listTitle(plural, d.word), `${dateWords}${whileOpen}`, synonyms(kind, d.word), [...date, ...openRule]);
+    if (mine) add(`is_my_${name}`, listTitle(plural, d.word, true), `${dateWords}${whileOpen}, and ${mineWords}`, `${synonyms("mine")}, ${synonyms(kind, d.word)}`, [...date, ...openRule, ...mineRule]);
   }
   return out;
 }

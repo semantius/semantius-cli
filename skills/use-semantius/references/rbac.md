@@ -155,16 +155,16 @@ Who does what is written down before any lifecycle exists, and the gates and rol
 1. **Who does the everyday work?** `"everyday"`, a person in snake_case. That person holds the module's Manager role.
 2. **Who else uses the module?** `"products"` names the leading products the module follows, and `"people"` lists every kind of person who uses them, as the products do (their user types and seats), each with who they are here: the everyday person, a key of `"roles"`, or `"outside"`. Each role has a `"title"`: a person who takes some steps ("Roles that take gates" below), or a person who does only part of the work ("Roles that do part of the work" below). A person who never signs in (a candidate, an outside customer) is `"outside"` and no role: the person who records what they did is. A kind of person of its own counts as the everyday person only with a `because`. `"people"` lists at least two kinds of person; in a module where one role does all the work (`"roles"` empty), the second is a person who never signs in (`"outside"`), or a kind of person the products count as the everyday person (`{ "by": "<everyday>", "because": "…" }`).
 3. **Who moves a record into each state?** For each entity with a `workflow_state`, every one of its states with the person who changes the record into it in the leading products: `"everyday"`'s person, or a key of `"roles"`. A state another person moves records into is a gate for that person's role; the script applies this test, so the record only says who.
-4. **Which lists do people work?** For each entity, the lists of its records that people open every day in the leading products. The script writes each list as a filter field of the entity, with its name, title, description and rule, so people pick it in the web app and agents query it (`multi-reference-and-filters.md` → "Filter fields"):
-   - `"open"`, on every entity with a `workflow_state`: its everyday list, as a word the way the title shows it (`"Open"`, `"Active"`, `"Scheduled"`) and the states its records are in while people work them or while they are in effect, never all of them. It gives `is_<word>` ("Open Purchase Requests").
-   - `"mine"`, on every entity whose records a user field makes someone's (a `"userFields"` entry, a role's `"limitedTo"`): that field, the owner or the assignee, or `created_by` for the records a person files. It gives `is_mine` ("My Purchase Requests") and, with `"open"`, `is_my_<word>` ("My Open Purchase Requests"). An entity with no `workflow_state` takes an entry for it too: `"entities": { "accounts": { "mine": "owner_user_id" } }`.
-   - Each approval gives its queue, with no key of its own: `is_to_<verb>` ("Purchase Requests to Approve"), the records in its waiting state, and, when the step's named person is on the record itself, `is_mine_to_<verb>` ("Purchase Requests for Me to Approve").
+4. **Which lists do people work?** For each entity, the lists of its records that people open every day in the leading products. The script writes each list as a filter field of the entity, with its name, rule, a title in sentence case and a description that starts with the title, so people pick it from the filter menu of the entity's list in the web app, which shows the description under the title, and agents query it (`multi-reference-and-filters.md` → "Filter fields"). A list's word is one adjective, with a compound hyphenated (`"Open"`, `"Overdue"`, `"End-of-life"`), which the title puts before the plural, or a phrase that reads after it (`"Ending soon"`, `"On hold"`: "Technology platforms ending soon"):
+   - `"open"`, on every entity with a `workflow_state`: its everyday list, as a word (`"Open"`, `"Active"`, `"Scheduled"`) and the states its records are in while people work them or while they are in effect, never all of them. It gives `is_<word>` ("Open purchase requests").
+   - `"mine"`, on every entity whose records a user field makes someone's (a `"userFields"` entry, a role's `"limitedTo"`): that field, the owner or the assignee, or `created_by` for the records a person files. It gives `is_mine` ("My purchase requests") and, with `"open"`, `is_my_<word>` ("My open purchase requests"). An entity with no `workflow_state` takes an entry for it too: `"entities": { "accounts": { "mine": "owner_user_id" } }`.
+   - Each approval gives its queue, with no key of its own: `is_to_<verb>` ("Purchase requests to approve"), the records in its waiting state, and, when the step's named person is on the record itself, `is_mine_to_<verb>` ("Purchase requests for me to approve").
    - `"dates"`, when a date drives the work: `{ "word": "Overdue", "field": "due_date", "when": "past" }` for a date before today (overdue, expired, end of life), or `{ "word": "Expiring", "field": "end_date", "when": "next", "days": 60 }` for a date within the next days, with the window the leading products use. Each gives `is_<word>` and, with `"mine"`, `is_my_<word>`, both limited to the `"open"` states when the entity has them.
-   - `"titles"`, only for a generated title that reads wrong: `{ "is_mine": "Assigned to Me" }`.
+   - `"titles"`, only for a generated title that reads wrong: `{ "is_mine": "Assigned to me" }`.
 
    A single state is no list of its own (people filter `workflow_state` for it), and neither are the records of a recent week or a calendar month.
 
-The record of a purchase request that an employee prepares, an Approver approves and a Buyer orders, where the user asked that nobody approve their own request. A request is open until it is rejected or ordered, and an employee's own requests are the ones they created:
+The record of a purchase request that an employee prepares, an Approver approves and a Buyer orders, where the user asked that nobody approve their own request. A request is open until it is rejected or ordered, an employee's own requests are the ones they created, and an open request past its needed-by date is overdue:
 
 ```json
 {
@@ -186,7 +186,8 @@ The record of a purchase request that an employee prepares, an Approver approves
         "ordered": "buyer"
       },
       "open": { "word": "Open", "states": ["draft", "submitted", "approved"] },
-      "mine": "created_by"
+      "mine": "created_by",
+      "dates": [{ "word": "Overdue", "field": "needed_by_date", "when": "past" }]
     }
   }
 }

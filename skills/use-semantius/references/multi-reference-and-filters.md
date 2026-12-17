@@ -5,7 +5,7 @@ Three ways a model narrows or widens what a field holds: a reference filter narr
 ## Contents
 
 - [Reference filters](#reference-filters): `<table>:<field>`
-- [Filter fields](#filter-fields): the lists people work, when, the rule, the name, querying
+- [Filter fields](#filter-fields): the lists people work, when, the rule, the name, reading by a named list, querying
 - [Multi-reference fields](#multi-reference-fields): when, the definition, reading and writing
 - [Finding the records a field offers](#finding-the-records-a-field-offers): `pick-list.ts`
 
@@ -40,6 +40,7 @@ A filter field is a named condition over the records of an entity, which the pla
   ```
 
 - **The rule** compares the record's own fields with literals: `and`, `or`, `!`, `!!`, `==`, `===`, `!=`, `!==`, `<`, `<=`, `>`, `>=`, `in` with a list of literals, `var` naming a field of the record, and the date operators (`date_add`, `date_diff`, `date_part`, `date_trunc`, `to_date`, `date_format`), also over `$now` and `$today`: `{"<=": [{"var": "end_date"}, {"date_add": [{"var": "$today"}, 30, "day"]}]}`. Write a literal in the type of what it is compared with (`"10"` against a text field); no `if`, arithmetic, `cat` or dotted path. Two more forms test the reader: `{"==": [{"var": "<integer field>"}, {"var": "$user_id"}]}` (and `!=`) for "mine", and `{"in": [{"var": "<integer field>"}, {"var": "$role_ids"}]}` for "my roles' queue". Anything else is refused (`90925`, which names the part). A date it cannot evaluate for a record (`infinity`) refuses the read (`90926`).
+- **Reading by a named list.** When a request names a list of records ("my open tickets", "overdue invoices"), read the entity's filter fields before writing any condition: `read_field` with `"filters": "table_name=eq.tickets&format=eq.filter"` and `"select": "field_name,title,description"`. Match the request against each title and description, its synonyms included. Query the filter that means the whole request (`is_my_open`), or the filters whose parts together mean it (`?is_mine=eq.true&is_open=eq.true`). A filter field is the module's own definition of the list, so its condition is never written out again. Only a part no filter field holds is written as a condition, and the answer names it in one line ("open: not resolved or closed").
 - **Query it for true only, a page at a time:** `?is_expiring=eq.true&limit=25`. For the opposite, make a second filter with the inverted rule and query that one for true (`is_not_expiring`); `eq.false`, `is.true` and `is.false` can lose the index and scan the table.
 - **Name it in `select`:** a filter field is a computed column, so `select=*` leaves it out. `get_schema` reports it as `type: boolean`, `writable: false`, with its `filter`.
 - **Limits:** never required, searchable, unique, the key, a rollup, a default, or written by a computed rule (`90925`, `90907`). The format is set when the field is created and never changes. A field a filter reads cannot be deleted (`90925`); renaming it rewrites the rule.
