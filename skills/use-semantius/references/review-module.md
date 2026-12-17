@@ -186,7 +186,7 @@ Compare the module with its domain the way `build-module.md` → "Model it like 
 - a navigation order (`name_sort` on every entry) when the module's entities are steps of a process or a cycle that the default order breaks. The default lists the operational entities first, then the catalogs, then the rest, each alphabetically, so catalogs after the operational entities, or entities with no step leading to the next, are no reason for it (`data-modeling.md` → "Navigation order")
 - tasks, files or comments on an entity whose records the rules of `attachments-and-files.md` give them and that lacks them
 - a `multi-reference` on a pure junction, on the entity whose form people pick from (`multi-reference-and-filters.md`)
-- a named condition people filter by (overdue, mine), as a filter field
+- a list people work that the entity lacks as a filter field: the everyday list of a lifecycle, "mine", an approval's queue, a date that drives the work (`rbac.md` → "The access record", question 4), written with `module-rbac-setup.ts --access` from the module's access record
 - `markdown` for a `multiline` field that holds prose (a format change in place, low risk)
 - a `select_rule` where only some users should see some rows
 

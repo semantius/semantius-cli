@@ -21,14 +21,16 @@
  *          applies the module's access record (access-rules.ts) to a module that has its entities: the gate
  *          permissions, bundles, hierarchy rows, roles and grants, `access_scope: gated`, the fields the gates
  *          need, the validation rules, computed stamps and select rules, `include_hidden_rows` on the rollups
- *          those affect, and each entity's class and edit permission. Only what is missing or different is
- *          written; a generated rule is recognized by its name. Run again, it is the verification. Not for a
+ *          those affect, each entity's class and edit permission, and the filter fields of the lists the record
+ *          names. Only what is missing or different is written; a generated rule or filter field is recognized by
+ *          its name. Run again, it is the verification. Not for a
  *          `raci` module or a module with per-entity permissions.
  * Output:  first line `module_id: <id>` (`new` in a dry run), then what was created or kept
  *          per kind, the icon, the color and the role ids. For a module that has entities, the
  *          verify report follows: a `report module` line with its access_scope, one `report entity` line per entity (class, key
  *          type and prefix, view and edit permission, the names of its validation rules and computed fields, whether it has a
- *          select_rule), a `report navigation` line with the entries of the module's navigation in the order the web app
+ *          select_rule), one `report filters` line per entity with filter fields (each one's title and name), a
+ *          `report navigation` line with the entries of the module's navigation in the order the web app
  *          shows them, each with its name_sort (`navigationOrder`), one `report hierarchy` line per row whose
  *          including permission is `<slug>:*`, and one `report role` line per role of the
  *          module with its grants, then the `first line:` line, the first sentence of the final response: "Built your
@@ -48,7 +50,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { checkedPermissions, closest } from "./permission-names";
-import { NUMBER_PREFIX_RULE, PREFIX_RULE, numberPrefixProblem, prefixRuleProblem, singularsOf } from "./call-file";
+import { NUMBER_PREFIX_RULE, PREFIX_RULE, navigationOrder, numberPrefixProblem, prefixRuleProblem, singularsOf } from "./call-file";
 import { tableOf } from "./relationship-rules";
 import { planAccess, sameJson } from "./access-rules";
 
@@ -61,7 +63,7 @@ const USAGE = 'Usage: bun module-rbac-setup.ts --name "<Module Name>" --slug <mo
 const NOTHING = "Nothing created or changed.";
 // With --access, the run after one that wrote is the verification; a run that changed nothing needs no other.
 const DONE_ACCESS = "Done. Run this once more: that run is the verification.";
-const FIELD_COLUMNS = "table_name,field_name,title,format,enum_values,reference_table,reference_delete_mode,input_type,input_type_rule,filter,ctype,rollup,field_order,default_value";
+const FIELD_COLUMNS = "table_name,field_name,title,description,format,enum_values,reference_table,reference_delete_mode,input_type,input_type_rule,filter,ctype,rollup,field_order,default_value";
 const ENTITY_COLUMNS = "table_name,singular,singular_label,plural_label,label_column,entity_type,id_type,type_prefix,type_digits,id_refentity,view_permission,edit_permission,computed_fields,validation_rules,select_rule,attachable,attachables_get,name_sort,is_child";
 const MODULE_COLUMNS = "id,module_name,module_slug,description,icon_name,logo_color,domain_code,access_scope,view_permission,manage_permission,admin_permission,default_viewer_role_id,default_manager_role_id,default_admin_role_id,created_at";
 const NEXT: Record<1 | 2 | 3, string> = {
@@ -89,19 +91,6 @@ function hslToHex(h: number, s: number, l: number): string {
     return Math.round(255 * (l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, "0");
   };
   return `#${channel(0)}${channel(8)}${channel(4)}`;
-}
-
-/**
- * The entries of a module's navigation in the order the web app shows them: its entities with no parent field
- * (`is_child`) that are not attachable, sorted as text by `name_sort` followed by the plural label. An empty
- * `name_sort` takes a rank of the entity's class in its place: `10` operational, `80` catalog, `90` any other
- * (data-modeling.md, "Navigation order").
- */
-export function navigationOrder(entities: ReadonlyArray<Row>): Row[] {
-  const label = (e: Row) => String(e.plural_label || e.singular_label || e.table_name);
-  const rank = (e: Row) => (String(e.entity_type ?? "").startsWith("operational_") ? "10" : e.entity_type === "catalog" ? "80" : "90");
-  const key = (e: Row) => (isEmpty(e.name_sort) ? rank(e) : String(e.name_sort)) + label(e);
-  return entities.filter((e) => e.is_child !== true && e.attachable !== true).sort((a, b) => key(a).localeCompare(key(b), "en-US"));
 }
 
 /** A dark red, orange, green or blue shade picked by an FNV-1a hash of the slug: the same slug always gives the same color. */
@@ -446,17 +435,24 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
       }
       if (newGrants.length) await write("create_role_permission", { data: newGrants.map((r) => ({ role_id: accessRoles.find((x) => x.slug === r.slug)!.id, permission_name: r.bundle })) });
       if (gateScope || ungateScope) await write("update_module", { id: live.id, data: { access_scope: gateScope ? "gated" : "advanced" } });
-      if (plan.fields.length) await write("create_field", { data: plan.fields });
+      // A filter field comes after the fields it reads (a named person), so it goes last in the same call.
+      if (plan.fields.length || plan.filters.length) await write("create_field", { data: [...plan.fields, ...plan.filters] });
+      for (const u of plan.filterUpdates) await write("update_field", { id: u.id, data: u.data });
       for (const r of plan.rollups) await write("update_field", { id: r.id, data: { rollup: r.rollup } });
       for (const c of entityChanges) await write("update_entity", { table_name: c.table, data: c.data });
     }
-    const accessChanged = newPermissions.length + newHierarchy.length + newRoles.length + newGrants.length + plan.fields.length + plan.rollups.length + entityChanges.length > 0 || gateScope || ungateScope;
+    const accessChanged = newPermissions.length + newHierarchy.length + newRoles.length + newGrants.length + plan.fields.length + plan.filters.length + plan.filterUpdates.length + plan.rollups.length + entityChanges.length > 0 || gateScope || ungateScope;
     print(`access permissions: ${summary(o.dryRun, newPermissions.map((p) => p.permission_name), wantedPermissions.filter((p) => !newPermissions.some((x) => x.permission_name === p)))}`);
     print(`access hierarchy: ${summary(o.dryRun, newHierarchy.map(([x, y]) => `${x} includes ${y}`), plan.hierarchy.filter((h) => !newHierarchy.includes(h)).map(([x, y]) => `${x} includes ${y}`))}`);
     print(`access roles: ${summary(o.dryRun, newRoles.map((r) => `${r.role_name} (${r.slug})`), plan.roles.filter((r) => !newRoles.includes(r)).map((r) => r.slug))}`);
     print(`access grants: ${summary(o.dryRun, newGrants.map((r) => `${r.slug} holds ${r.bundle}`), plan.roles.filter((r) => !newGrants.includes(r)).map((r) => `${r.slug} holds ${r.bundle}`))}`);
     print(`access scope: ${gateScope || ungateScope ? `${o.dryRun ? "to set" : "set"} ${gateScope ? "gated" : "advanced"}` : `kept ${live.access_scope}`}`);
     print(`access fields: ${plan.fields.length ? `${o.dryRun ? "to create" : "created"} ${plan.fields.map((f) => `${f.table_name}.${f.field_name}`).join(", ")}` : "none to create"}`);
+    const filterParts = [
+      plan.filters.length ? `${o.dryRun ? "to create" : "created"} ${plan.filters.map((f) => `${f.table_name}.${f.field_name}`).join(", ")}` : "",
+      plan.filterUpdates.length ? `${o.dryRun ? "to update" : "updated"} ${plan.filterUpdates.map((u) => `${u.id} (${Object.keys(u.data).join(", ")})`).join(", ")}` : "",
+    ].filter(Boolean);
+    print(`access filters: ${filterParts.length ? filterParts.join("; ") : "none to create or update"}`);
     if (plan.rollups.length) print(`access rollups: ${o.dryRun ? "to set" : "set"} ${plan.notes.join("; ")}`);
     print(`access entities: ${entityChanges.length ? `${o.dryRun ? "to update" : "updated"} ${entityChanges.map((c) => `${c.table} (${c.keys.join(", ")})`).join(", ")}` : "kept"}`);
     if (ruleLines.length) print(`access rules: ${ruleLines.join(", ")}`);
@@ -569,7 +565,12 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
       const attached = Array.isArray(e.attachables_get) ? e.attachables_get : [];
       print(`report entity ${e.table_name}: ${e.entity_type}, key ${e.id_type}${e.type_prefix ? ` ${e.type_prefix}` : ""}${e.type_digits ? ` (${e.type_digits} digits)` : ""}, attachments: ${attached.length ? attached.join(", ") : "none"}, view ${e.view_permission}, edit ${e.edit_permission}; validation rules: ${names(e.validation_rules)}; computed fields: ${names(e.computed_fields)}; ${hasRule(e.select_rule) ? "a select_rule" : "no select_rule"}`);
     }
-    const navigation = navigationOrder(entities);
+    // The module's filter fields, by entity: the lists the final response names.
+    for (const e of entities) {
+      const filters = moduleFields.filter((f) => f.table_name === e.table_name && f.format === "filter");
+      if (filters.length) print(`report filters ${e.table_name}: ${filters.map((f) => `${f.title || f.field_name} (${f.field_name})`).join(", ")}`);
+    }
+    const navigation: Row[] = navigationOrder(entities);
     if (navigation.length) print(`report navigation: ${navigation.map((e) => `${e.plural_label || e.singular_label || e.table_name} (${isEmpty(e.name_sort) ? "no name_sort" : e.name_sort})`).join(", ")}`);
     // Notes, not warnings: choices of the model that a build makes by rule (attachments-and-files.md; data-modeling.md, "Relationships to users", "Navigation order").
     // name_sort is optional, for a module whose entities are steps of a process or a cycle; only a mix of set and empty values is a note.

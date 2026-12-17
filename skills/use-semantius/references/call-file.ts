@@ -72,7 +72,9 @@
  *     than three entities is refused, with the chain: the other `parent` fields are read from the host;
  *   - when a `parent` row is refused as a parent, one line names every other `parent` row of the payload;
  *   - a `parent` row without `reference_delete_mode: restrict` on an entity with a `workflow_state` of its own
- *     is refused: the `workflow_state` is taken from the payload, and from the host when the payload lacks it.
+ *     is refused: the `workflow_state` is taken from the payload, and from the host when the payload lacks it;
+ *   - a `create_entity` item without a `name_sort`, or with one of another width, in a module whose navigation entries
+ *     have one on the host is refused (`navigationProblems`): the module's entities are read.
  *
  * Usage:   bun call-file.ts [--check] [--raw] <tool> <file.json>
  *          --check validates the file (the permission read included) and sends nothing.
@@ -112,6 +114,49 @@ export type ReadParentFields = () => Promise<FieldRef[] | null>;
 export type ReadBases = (tables: ReadonlyArray<string>) => Promise<string[] | null>;
 /** The entities on the host whose `type_prefix` is one of `prefixes`; null when the read failed. */
 export type ReadPrefixes = (prefixes: ReadonlyArray<string>) => Promise<Array<{ table_name: string; type_prefix: string }> | null>;
+/** What the navigation order needs of an entity of a module. */
+export type NavigationInfo = { table_name: string; module_id?: number | string; name_sort?: string; is_child?: boolean; attachable?: boolean };
+/** The entities on the host of the modules among `moduleIds`; null when the read failed. */
+export type ReadModuleEntities = (moduleIds: ReadonlyArray<string>) => Promise<NavigationInfo[] | null>;
+
+/**
+ * The entries of a module's navigation in the order the web app shows them: its entities with no parent field
+ * (`is_child`) that are not attachable, sorted as text by `name_sort` followed by the plural label. An empty
+ * `name_sort` takes a rank of the entity's class in its place: `10` operational, `80` catalog, `90` any other
+ * (data-modeling.md, "Navigation order").
+ */
+export function navigationOrder<T extends Record<string, any>>(entities: ReadonlyArray<T>): T[] {
+  const label = (e: T) => String(e.plural_label || e.singular_label || e.table_name);
+  const rank = (e: T) => (String(e.entity_type ?? "").startsWith("operational_") ? "10" : e.entity_type === "catalog" ? "80" : "90");
+  const key = (e: T) => (typeof e.name_sort === "string" && e.name_sort !== "" ? e.name_sort : rank(e)) + label(e);
+  return entities.filter((e) => e.is_child !== true && e.attachable !== true).sort((a, b) => key(a).localeCompare(key(b), "en-US"));
+}
+
+/**
+ * The new entities of a `create_entity` payload in a module whose navigation entries have a `name_sort` on the host
+ * (data-modeling.md, "Navigation order"): one without a value sorts by its class rank among theirs, a place nobody
+ * chose, and one whose value has another width sorts as text among them (`100` before `90`). An attachable entity or a
+ * junction is not listed and is not checked; one that will get a parent field cannot be told apart yet, so it takes a value too.
+ */
+export function navigationProblems(items: ReadonlyArray<any>, host: ReadonlyArray<NavigationInfo>): string[] {
+  const out: string[] = [];
+  for (const e of items) {
+    if (e?.module_id === undefined || e?.module_id === null || e?.module_id === "" || e?.attachable === true) continue;
+    const entries = host.filter((x) => String(x.module_id) === String(e.module_id) && x.table_name !== e.table_name
+      && x.is_child !== true && x.attachable !== true && typeof x.name_sort === "string" && x.name_sort !== "");
+    if (!entries.length) continue;
+    const values = entries.map((x) => `${x.table_name} ${x.name_sort}`).join(", ");
+    const widths = [...new Set(entries.map((x) => String(x.name_sort).length))];
+    const value = typeof e.name_sort === "string" ? e.name_sort : "";
+    if (value === "") {
+      if (e.entity_type === "junction") continue;
+      out.push(`${e.table_name}: its module orders the navigation with name_sort (${values}), so a new entity carries one too: a value between the entries it comes between in that order (105 between 100 and 110), or ten past the last. Without one it sorts by its class rank among those values, a place nobody chose. An entity that will get a parent field is not listed, and any value of the order does for it (data-modeling.md, "Navigation order").`);
+    } else if (!widths.includes(value.length)) {
+      out.push(`${e.table_name}: name_sort "${value}" has ${value.length} characters and the module's values (${values}) have ${widths.join(" or ")}; values sort as text (100 comes before 90), so give it as many digits as theirs (data-modeling.md, "Navigation order").`);
+    }
+  }
+  return out;
+}
 
 const USAGE = "Usage: bun call-file.ts [--check] <tool> <file.json>";
 const PERMISSION_TOOLS = new Set(["create_entity", "update_entity", "create_field", "update_field"]);
@@ -1005,6 +1050,16 @@ const spawnReadEntities: ReadEntities = async (tables) => {
   try { return JSON.parse(out) as EntityInfo[]; } catch { return null; }
 };
 
+const spawnReadModuleEntities: ReadModuleEntities = async (moduleIds) => {
+  const args = JSON.stringify({ filters: `module_id=in.(${moduleIds.map(pgValue).join(",")})`, select: "table_name,module_id,name_sort,is_child,attachable", limit: 10000 });
+  const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  proc.stdin.write(args);
+  proc.stdin.end();
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) return null;
+  try { return JSON.parse(out) as NavigationInfo[]; } catch { return null; }
+};
+
 const spawnReadAttachingEntities: ReadAttachingEntities = async (attachables) => {
   const args = JSON.stringify({ select: "table_name,module_id,attachables_get", limit: 10000 });
   const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -1180,6 +1235,7 @@ export async function main(
   readEntities: ReadEntities = spawnReadEntities, readFields: ReadFields = spawnReadFields, readPrefixes: ReadPrefixes = spawnReadPrefixes,
   readFieldRefs: ReadFieldRefs = spawnReadFieldRefs, readParentFields: ReadParentFields = spawnReadParentFields,
   readBases: ReadBases = spawnReadBases, readAttachingEntities: ReadAttachingEntities = spawnReadAttachingEntities,
+  readModuleEntities: ReadModuleEntities = spawnReadModuleEntities,
 ): Promise<number> {
   // --check and --raw come first, in either order; the tool and the file follow.
   const afterFlags = argv.findIndex((a) => a !== "--check" && a !== "--raw");
@@ -1368,6 +1424,15 @@ export async function main(
     problems.push(...relationshipFileProblems(file, created, [...(hostParents ?? []), ...(hostStates ?? [])]));
   }
   if (tool === "create_entity") problems.push(...labelColumnProblems(entityItems(tool, payload)));
+  // A new entity of a module that orders its navigation with name_sort takes a value of the same width (data-modeling.md, "Navigation order").
+  const moduleIds = tool === "create_entity"
+    ? [...new Set(entityList.map((e) => e?.module_id).filter((m) => m !== undefined && m !== null && m !== "").map((m) => String(m)))]
+    : [];
+  if (moduleIds.length) {
+    const moduleEntities = await readModuleEntities(moduleIds);
+    if (!moduleEntities) problems.push("the entities of the module could not be read from the host, so the new entities were not checked against its navigation order; check the connection and run it again.");
+    else problems.push(...navigationProblems(entityList, moduleEntities));
+  }
   let checked = 0;
   if (PERMISSION_TOOLS.has(tool)) {
     const ruleNames = [...checkedPermissions(payload)];

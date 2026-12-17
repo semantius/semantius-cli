@@ -69,8 +69,6 @@ Self-contained — no other skill file needs to be read for these. They govern c
 
 The shared environment checks live in **[`../use-semantius/references/preflight.md`](../use-semantius/references/preflight.md)**; do not duplicate them. In brief: install the toolchain if missing, probe `getCurrentUser` to confirm the CLI is authenticated. This skill runs from wherever the user's CSV work happens; it needs no repository and makes no assumptions about one. This skill critically needs **Bun** (the import script runs with `bun run`); `jq` is convenient but optional.
 
-**Nothing about preflight reaches chat:** not the checks, not the org. The user sees only the setup and halt lines the shared preflight's Output discipline names.
-
 Preflight check 1 (**never `cd`**) binds this skill's helper scripts too, not only bare `semantius` commands: `create-fields.ts` and `import.ts` spawn `semantius call crud …`, a child process inherits the shell's cwd, and the CLI reads `.env` from that cwd. So every helper is run **from `<cwd>` by path** — `bun run <run-folder>/<helper>` with `<run-folder>` = `.tmp_import/run-<ts>` — never from inside the run folder; the one step that needs the run folder as its working directory is the dependency install, done as `bun add --cwd <run-folder> csv-parse`. Run from inside the run folder, the CLI never reads the session's `.env`: every field create and batch insert either fails with an auth error (exit 5) that reads like a CLI bug, or, worse, lands with whatever the global `.env` or the current host supplies. Mechanics and rationale: import-script-template.md → Workspace layout.
 
 Also confirm the CLI ships the introspection util: `semantius tools utils` must list `get_csvschema`. If it is missing, re-run the installer first.

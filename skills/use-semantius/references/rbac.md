@@ -150,13 +150,21 @@ A gate is the move into one state, its to-state. An entity with a gate is an `op
 
 #### The access record
 
-Who does what is written down before any lifecycle exists, and the gates and roles are written from it by a script, never by hand. The record is `access.json` in `.tmp_deploy`: a build passes it to `writeModel` as `access` (`data-modeling.md` → "A payload with rules is built, not typed"), and a module that already has its entities writes it with `writeAccess(".tmp_deploy", access)` from `jsonlogic-kit.ts`. `writeModel` and `call-file.ts` refuse a `workflow_state` field whose states the record does not cover, so no lifecycle is created without the decision. It answers three questions from how the leading products split the work, each for every case, never from a default:
+Who does what is written down before any lifecycle exists, and the gates and roles are written from it by a script, never by hand. The record is `access.json` in `.tmp_deploy`: a build passes it to `writeModel` as `access` (`data-modeling.md` → "A payload with rules is built, not typed"), and a module that already has its entities writes it with `writeAccess(".tmp_deploy", access)` from `jsonlogic-kit.ts`. `writeModel` and `call-file.ts` refuse a `workflow_state` field whose states the record does not cover, so no lifecycle is created without the decision. It answers four questions from how the leading products split the work and the lists they give each kind of record, each for every case, never from a default:
 
 1. **Who does the everyday work?** `"everyday"`, a person in snake_case. That person holds the module's Manager role.
 2. **Who else uses the module?** `"products"` names the leading products the module follows, and `"people"` lists every kind of person who uses them, as the products do (their user types and seats), each with who they are here: the everyday person, a key of `"roles"`, or `"outside"`. Each role has a `"title"`: a person who takes some steps ("Roles that take gates" below), or a person who does only part of the work ("Roles that do part of the work" below). A person who never signs in (a candidate, an outside customer) is `"outside"` and no role: the person who records what they did is. A kind of person of its own counts as the everyday person only with a `because`. `"people"` lists at least two kinds of person; in a module where one role does all the work (`"roles"` empty), the second is a person who never signs in (`"outside"`), or a kind of person the products count as the everyday person (`{ "by": "<everyday>", "because": "…" }`).
 3. **Who moves a record into each state?** For each entity with a `workflow_state`, every one of its states with the person who changes the record into it in the leading products: `"everyday"`'s person, or a key of `"roles"`. A state another person moves records into is a gate for that person's role; the script applies this test, so the record only says who.
+4. **Which lists do people work?** For each entity, the lists of its records that people open every day in the leading products. The script writes each list as a filter field of the entity, with its name, title, description and rule, so people pick it in the web app and agents query it (`multi-reference-and-filters.md` → "Filter fields"):
+   - `"open"`, on every entity with a `workflow_state`: its everyday list, as a word the way the title shows it (`"Open"`, `"Active"`, `"Scheduled"`) and the states its records are in while people work them or while they are in effect, never all of them. It gives `is_<word>` ("Open Purchase Requests").
+   - `"mine"`, on every entity whose records a user field makes someone's (a `"userFields"` entry, a role's `"limitedTo"`): that field, the owner or the assignee, or `created_by` for the records a person files. It gives `is_mine` ("My Purchase Requests") and, with `"open"`, `is_my_<word>` ("My Open Purchase Requests"). An entity with no `workflow_state` takes an entry for it too: `"entities": { "accounts": { "mine": "owner_user_id" } }`.
+   - Each approval gives its queue, with no key of its own: `is_to_<verb>` ("Purchase Requests to Approve"), the records in its waiting state, and, when the step's named person is on the record itself, `is_mine_to_<verb>` ("Purchase Requests for Me to Approve").
+   - `"dates"`, when a date drives the work: `{ "word": "Overdue", "field": "due_date", "when": "past" }` for a date before today (overdue, expired, end of life), or `{ "word": "Expiring", "field": "end_date", "when": "next", "days": 60 }` for a date within the next days, with the window the leading products use. Each gives `is_<word>` and, with `"mine"`, `is_my_<word>`, both limited to the `"open"` states when the entity has them.
+   - `"titles"`, only for a generated title that reads wrong: `{ "is_mine": "Assigned to Me" }`.
 
-The record of a purchase request that an employee prepares, an Approver approves and a Buyer orders, where the user asked that nobody approve their own request:
+   A single state is no list of its own (people filter `workflow_state` for it), and neither are the records of a recent week or a calendar month.
+
+The record of a purchase request that an employee prepares, an Approver approves and a Buyer orders, where the user asked that nobody approve their own request. A request is open until it is rejected or ordered, and an employee's own requests are the ones they created:
 
 ```json
 {
@@ -176,7 +184,9 @@ The record of a purchase request that an employee prepares, an Approver approves
         "approved": { "by": "approver", "approval": true, "notBy": ["created_by"], "after": ["ordered"], "namedPerson": true, "filledLater": ["po_number"], "covers": ["purchase_request_lines"] },
         "rejected": "approver",
         "ordered": "buyer"
-      }
+      },
+      "open": { "word": "Open", "states": ["draft", "submitted", "approved"] },
+      "mine": "created_by"
     }
   }
 }
@@ -184,7 +194,7 @@ The record of a purchase request that an employee prepares, an Approver approves
 
 A state is the person's key, or `{ "by": "<person>", … }` when the gate needs more. A gate that other states follow in the `workflow_state` order always needs more: `after` or `notAfter` places each of them.
 
-The record of a purchase order that an employee prepares and a Buyer issues. The gate is not an approval, so it has no waiting state, and every state after `issued` is placed: `received` and `closed` are reached only once the order was issued, `canceled` also from a draft. `suppliers`, which has no `workflow_state`, has no entry in `entities`:
+The record of a purchase order that an employee prepares and a Buyer issues. The gate is not an approval, so it has no waiting state and no queue, and every state after `issued` is placed: `received` and `closed` are reached only once the order was issued, `canceled` also from a draft. An order is open until it is closed or canceled. `suppliers`, which has no `workflow_state` and no user field, has no entry in `entities`:
 
 ```json
 {
@@ -203,7 +213,8 @@ The record of a purchase order that an employee prepares and a Buyer issues. The
         "received": "employee",
         "closed": "employee",
         "canceled": "employee"
-      }
+      },
+      "open": { "word": "Open", "states": ["draft", "issued", "received"] }
     }
   }
 }
@@ -233,6 +244,7 @@ The script refuses a record that leaves a decision open:
 - **Who else uses the module** is always answered: `"roles"` names each other kind of person, or is empty with `"onlyEveryday": "<why nobody else uses it in the leading products>"`. When no role does part of the work, `"nobodyDoesPart": "<why>"` says why nobody uses the module only to write their own records (a requester, a technician, an employee, an interviewer).
 - **A field named for a kind of person** goes to the role of that name: `interviewer_user_id` to `"interviewer"`, never to another role.
 - **A lifecycle under another name**: an enum named `status`, `state` or `stage`, or `<a word of its entity's name>_status`, `_state` or `_stage` (`job_status` on job openings), is refused, and so is a label column with such a name; the lifecycle is `workflow_state`. In a new model, `writeModel` also refuses, on an entity with no `workflow_state`, an enum named `phase`, `lifecycle`, `<…>_phase` or `<…>_lifecycle`, and one whose values are the states of a lifecycle (3 or more such as `plan`, `active`, `retired`, one of them a state that ends it).
+- **A lifecycle without its everyday list** (`"open"`), and **an entity a user field makes someone's without `"mine"`**, are refused, and so is an `"open"` that lists every state, a date list that does not read a date or date-time field, and two lists that give one name (question 4).
 - **A role that does part of the work** says what the products let it see and fill in: `"sees"` (the entities it sees besides what it writes; every other entity of the module is hidden from it) and `"fills"` (`{ "<table>": ["<field>", …] }`, the fields it fills in on each entity it writes; every other field it could enter stays with the everyday workers). A record may say `"hidden"` and `"leaves"` instead, as the requester below does; an empty one is no answer, and `"sees"` and `"fills"` are asked for.
 
 `call-file.ts` runs the same check on every `create_field` payload with a lifecycle or a user field, so a payload written without `writeModel` meets the same refusals.
@@ -245,7 +257,7 @@ Once the entities exist, one command writes the module's access from the record:
 bun "<skill-folder>/references/module-rbac-setup.ts" --slug <module-slug> --access .tmp_deploy/access.json
 ```
 
-It writes only what is missing or different, and names each write: permissions, hierarchy rows, roles and grants, the access level, the fields the gates need, the validation rules, computed stamps and `select_rule`s, `include_hidden_rows` on the rollups those affect, and each entity's class and `edit_permission`. A generated rule is recognized by its name and replaced when it differs; any other rule is kept. A live rule that holds a control of an approval or bars a person from a step, which the record would leave out or write without that check, stops it before any write; the problem names how to keep the control (`"approval"`, `"notBy"`) or drop it (delete the rule first). Run again, it is the verification: it ends `Nothing created or changed.` when the module matches the record, and `Not verified: <n> problem(s) above; fix them and run this again.` (exit 4) after any `warning:`. A problem in the record stops it before any write (exit 2). Its access summary, between `access summary:` and `end of access summary`, is the module's access in plain words ("The access summary" below). It refuses a `raci` module ("A gate in a `raci` module" below).
+It writes only what is missing or different, and names each write: permissions, hierarchy rows, roles and grants, the access level, the fields the gates need, the validation rules, computed stamps and `select_rule`s, `include_hidden_rows` on the rollups those affect, each entity's class and `edit_permission`, and the filter fields of the record's lists (`access filters:`). A generated rule or filter field is recognized by its name and replaced when it differs; any other rule or filter field is kept. A live rule that holds a control of an approval or bars a person from a step, which the record would leave out or write without that check, stops it before any write; the problem names how to keep the control (`"approval"`, `"notBy"`) or drop it (delete the rule first). Run again, it is the verification: it ends `Nothing created or changed.` when the module matches the record, and `Not verified: <n> problem(s) above; fix them and run this again.` (exit 4) after any `warning:`. A problem in the record stops it before any write (exit 2). Its access summary, between `access summary:` and `end of access summary`, is the module's access in plain words ("The access summary" below). It refuses a `raci` module ("A gate in a `raci` module" below).
 
 For each gate of the record it writes:
 
@@ -323,7 +335,7 @@ In the record, such a role has `"writes"` (the entities it writes), `"limitedTo"
     "requester": { "title": "Requester", "writes": ["tickets", "ticket_comments"], "limitedTo": { "tickets": "requested_by_user_id" },
                    "hidden": ["internal_notes"], "leaves": { "tickets": ["assigned_user_id", "priority"] } }
   },
-  "entities": {},
+  "entities": { "tickets": { "mine": "assigned_user_id" } },
   "userFields": { "tickets.assigned_user_id": { "by": "agent", "because": "a ticket is assigned to the agent who works it" } }
 }
 ```

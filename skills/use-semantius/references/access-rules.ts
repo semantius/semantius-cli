@@ -10,7 +10,8 @@
  * which makes the move a gate for that person's role (rbac.md's test, applied here). A role-change state given to the
  * everyday person needs a `because`, and every user field that names a person is accounted for (`userFields`). A step
  * is an approval only when the record marks it (`"approval": true`), and it bars a person from the step only when the
- * record names them (`"notBy"`, a four-eyes rule); a state's name decides neither.
+ * record names them (`"notBy"`, a four-eyes rule); a state's name decides neither. Each entity also names the lists
+ * people work (`open`, `mine`, `dates`), which become its filter fields (`listFilters`).
  * Everything else is derived: names, rules and messages follow `rbac.md`, whose complete rules are this file's output
  * for their examples (`scripts/access-rules.test.ts` compares the two).
  */
@@ -41,7 +42,15 @@ export type RoleSpec = {
   /** A role that does part of the work: the fields it fills in on each entity it writes (all others stay with the everyday workers). */
   fills?: Record<string, string[]>;
 };
-export type EntityAccess = { states?: Record<string, StateSpec>; create?: string[] };
+/** The everyday list of an entity's lifecycle: the states its records are in while people work them or while they are in effect. */
+export type OpenList = { word: string; states: string[] };
+/** A list a date decides: the date before today (`past`), or within the next `days` days (`next`). */
+export type DateList = { word: string; field: string; when: "past" | "next"; days?: number };
+/**
+ * An entity of the record: who moves a record into each state, the roles that may create one, and the lists people
+ * work (`open`, `mine`, `dates`, with `titles` for a generated title that reads wrong), which become filter fields.
+ */
+export type EntityAccess = { states?: Record<string, StateSpec>; create?: string[]; open?: OpenList; mine?: string; dates?: DateList[]; titles?: Record<string, string> };
 export type AccessRecord = {
   everyday?: string; roles?: Record<string, RoleSpec>; entities: Record<string, EntityAccess>;
   userFields?: Record<string, string | { by: string; because?: string }>;
@@ -64,6 +73,7 @@ export type FieldRow = {
   table_name: string; field_name: string; title?: string; format?: string; enum_values?: any[] | null;
   reference_table?: string | null; reference_delete_mode?: string | null; input_type?: string | null; relationship_label?: string | null;
   ctype?: string | null; rollup?: any; field_order?: number | null; default_value?: unknown;
+  description?: string | null; filter?: any;
 };
 
 /** Formats that stay out of a rule's emptiness test (fields.md → "Fields that apply only to some enum or boolean values"). */
@@ -88,6 +98,8 @@ const computedDefault = (f: FieldRow): boolean => {
 };
 /** A reference or parent to users whose default is the signed-in user: it names whoever writes the record, unless the writer names another. */
 const opensRecord =(f: FieldRow): boolean => (f.format === "reference" || f.format === "parent") && tableOf(f.reference_table) === "users" && SIGNED_IN_USER.test(defaultOf(f));
+/** A filter field has no column and is never written, so no rule locks it or leaves it to others. */
+const NEVER_WRITTEN = new Set(["filter"]);
 const NUMBER_FORMATS = new Set(["number", "float", "double", "integer", "int32", "int64", "rating"]);
 
 export type AccessPlan = {
@@ -99,6 +111,10 @@ export type AccessPlan = {
   roles: Array<{ key: string; slug: string; role_name: string; description: string; bundle: string }>;
   gated: boolean;
   fields: FieldRow[];
+  /** The filter fields of the record's lists that the module lacks, created after `fields`, which they may read. */
+  filters: FieldRow[];
+  /** A filter field of the record's lists whose rule, title or description differs, by `<table>.<field>`. */
+  filterUpdates: Array<{ id: string; data: Partial<FieldRow> }>;
   rollups: Array<{ id: string; rollup: any }>;
   entities: Map<string, { entity_type?: string; edit_permission?: string; validation_rules?: any[]; computed_fields?: any[]; select_rule?: unknown }>;
   accessSummary: string;
@@ -153,6 +169,10 @@ const RESERVED = new Set(["viewer", "manager", "admin", "read", "manage"]);
 const GATE_KEYS = new Set(["by", "takenBy", "because", "verb", "after", "notAfter", "waiting", "namedPerson", "filledLater", "covers", "approval", "notBy"]);
 const ROLE_KEYS = new Set(["title", "seesOnlyNamed", "writes", "limitedTo", "hidden", "leaves", "sees", "fills"]);
 const RECORD_KEYS = new Set(["products", "people", "everyday", "roles", "entities", "userFields", "onlyEveryday", "nobodyDoesPart"]);
+const ENTITY_KEYS = ["states", "create", "open", "mine", "dates", "titles"];
+/** A list's word as its title shows it: letters, spaces and hyphens ("Open", "Active", "End-of-life"). */
+const LIST_WORD = /^[A-Za-z][A-Za-z -]*$/;
+const LISTS = 'rbac.md, "The access record", question 4';
 /** User-field names that say what a person did or holds, not which kind of person they are. */
 const GENERIC_PERSON = /(_by|^owner|^assigned|^assignee|^responsible|^user|^member|^contact|^primary_contact|^point_of_contact|^account_owner)$/;
 const enumValues = (f: FieldRow | undefined): string[] =>
@@ -256,8 +276,28 @@ function shapeParts(record: unknown): { all: string[]; blocking: string[] } {
   }
   for (const [table, entity] of Object.entries(isMap(r.entities) ? r.entities : {})) {
     if (!entity || typeof entity !== "object") { out.push(`${table}: { "states": { … } }`); continue; }
-    for (const k of Object.keys(entity)) if (!["states", "create"].includes(k)) out.push(`${table}: unknown key "${k}" (the keys are states and create)`);
+    for (const k of Object.keys(entity)) if (!ENTITY_KEYS.includes(k)) out.push(`${table}: unknown key "${k}" (the keys are ${listOf(ENTITY_KEYS, "and")})`);
     if (entity.create !== undefined && (!isList(entity.create) || !entity.create.length)) out.push(`${table}: "create" lists the roles that may create a record`);
+    const word = (w: unknown) => typeof w === "string" && LIST_WORD.test(w.trim()) && !/^(my|mine)\b/i.test(w.trim());
+    const wordRule = 'a word as the title shows it, in letters, spaces and hyphens ("Open", "Active", "Overdue", "End-of-life"); the setup adds "My" itself';
+    const open: any = entity.open;
+    if (open !== undefined && (!isMap(open) || !word(open.word) || !isList(open.states) || !open.states.length || Object.keys(open).some((k) => !["word", "states"].includes(k)))) {
+      out.push(`${table}: "open" is { "word": "<${wordRule}>", "states": ["<state>", …] }, the states its records are in while people work them or while they are in effect`);
+    }
+    if (entity.mine !== undefined && (typeof entity.mine !== "string" || !ROLE_KEY.test(entity.mine))) out.push(`${table}: "mine" names the user field that makes a record someone's ("owner_user_id", "assigned_user_id"), or "created_by"`);
+    if (entity.dates !== undefined && !Array.isArray(entity.dates)) out.push(`${table}: "dates" is a list: [{ "word": "Overdue", "field": "<date field>", "when": "past" }, …]`);
+    for (const [i, d] of (Array.isArray(entity.dates) ? entity.dates : []).entries()) {
+      const at = `${table}: "dates" item ${i + 1}`;
+      if (!isMap(d)) { out.push(`${at} is { "word": "<word>", "field": "<date field>", "when": "past" } or { …, "when": "next", "days": <n> }`); continue; }
+      const x: any = d;
+      for (const k of Object.keys(x)) if (!["word", "field", "when", "days"].includes(k)) out.push(`${at}: unknown key "${k}" (the keys are word, field, when and days)`);
+      if (!word(x.word)) out.push(`${at}: "word" is ${wordRule}`);
+      if (typeof x.field !== "string" || !ROLE_KEY.test(x.field)) out.push(`${at}: "field" names a date or date-time field of ${table}`);
+      if (x.when !== "past" && x.when !== "next") out.push(`${at}: "when" is "past" (the date is before today: overdue, expired, end of life) or "next" (the date is within the next "days" days: due soon, expiring, upcoming)`);
+      else if (x.when === "next" && !(Number.isInteger(x.days) && x.days >= 1 && x.days <= 3650)) out.push(`${at}: a "next" list says how many days ahead it looks, "days": 1 to 3650, as the leading products set it (60 for contracts, 7 for interviews)`);
+      else if (x.when === "past" && x.days !== undefined) out.push(`${at}: a "past" list takes no "days": it holds every record whose date is before today`);
+    }
+    if (entity.titles !== undefined && (!isMap(entity.titles) || Object.values(entity.titles).some((t) => typeof t !== "string" || !t.trim()))) out.push(`${table}: "titles" gives a generated filter field a title of its own: { "<field>": "<title>" }`);
     if (entity.states !== undefined && !isMap(entity.states)) { out.push(`${table}: "states" is an object: { "<state>": "<person>" }`); continue; }
     for (const [state, value] of Object.entries(entity.states ?? {})) {
       const where = `${table}.${state}`;
@@ -362,7 +402,7 @@ function normalizeRoles(record: AccessRecord, byTable: Map<string, EntityRow>, f
         const stamped = new Set(Object.entries(record.entities?.[t]?.states ?? {}).filter(([, s]) => isGate(s) && gateKind(s) === "approval").flatMap(([state]) => [`${state}_by_user_id`, `${state}_at`]));
         const own = r.limitedTo?.[t];
         const up = new Set((fieldsOf.get(t) ?? []).filter((f) => isRelationship(f) && tableOf(f.reference_table) && (writes.includes(tableOf(f.reference_table)) || Object.keys(r.limitedTo ?? {}).includes(tableOf(f.reference_table)))).map((f) => f.field_name));
-        const kept = (fieldsOf.get(t) ?? []).filter((f) => !["id", "created_at", "updated_at", WS].includes(f.field_name) && !["id", "audit", "rollup", "computed"].includes(String(f.ctype ?? ""))
+        const kept = (fieldsOf.get(t) ?? []).filter((f) => !NEVER_WRITTEN.has(f.format ?? "") && !["id", "created_at", "updated_at", WS].includes(f.field_name) && !["id", "audit", "rollup", "computed", "filter"].includes(String(f.ctype ?? ""))
           && !f.rollup?.link_field && !computedNames.has(f.field_name) && f.field_name !== own && !up.has(f.field_name) && !(fills[t] ?? []).includes(f.field_name)
           && !stamped.has(f.field_name) && !(f.field_name === e?.label_column && computedNames.has(f.field_name)));
         if (kept.length) leaves[t] = kept.map((f) => f.field_name);
@@ -538,7 +578,8 @@ function resolveGates(c: Ctx): Gate[] {
   for (const [table, entity] of Object.entries(c.record.entities ?? {})) {
     if (!c.byTable.has(table)) { c.problems.push(`${table}: not an entity of this module`); continue; }
     const values = enumValues(fieldOf(c, table, WS));
-    if (entity.states && !fieldOf(c, table, WS)) c.problems.push(`${table}: lists states, but the entity has no workflow_state`);
+    // An entity with no lifecycle may still have an entry, for its lists ("mine", "dates").
+    if (entity.states && Object.keys(entity.states).length && !fieldOf(c, table, WS)) c.problems.push(`${table}: lists states, but the entity has no workflow_state`);
     for (const key of entity.create ?? []) if (key !== "admin" && !c.record.roles?.[key]) c.problems.push(`${table}: "create" names ${key}, which is not in "roles"`);
     let approvals = 0;
     for (const state of values) {
@@ -730,12 +771,162 @@ function leftDefaultProblems(c: Ctx): string[] {
   return out;
 }
 
+/** The words people and agents search a list by, besides its own word. */
+const LIST_SYNONYMS: Record<"open" | "mine" | "queue" | "past" | "next", string[]> = {
+  open: ["open", "active", "current", "in progress", "not closed"],
+  mine: ["mine", "my records", "assigned to me", "owned by me"],
+  queue: ["pending", "awaiting", "waiting", "queue"],
+  past: ["overdue", "past due", "late", "expired"],
+  next: ["upcoming", "due soon", "coming up", "expiring"],
+};
+/** A word as the first word of a title: "active" → "Active", "End-of-life" stays. */
+const titleWord = (w: string) => cap(w.trim());
+/** A verb phrase in a title: "send_back" → "Send Back". */
+const titleVerb = (verb: string) => words(verb).split(" ").map(cap).join(" ");
+
+type ListFilter = { field_name: string; title: string; description: string; rule: L };
+
+/**
+ * The filter fields of an entity's lists, in order (`rbac.md` → "The access record", question 4):
+ * - `is_<open word>`: the everyday list, a record in one of `open.states`;
+ * - `is_mine` and `is_my_<open word>`: the record's `mine` field is the reader, and that while it is in the everyday list;
+ * - for each approval gate, `is_to_<verb>`: the record waits in the approval's waiting state; with a named person on the
+ *   record itself, `is_mine_to_<verb>`: and it names the reader;
+ * - for each date list, `is_<word>`: the date is before today (`past`) or within the next `days` days (`next`), while the
+ *   record is in the everyday list when the entity has one; with `mine`, `is_my_<word>`: and the record is the reader's.
+ * A date-time field is compared with the moment (`$now`), a date with the day (`$today`). `titles` replaces a title.
+ */
+function listFilters(c: Ctx, table: string, entity: EntityAccess, gates: Gate[]): ListFilter[] {
+  const out: ListFilter[] = [];
+  const Plural = c.byTable.get(table)?.plural_label ?? cap(table.replace(/_/g, " "));
+  const titleOf = (field: string) => (fieldOf(c, table, field)?.title ?? field.replace(/(_user)?_id$/, "").replace(/_/g, " ")).toLowerCase();
+  const synonyms = (kind: keyof typeof LIST_SYNONYMS, word = "") => LIST_SYNONYMS[kind].filter((s) => s !== word.trim().toLowerCase()).join(", ");
+  const one = (parts: L[]): L => (parts.length === 1 ? parts[0] : AND(...parts));
+  const add = (field_name: string, title: string, description: string, parts: L[]) =>
+    out.push({ field_name, title: entity.titles?.[field_name] ?? title, description, rule: one(parts) });
+
+  const open = entity.open && Array.isArray(entity.open.states) && entity.open.states.length ? entity.open : undefined;
+  const openRule = open ? [isOneOf(V(WS), open.states)] : [];
+  const openWords = open ? `whose state is ${listOf(open.states.map((s) => stateLabel(c, table, s)), "or")}` : "";
+  const mine = typeof entity.mine === "string" && entity.mine ? entity.mine : undefined;
+  const mineRule = mine ? [EQ(V(mine), USER)] : [];
+  const mineWords = mine ? (mine === CREATOR ? "created by the signed-in user" : `whose ${titleOf(mine)} is the signed-in user`) : "";
+
+  if (open) {
+    const name = snake(open.word);
+    add(`is_${name}`, `${titleWord(open.word)} ${Plural}`, `${Plural} ${openWords}. Synonyms: ${synonyms("open", open.word)}.`, openRule);
+  }
+  if (mine) {
+    add("is_mine", `My ${Plural}`, `${Plural} ${mineWords}. Synonyms: ${synonyms("mine")}.`, mineRule);
+    if (open) {
+      add(`is_my_${snake(open.word)}`, `My ${titleWord(open.word)} ${Plural}`, `${Plural} ${openWords}, ${mineWords}. Synonyms: my ${open.word.trim().toLowerCase()} ${Plural.toLowerCase()}, ${synonyms("mine")}.`, [...openRule, ...mineRule]);
+    }
+  }
+  for (const g of gates.filter((x) => x.table === table && x.kind === "approval" && x.spec.waiting)) {
+    const verb = words(g.spec.verb);
+    const waiting = stateLabel(c, table, g.spec.waiting!);
+    const waits = EQ(V(WS), g.spec.waiting!);
+    add(`is_to_${g.spec.verb}`, `${Plural} to ${titleVerb(g.spec.verb)}`, `${Plural} waiting in ${waiting} for someone to ${verb} them. Synonyms: ${synonyms("queue")}, to ${verb}.`, [waits]);
+    if (g.named && !g.named.chain.length) {
+      const who = roleTitle(c, g.spec.takenBy[0]).toLowerCase();
+      add(`is_mine_to_${g.spec.verb}`, `${Plural} for Me to ${titleVerb(g.spec.verb)}`, `${Plural} waiting in ${waiting} whose ${who} is the signed-in user. Synonyms: waiting for me, my queue, mine to ${verb}.`, [waits, EQ(V(g.named.field), USER)]);
+    }
+  }
+  for (const d of Array.isArray(entity.dates) ? entity.dates : []) {
+    if (!d || typeof d.word !== "string" || typeof d.field !== "string") continue;
+    const name = snake(d.word);
+    const at = fieldOf(c, table, d.field)?.format === "date-time" ? "$now" : "$today";
+    const date = d.when === "next"
+      ? [{ ">=": [V(d.field), V(at)] }, { "<=": [V(d.field), { date_add: [V(at), d.days, "day"] }] }]
+      : [{ "<": [V(d.field), V(at)] }];
+    const dateWords = d.when === "next" ? `whose ${titleOf(d.field)} is within the next ${d.days} day${d.days === 1 ? "" : "s"}` : `whose ${titleOf(d.field)} is before ${at === "$now" ? "now" : "today"}`;
+    const kind = d.when === "next" ? "next" : "past";
+    const whileOpen = open ? `, while ${listOf(open.states.map((s) => stateLabel(c, table, s)), "or")}` : "";
+    add(`is_${name}`, `${titleWord(d.word)} ${Plural}`, `${Plural} ${dateWords}${whileOpen}. Synonyms: ${synonyms(kind, d.word)}.`, [...date, ...openRule]);
+    if (mine) {
+      add(`is_my_${name}`, `My ${titleWord(d.word)} ${Plural}`, `${Plural} ${dateWords}${whileOpen}, ${mineWords}. Synonyms: my ${d.word.trim().toLowerCase()} ${Plural.toLowerCase()}, ${synonyms(kind, d.word)}.`, [...date, ...openRule, ...mineRule]);
+    }
+  }
+  return out;
+}
+
+/**
+ * The record's lists against the model (`rbac.md` → "The access record", question 4): every lifecycle names its
+ * everyday list (`open`) from its own states, and not all of them; an entity a user field makes someone's (a `userFields`
+ * entry, a role's `limitedTo`) names that field in `mine`; `mine` is a user field, `created_by`, or a field the setup
+ * makes (a named person, a `limitedTo` field); a date list reads a date or date-time field; each generated name is unique,
+ * fits the platform, and is no field of another format; `titles` names generated fields only. A field the model does not
+ * hold is only named when the model holds fields of that entity, so a payload of some entities is not refused for others.
+ */
+function listProblems(c: Ctx, raw: AccessRecord, gates: Gate[]): string[] {
+  const out: string[] = [];
+  const entities = c.record.entities ?? {};
+  const owners = new Map<string, string[]>();
+  const own = (t: string, f: string) => {
+    if (!c.byTable.has(t)) return;
+    if (!owners.has(t)) owners.set(t, []);
+    if (!owners.get(t)!.includes(f)) owners.get(t)!.push(f);
+  };
+  for (const id of Object.keys(raw.userFields ?? {})) {
+    const [t, f] = id.split(".");
+    if (t && f) own(t, f);
+  }
+  for (const r of Object.values(raw.roles ?? {})) for (const [t, f] of Object.entries(r?.limitedTo ?? {})) if (typeof f === "string") own(t, f);
+  for (const [t, fs] of owners) {
+    if (entities[t]?.mine !== undefined) continue;
+    out.push(`${t}: ${listOf(fs, "and")} ${fs.length === 1 ? "says" : "say"} whose ${pluralOf(c, t)} they are, so people work a list of their own: name the field that makes a record someone's (the owner or the assignee, as the leading products' "My ${c.byTable.get(t)?.plural_label ?? t}" list reads it) in "entities": { "${t}": { "mine": "<field>" } }, or "created_by" for the records a person files; the setup writes "My" lists from it (${LISTS})`);
+  }
+  for (const [table, entity] of Object.entries(entities)) {
+    if (!c.byTable.has(table)) continue;
+    const values = enumValues(fieldOf(c, table, WS));
+    const known = c.fieldsOf.has(table);
+    const hasStates = !!entity.states && Object.keys(entity.states).length > 0;
+    const open = entity.open;
+    if (hasStates && !open) {
+      out.push(`${table}: name its everyday list, the states its records are in while people work them or while they are in effect: "open": { "word": "<Open, Active, Scheduled, …>", "states": ["<state>", …] }. The setup writes it as the filter field is_<word>, with its "My" and date versions (${LISTS})`);
+    }
+    if (open && Array.isArray(open.states)) {
+      if (!hasStates && !fieldOf(c, table, WS)) out.push(`${table}: "open" lists states, but ${table} has no workflow_state; a list without a lifecycle is "mine" or a date list`);
+      else if (values.length) {
+        const unknown = open.states.filter((s) => !values.includes(s));
+        if (unknown.length) out.push(`${table}: "open" names ${listOf(unknown, "and")}, which ${unknown.length === 1 ? "is not a state" : "are not states"} of ${table} (${values.join(", ")})`);
+        else if (values.every((s) => open.states.includes(s))) out.push(`${table}: "open" lists every state, so its list holds every record; list only the states its records are in while people work them or while they are in effect, and leave out the states that end its lifecycle`);
+      }
+    }
+    if (typeof entity.mine === "string" && entity.mine !== CREATOR) {
+      const made = new Set([
+        ...gates.filter((g) => g.table === table && g.named && !g.named.chain.length).map((g) => g.named!.field),
+        ...Object.values(raw.roles ?? {}).map((r) => r?.limitedTo?.[table]).filter((f): f is string => typeof f === "string"),
+      ]);
+      const f = fieldOf(c, table, entity.mine);
+      if (f && !(isRelationship(f) && tableOf(f.reference_table) === "users")) out.push(`${table}: "mine" names ${entity.mine}, which is not a reference to users; name the user field that makes a record someone's, or "created_by"`);
+      else if (!f && known && !made.has(entity.mine)) out.push(`${table}: "mine" names ${entity.mine}, which is not a field of ${table}; name the user field that makes a record someone's, or "created_by"`);
+    }
+    for (const d of Array.isArray(entity.dates) ? entity.dates : []) {
+      if (!d || typeof d.field !== "string") continue;
+      const f = fieldOf(c, table, d.field);
+      if (f && !["date", "date-time"].includes(f.format ?? "")) out.push(`${table}: the date list "${d.word}" reads ${d.field}, a ${f.format} field; it reads a date or date-time field`);
+      else if (!f && known) out.push(`${table}: the date list "${d.word}" reads ${d.field}, which is not a field of ${table}`);
+    }
+    const names = listFilters(c, table, entity, gates).map((x) => x.field_name);
+    const twice = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
+    if (twice.length) out.push(`${table}: its lists give the filter field${twice.length === 1 ? "" : "s"} ${listOf(twice, "and")} twice; give each list a word of its own`);
+    for (const n of new Set(names)) {
+      if (n.length > 63) out.push(`${table}: the filter field ${n} is longer than 63 characters (90276); use a shorter word`);
+      const live = fieldOf(c, table, n);
+      if (live && live.format !== "filter") out.push(`${table}: a list gives the filter field ${n}, but ${table}.${n} is a ${live.format} field, and a field's format never changes; give the list another word`);
+    }
+    for (const k of Object.keys(entity.titles ?? {})) if (!names.includes(k)) out.push(`${table}: "titles" names ${k}, which its lists do not give (${names.join(", ") || "none"})`);
+  }
+  return out;
+}
+
 /**
  * The module's access as the record says it should be, against the module's entities and fields (live, or a new
  * model). `problems` lists what is wrong with the record; when there is any, nothing else is filled in.
  */
 export function planAccess(input: { slug: string; moduleName: string; record: unknown; entities: ReadonlyArray<EntityRow>; fields: ReadonlyArray<FieldRow>; otherRollups?: ReadonlyArray<{ id: string; table_name: string; rollup: any }> }): AccessPlan {
-  const plan: AccessPlan = { problems: [], warnings: [], notes: [], permissions: [], hierarchy: [], roles: [], gated: false, fields: [], rollups: [], entities: new Map(), accessSummary: "", takers: [] };
+  const plan: AccessPlan = { problems: [], warnings: [], notes: [], permissions: [], hierarchy: [], roles: [], gated: false, fields: [], filters: [], filterUpdates: [], rollups: [], entities: new Map(), accessSummary: "", takers: [] };
   const shape = shapeParts(input.record);
   plan.problems.push(...shape.all);
   // A record whose only problems of shape are open answers (who uses the module) is still checked against the model,
@@ -755,7 +946,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
   const c: Ctx = { slug: input.slug, moduleName: input.moduleName, record, byTable, fieldsOf, problems: plan.problems };
   plan.problems.push(...coverageProblems(record, lifecyclesOf(input.fields).filter((l) => byTable.has(l.table))));
   const gates = resolveGates(c);
-  plan.problems.push(...userFieldProblems(c, raw, gates), ...leftDefaultProblems(c));
+  plan.problems.push(...userFieldProblems(c, raw, gates), ...leftDefaultProblems(c), ...listProblems(c, raw, gates));
   if (plan.problems.length) return plan;
 
   const { slug } = c;
@@ -803,6 +994,23 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     }
   }
   const allFields = (table: string) => [...(fieldsOf.get(table) ?? []), ...plan.fields.filter((f) => f.table_name === table)];
+
+  // ---------- the lists people work, as filter fields (rbac.md, "The access record", question 4) ----------
+  // A missing one is created after the fields above, which it may read; one whose rule, title or description differs is updated.
+  for (const [table, entity] of Object.entries(record.entities ?? {})) {
+    for (const f of listFilters(c, table, entity, gates)) {
+      const want = { title: f.title, description: f.description, filter: { filter: f.rule } };
+      const live = fieldOf(c, table, f.field_name);
+      if (!live) {
+        const orders = [...allFields(table), ...plan.filters.filter((x) => x.table_name === table)].map((x) => x.field_order ?? 0).filter((n) => n < 900000);
+        plan.filters.push({ table_name: table, field_name: f.field_name, format: "filter", ...want, field_order: Math.max(0, ...orders) + 10 });
+        continue;
+      }
+      const data: Partial<FieldRow> = {};
+      for (const k of ["title", "description", "filter"] as const) if (!sameJson(live[k] ?? undefined, want[k])) (data as any)[k] = want[k];
+      if (Object.keys(data).length) plan.filterUpdates.push({ id: `${table}.${f.field_name}`, data });
+    }
+  }
 
   // ---------- the gate's check (rbac.md, "Controls on a gate") ----------
   /** Reads the named person's parent chain from `from` (a binding) or from the record, then `body`; a parent that reads as null admits only an admin. */
@@ -902,7 +1110,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     for (const g of gatesOn(table).filter((x) => x.kind === "approval")) {
       const lock = [g.spec.waiting!, g.state, ...g.spec.after];
       const computedNames = new Set([...(byTable.get(table)?.computed_fields ?? []).map((x: any) => String(x?.name ?? "").split(".")[0]), ...(stampsOf.get(table) ?? []).map((x) => x.name)]);
-      const locked = allFields(table).filter((f) => !["id", "created_at", "updated_at", WS].includes(f.field_name) && f.ctype !== "rollup" && !f.rollup?.link_field
+      const locked = allFields(table).filter((f) => !NEVER_WRITTEN.has(f.format ?? "") && !["id", "created_at", "updated_at", WS].includes(f.field_name) && f.ctype !== "rollup" && !f.rollup?.link_field
         && !computedNames.has(f.field_name) && !(g.spec.filledLater ?? []).includes(f.field_name) && f.ctype !== "audit" && f.ctype !== "id");
       const recaller = g.spec.notBy?.length ? listOf(barredPeople(g)) : `anyone who may edit ${pluralOf(c, table)}`;
       add(table, `lock_${g.spec.waiting}_${singSnake}`,
@@ -915,7 +1123,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       const b = bindingOf(fk), ob = `old_${b}`;
       const lock = [g.spec.waiting!, g.state, ...g.spec.after];
       const computedNames = new Set((byTable.get(table)?.computed_fields ?? []).map((x: any) => String(x?.name ?? "").split(".")[0]));
-      const others = allFields(table).filter((f) => f.field_name !== fk && !["id", "created_at", "updated_at"].includes(f.field_name) && f.ctype !== "rollup" && !f.rollup?.link_field && !computedNames.has(f.field_name) && f.ctype !== "audit" && f.ctype !== "id");
+      const others = allFields(table).filter((f) => f.field_name !== fk && !NEVER_WRITTEN.has(f.format ?? "") && !["id", "created_at", "updated_at"].includes(f.field_name) && f.ctype !== "rollup" && !f.rollup?.link_field && !computedNames.has(f.field_name) && f.ctype !== "audit" && f.ctype !== "id");
       const parentSing = singularOf(c, g.table);
       add(table, `lock_${table}_of_${g.spec.waiting}_${snake(byTable.get(g.table)?.singular_label ?? g.table)}`,
         `Only an admin, or someone who may ${words(g.spec.verb)} the ${parentSing}, can change the ${pluralOf(c, table)} of ${a(`${listOf(lock.map((s) => stateLabel(c, g.table, s)))} ${parentSing}`)}.`,

@@ -12,9 +12,10 @@
  * accept and then get wrong: an empty variable name, a permission name that is a role name, a rule code outside
  * class 99, a repeated rule code or name. `composedLabel` builds the label of a record its related records name.
  *
- * A build writes its model with `writeModel(".tmp_deploy", { entities, fields, access, relationships })`: it checks
- * the entities, the fields, the access record and the relationship record together (`modelProblems`), names every
- * problem, and writes `entities.json`, `fields.json`, `access.json` and `relationships.json` only when there is none.
+ * A build writes its model with `writeModel(".tmp_deploy", { entities, fields, access, relationships, navigation })`: it
+ * checks the entities, the fields, the access record, the relationship record and the navigation order together
+ * (`modelProblems`, `navigationSorts`), names every problem, and writes `entities.json` (with each `name_sort` the
+ * navigation order gives), `fields.json`, `access.json` and `relationships.json` only when there is none.
  * The access record says who moves a record into each state of each `workflow_state` (`access-rules.ts`);
  * `module-rbac-setup.ts --access` writes the gates and roles from it once the entities exist. The relationship record
  * holds the facts that decide each relationship field's format (`relationship-rules.ts`). For a module that already
@@ -24,7 +25,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecycleValueProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
-import { FIELD_FORMATS as FORMATS, attachProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
+import { FIELD_FORMATS as FORMATS, attachProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
 import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
 
 export type Logic = unknown;
@@ -285,10 +286,11 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  *   is not its field's, and every other problem of that record (`relationship-rules.ts`);
  * - a chain of `parent` relationships with more than three entities;
  * - every other `parent` field, in one line, when one is refused as a parent;
- * - a `parent` field without `restrict` on an entity with a `workflow_state` of its own.
+ * - a `parent` field without `restrict` on an entity with a `workflow_state` of its own;
+ * - when `navigation` is passed, every problem of it (`navigationSorts`); `writeModel` also refuses a model without it.
  * A field whose entity is not in `entities` is checked by `call-file.ts` alone, except against the relationship record.
  */
-export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord): string[] {
+export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord, navigation?: Navigation): string[] {
   const byTable = new Map<string, any>(entities.filter((e) => typeof e?.table_name === "string").map((e) => [e.table_name, e]));
   const out = [
     ...keyProblems("create_entity", entities), ...keyProblems("create_field", fields),
@@ -332,6 +334,7 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   out.push(...accessProblems(entities, fields, access));
   out.push(...relationshipProblems(fields, relationships, access, "relationships (writeModel)"));
   out.push(...parentChainProblems(fields), ...otherParentProblems(fields, relationships, access), ...cascadeProblems(fields));
+  if (navigation !== undefined) out.push(...navigationSorts(entities, fields, navigation).problems);
   return out;
 }
 
@@ -371,6 +374,63 @@ function accessProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>
   }
   const slug = String(entities.find((e) => typeof e?.view_permission === "string")?.view_permission ?? "module:read").split(":")[0];
   return planAccess({ slug, moduleName: "", record: access, entities, fields }).problems.map((p) => `access: ${p}`);
+}
+
+/**
+ * The navigation order of a new model (data-modeling.md, "Navigation order"): the table names of the steps of a process
+ * or a cycle in their order, `"default"` when the entities are not steps of one, or `"alphabetical"` only when the user
+ * asked for it.
+ */
+export type Navigation = "default" | "alphabetical" | ReadonlyArray<string>;
+
+/**
+ * The entities of a new model that the navigation lists: no `parent` field of their own or of a base in the model, and
+ * not attachable.
+ */
+export function navigationEntries(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>): any[] {
+  const byTable = new Map<string, any>(entities.filter((e) => typeof e?.table_name === "string").map((e) => [e.table_name, e]));
+  const parents = new Set(fields.filter((f) => f?.format === "parent").map((f) => String(f.table_name)));
+  const isChild = (e: any, seen = new Set<string>()): boolean => {
+    if (!e || seen.has(e.table_name)) return false;
+    seen.add(e.table_name);
+    return parents.has(e.table_name) || (typeof e.id_refentity === "string" && isChild(byTable.get(e.id_refentity), seen));
+  };
+  return [...byTable.values()].filter((e) => e.attachable !== true && !isChild(e));
+}
+
+/**
+ * The `name_sort` of each entity of a new model, by table name, from its `navigation`, with the problems that stop it:
+ * none for `"default"`; `100` on every entry for `"alphabetical"`; for a list of steps, `100`, `110`, `120`, … on the
+ * steps in their order, then on the other entries in the order the default gives them. An entity the navigation does not
+ * list gets none, and an entity item that carries a `name_sort` of its own is a problem: `writeModel` sets it.
+ */
+export function navigationSorts(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, navigation: unknown): { sorts: Map<string, string>; problems: string[] } {
+  const sorts = new Map<string, string>();
+  const how = `pass navigation: ["<step table>", …] with the steps of a process or a cycle in the order of the confirmed list, or navigation: "default" when the entities are not steps of one; "alphabetical" only when the user asked for it (data-modeling.md, "Navigation order")`;
+  const problems = entities.filter((e) => e?.name_sort !== undefined)
+    .map((e) => `${e.table_name}: carries name_sort, which writeModel sets from navigation; leave it out of the entity and ${how}.`);
+  if (navigation === undefined) return { sorts, problems: [...problems, `navigation is missing: say whether the module's entities are steps of a process or a cycle; ${how}.`] };
+  if (navigation === "default") return { sorts, problems };
+  const entries = navigationEntries(entities, fields);
+  if (navigation === "alphabetical") {
+    for (const e of entries) sorts.set(e.table_name, "100");
+    return { sorts, problems };
+  }
+  if (!Array.isArray(navigation) || navigation.some((t) => typeof t !== "string")) return { sorts, problems: [...problems, `navigation is ${JSON.stringify(navigation)}; ${how}.`] };
+  const listed = new Set(entries.map((e) => e.table_name));
+  const tables = new Set(entities.map((e) => e?.table_name));
+  for (const t of navigation) {
+    if (!tables.has(t)) problems.push(`navigation names ${t}, which is not an entity of this model; name the steps by their table names.`);
+    else if (!listed.has(t)) problems.push(`navigation names ${t}, which the navigation does not list (it has a parent field or is attachable, so it is opened from another record); leave it out of navigation.`);
+  }
+  const repeated = navigation.filter((t, i) => navigation.indexOf(t) !== i);
+  if (repeated.length) problems.push(`navigation names ${[...new Set(repeated)].join(", ")} more than once; each step comes once.`);
+  if (navigation.length < 2) problems.push(`navigation names ${navigation.length} step(s); a process or a cycle has at least two, so pass navigation: "default".`);
+  if (problems.length) return { sorts, problems };
+  const steps = navigation.map((t) => entries.find((e) => e.table_name === t));
+  const rest = navigationOrder(entries.filter((e) => !navigation.includes(e.table_name)).map((e) => ({ ...e, name_sort: "" })));
+  [...steps, ...rest].forEach((e, i) => sorts.set(e.table_name, String(100 + 10 * i)));
+  return { sorts, problems };
 }
 
 /** Writes a module's access record as `access.json` in `dir`, for a module that already has its entities. */
@@ -419,14 +479,17 @@ export function junctionLabels(entities: ReadonlyArray<any>, fields: ReadonlyArr
 
 /**
  * Writes a new model's payloads into `dir` once `modelProblems` finds nothing: `entities.json` (or `entities-1.json`,
- * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), `labels.json` when a
- * multi-reference reads through a junction of the model (its label field made optional), `fields.json` in the order
- * `orderFields` gives, `access.json` when the model has an access record, and `relationships.json` when it
- * has a relationship record. Throws, naming every problem, and writes nothing otherwise.
+ * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), with each entity's `name_sort`
+ * from `navigation`, `labels.json` when a multi-reference reads through a junction of the model (its label field made
+ * optional), `fields.json` in the order `orderFields` gives, `access.json` when the model has an access record, and
+ * `relationships.json` when it has a relationship record. `navigation` is required: the steps of a process or a cycle,
+ * `"default"` or `"alphabetical"` (`navigationSorts`). Throws, naming every problem, and writes nothing otherwise.
  */
-export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord }): void {
-  const problems = modelProblems(model.entities, model.fields, model.access, model.relationships);
+export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord; navigation: Navigation }): void {
+  const { sorts, problems: navigationProblems } = navigationSorts(model.entities, model.fields, model.navigation);
+  const problems = [...modelProblems(model.entities, model.fields, model.access, model.relationships), ...navigationProblems];
   if (problems.length) throw new Error(`writeModel ${dir}: nothing written, ${problems.length} problem(s):\n  - ${problems.join("\n  - ")}`);
+  model = { ...model, entities: model.entities.map((e) => (sorts.has(e.table_name) ? { ...e, name_sort: sorts.get(e.table_name) } : e)) };
   const tables = new Set(model.entities.map((e) => e.table_name));
   const level = new Map<string, number>();
   const levelOf = (e: any, seen = new Set<string>()): number => {
@@ -464,6 +527,10 @@ export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; f
     writeFileSync(relationshipsPath, `${JSON.stringify(model.relationships, null, 2)}\n`);
     console.log(`wrote ${relationshipsPath}`);
   }
+  const order = navigationOrder(model.entities.filter((e) => sorts.has(e.table_name)));
+  console.log(sorts.size
+    ? `navigation: ${order.map((e) => `${e.plural_label || e.singular_label || e.table_name} ${e.name_sort}`).join(", ")}`
+    : "navigation: default (the operational entities first, then the catalogs, then the rest, each alphabetically)");
   console.log(`send in this order with call-file.ts: ${written.join(", then ")}` +
     (model.access !== undefined ? `; then run module-rbac-setup.ts --slug <module-slug> --access ${join(dir, "access.json")}` : ""));
 }

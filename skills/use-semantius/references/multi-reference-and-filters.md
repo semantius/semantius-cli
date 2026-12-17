@@ -5,7 +5,7 @@ Three ways a model narrows or widens what a field holds: a reference filter narr
 ## Contents
 
 - [Reference filters](#reference-filters): `<table>:<field>`
-- [Filter fields](#filter-fields): when, the rule, the name, querying
+- [Filter fields](#filter-fields): the lists people work, when, the rule, the name, querying
 - [Multi-reference fields](#multi-reference-fields): when, the definition, reading and writing
 - [Finding the records a field offers](#finding-the-records-a-field-offers): `pick-list.ts`
 
@@ -28,8 +28,9 @@ A `reference` or `parent` field narrows its pick list to the records where a boo
 
 A filter field is a named condition over the records of an entity, which the platform computes when a record is read, as a boolean column without storage. A client filters by it: `GET /contracts?is_expiring=eq.true&limit=25`.
 
-- **When a build makes one:** only where a reference of the module narrows its pick list to some records of an entity (`vendors.is_approved` for `contracts.vendor_id`). Any other named condition (overdue, mine, key accounts) is made when the user asks for it, or suggested in a review.
-- **The name** starts with `is_`, `has_` or `filter_` (`is_expiring`, `has_open_tasks`, `filter_mine`; `90928`) and does not end in `_label` or `_url`. The title is free; the description names the condition and its synonyms, which is what people and agents search.
+- **The lists people work** come from the access record (`rbac.md` → "The access record", question 4): `module-rbac-setup.ts --access` writes each entity's everyday list (`is_open`, `is_active`), its "mine" lists (`is_mine`, `is_my_open`), each approval's queue (`is_to_approve`, `is_mine_to_approve`) and its date lists (`is_overdue`, `is_expiring`), with their titles, descriptions and rules. Never write those by hand.
+- **When a build writes one itself:** where a reference of the module narrows its pick list to some records of an entity (`vendors.is_approved` for `contracts.vendor_id`): the reference names it, so it is created with the fields, before the access is written. Any other named condition (key accounts, high value) is made when the user asks for it, or suggested in a review.
+- **The name** starts with `is_`, `has_` or `filter_` (`is_expiring`, `has_open_tasks`, `filter_key_accounts`; `90928`) and does not end in `_label` or `_url`. The title is free; the description names the condition and its synonyms, which is what people and agents search.
 - **The definition** is `"filter": {"filter": <JsonLogic>}` in the same `create_field` item:
 
   ```json
