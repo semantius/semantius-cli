@@ -29,6 +29,13 @@ const inputSchema = {
       `When true/default, entities that reference a selected entity (incoming links) are included besides the ` +
         `entities the selection references. Set false to show only outgoing links; useful for hub entities such as users.`,
     ),
+  layout: z
+    .enum(['LR', 'TD'])
+    .optional()
+    .describe(
+      `Direction of the diagram: LR (default) runs left to right, TD top down. LR keeps a wide model narrow: ` +
+        `its width grows with the depth of the references, while TD's grows with the number of entities on one level.`,
+    ),
 }
 
 export const generateModuleDiagramTool: Tool<typeof inputSchema, undefined> = {
@@ -53,9 +60,9 @@ export const generateModuleDiagramTool: Tool<typeof inputSchema, undefined> = {
       `Returns the diagram as a mermaid code block, ready to paste into a spec or markdown document.`,
     inputSchema,
   },
-  handler: async ({ module_slugs, table_names, show_table_name, include_incoming }, { authInfo }) => {
+  handler: async ({ module_slugs, table_names, show_table_name, include_incoming, layout }, { authInfo }) => {
     try {
-      const d = await buildRelationshipDiagram({ module_slugs, table_names, show_table_name, include_incoming }, authInfo)
+      const d = await buildRelationshipDiagram({ module_slugs, table_names, show_table_name, include_incoming, layout }, authInfo)
       const summary =
         `${d.entityCount} entities, ${d.referencedCount} referenced entities, ${d.relationshipCount} relationships` +
         (d.rollupCount ? `, ${d.rollupCount} rollups` : '') +

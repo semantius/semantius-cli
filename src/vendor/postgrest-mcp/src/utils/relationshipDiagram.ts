@@ -5,6 +5,8 @@
  *
  * Used by generate_module_diagram and generate_spec.
  *
+ * - The flowchart runs left to right (layout LR) unless layout is TD. A data model is shallow and
+ *   broad: TD makes the widest level of entities the width, LR only the depth of the references.
  * - Outgoing references of the selected entities are always drawn; incoming references (fields of
  *   other entities pointing at a selected one) are added unless include_incoming is false. Entities
  *   that are only on the other end of such a reference count as referenced-only.
@@ -38,6 +40,8 @@ export interface RelationshipDiagramParams {
   show_table_name?: boolean
   /** Also include entities that reference a selected entity, and those references (default true). */
   include_incoming?: boolean
+  /** Direction of the flowchart: LR, left to right (default), or TD, top down. */
+  layout?: 'LR' | 'TD'
 }
 
 export interface RelationshipDiagram {
@@ -57,7 +61,7 @@ export const isRelationship = (f: Row) => (f.format === 'reference' || f.format 
 const isDrawn = (f: Row) => isRelationship(f) && f.ctype !== 'audit'
 
 /** The rollup lines' color: dark orange. */
-const ROLLUP_COLOR = '#c2410c'
+const ROLLUP_COLOR = '#ea580c'
 
 interface RollupDefinition {
   /** `<child entity>.<reference or parent field pointing at the rollup's entity>` */
@@ -177,7 +181,7 @@ export async function buildRelationshipDiagram(
 
   const lines: string[] = [
     '```mermaid',
-    'flowchart TD',
+    `flowchart ${params.layout ?? 'LR'}`,
     // Fill, border color and text color: selected vs referenced-only.
     '  classDef module fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a;',
     '  classDef external fill:#d4f4dd,stroke:#27ae60,color:#1a4d2e;',
@@ -213,8 +217,10 @@ export async function buildRelationshipDiagram(
   }
   if (rollups.length) {
     // linkStyle counts every edge in the order written: the rollups follow the relationships.
+    // No trailing ';': Mermaid reads '#ea580c;' as an HTML entity code and fails to parse.
+    // It strips that ';' itself only on lines starting with 'style' or 'classDef', not 'linkStyle'.
     const indexes = rollups.map((_, i) => relationships.length + i)
-    lines.push(`  linkStyle ${indexes.join(',')} stroke:${ROLLUP_COLOR};`)
+    lines.push(`  linkStyle ${indexes.join(',')} stroke:${ROLLUP_COLOR}`)
   }
   lines.push(...classes, '```')
 
