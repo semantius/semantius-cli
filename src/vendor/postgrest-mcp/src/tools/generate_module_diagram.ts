@@ -41,10 +41,13 @@ export const generateModuleDiagramTool: Tool<typeof inputSchema, undefined> = {
       `The diagram contains the selected entities (all entities of the modules, or the given table_names) ` +
       `and the entities they reference through reference and parent fields (outgoing), plus the entities that ` +
       `reference them (incoming, unless include_incoming is false). ` +
+      `The audit fields created_by and updated_by, which every entity has, are left out. ` +
       `Selected and referenced-only entities get different colors, every node is a single line with the entity label ` +
       `(or the table_name with show_table_name), and each arrow is labelled with the field's relationship_label. ` +
       `Arrows run from the referenced (one) side to the entity holding the field (many side); ` +
       `a flat line marks a unique (one-to-one) reference. ` +
+      `A dark orange line ending in a circle, labelled rollup (rollups when there are several), runs from an ` +
+      `aggregated entity to the entity whose rollup fields aggregate it, when both entities are on the diagram. ` +
       `It reads as the caller, so it covers only the entities the caller sees (a holder of their view_permission or ` +
       `edit_permission, or of admin); a table_name the caller does not see is reported as not found. ` +
       `Returns the diagram as a mermaid code block, ready to paste into a spec or markdown document.`,
@@ -55,6 +58,7 @@ export const generateModuleDiagramTool: Tool<typeof inputSchema, undefined> = {
       const d = await buildRelationshipDiagram({ module_slugs, table_names, show_table_name, include_incoming }, authInfo)
       const summary =
         `${d.entityCount} entities, ${d.referencedCount} referenced entities, ${d.relationshipCount} relationships` +
+        (d.rollupCount ? `, ${d.rollupCount} rollups` : '') +
         (d.unlabelledCount ? ` (${d.unlabelledCount} without a relationship_label, drawn as bare arrows)` : '') + '.'
       return { content: [{ type: 'text' as const, text: `${summary}\n\n${d.mermaid}` }] }
     } catch (error: any) {

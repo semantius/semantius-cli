@@ -8,12 +8,22 @@
  * - Outgoing references of the selected entities are always drawn; incoming references (fields of
  *   other entities pointing at a selected one) are added unless include_incoming is false. Entities
  *   that are only on the other end of such a reference count as referenced-only.
+ * - The audit fields created_by and updated_by (ctype audit) are left out: the platform gives
+ *   every entity both, so their two edges to users per entity say nothing about the model.
  * - Selected entities and referenced-only entities get different colors (fill).
  * - The border width and dash pattern follow the entity_type, for both kinds of node.
  * - Every node is one plain line: the entity label, or the table_name with show_table_name.
  * - Edge labels are the relationship_label of the reference/parent field.
  * - Arrows run from the referenced (one) side to the entity holding the field
  *   (many side); a unique reference is drawn as a flat line (1:1).
+ * - A rollup is drawn as a dark orange line ending in a circle, the other way round: from the
+ *   entity it aggregates to the entity holding the rollup field, since the parent's value
+ *   depends on its children, which the reference arrow of its link_field does not show. Its
+ *   color is set with linkStyle, by the line's position among all edges (references first).
+ *   One line per pair of entities, labelled
+ *   rollup, or rollups when several fields aggregate over that pair. A rollup is drawn
+ *   when both entities are on the diagram (its child is there through the incoming reference
+ *   of its link_field, so include_incoming false leaves the rollups of selected entities out).
  */
 
 import type { AuthInfoLike, Row } from './postgrest.ts'
@@ -37,9 +47,60 @@ export interface RelationshipDiagram {
   referencedCount: number
   relationshipCount: number
   unlabelledCount: number
+  /** Rollup fields drawn (as fewer arrows when several aggregate over one pair of entities). */
+  rollupCount: number
 }
 
 export const isRelationship = (f: Row) => (f.format === 'reference' || f.format === 'parent') && !!f.reference_table
+
+/** The reference fields the diagram draws: every relationship but the audit fields created_by and updated_by. */
+const isDrawn = (f: Row) => isRelationship(f) && f.ctype !== 'audit'
+
+/** The rollup lines' color: dark orange. */
+const ROLLUP_COLOR = '#c2410c'
+
+interface RollupDefinition {
+  /** `<child entity>.<reference or parent field pointing at the rollup's entity>` */
+  link_field: string
+}
+
+/** A field's rollup definition, or null for an ordinary field. */
+function rollupOf(f: Row): RollupDefinition | null {
+  let r = f.rollup
+  if (typeof r === 'string') {
+    try {
+      r = JSON.parse(r)
+    } catch {
+      return null
+    }
+  }
+  return r && typeof r === 'object' && typeof r.link_field === 'string' && r.link_field.includes('.') ? r : null
+}
+
+interface RollupEdge {
+  /** The aggregated (child) entity. */
+  from: string
+  /** The entity holding the rollup fields. */
+  to: string
+  /** How many rollup fields of `to` aggregate `from`. */
+  count: number
+}
+
+/** The rollup arrows between the entities on the diagram: one per pair, however many rollups it carries. */
+function rollupEdges(fields: Row[], onDiagram: Set<string>): RollupEdge[] {
+  const edges = new Map<string, RollupEdge>()
+  for (const f of fields) {
+    const r = rollupOf(f)
+    if (!r) continue
+    const child = r.link_field.slice(0, r.link_field.indexOf('.'))
+    if (!onDiagram.has(child) || !onDiagram.has(f.table_name)) continue
+    const key = `${child} ${f.table_name}`
+    const edge: RollupEdge = edges.get(key) ?? { from: child, to: f.table_name, count: 0 }
+    edge.count++
+    edges.set(key, edge)
+  }
+  return [...edges.values()]
+}
 
 // ---------- diagram ----------
 
@@ -95,14 +156,21 @@ export async function buildRelationshipDiagram(
   if (!entities.length) throw new Error('No entities found for the selection.')
 
   const selected = new Set(entities.map((e) => e.table_name as string))
-  const relationships = (await fetchFields([...selected], authInfo)).filter(isRelationship)
+  const selectedFields = await fetchFields([...selected], authInfo)
+  const relationships = selectedFields.filter(isDrawn)
   if (params.include_incoming !== false) {
     // Fields of non-selected entities that point at a selected entity.
-    relationships.push(...await fetchIncomingReferences([...selected], authInfo))
+    relationships.push(...(await fetchIncomingReferences([...selected], authInfo)).filter(isDrawn))
   }
   const referencedNames = [...new Set(relationships.flatMap((f) => [f.reference_table as string, f.table_name as string]))]
     .filter((t) => !selected.has(t))
   const referenced = await fetchEntitiesByName(referencedNames, authInfo)
+
+  // A referenced-only entity may hold a rollup over a selected one (orders over a selected order_details).
+  const rollups = rollupEdges(
+    [...selectedFields, ...await fetchFields(referencedNames, authInfo)],
+    new Set([...selected, ...referencedNames]),
+  )
 
   const label = (e: Row | undefined, table: string) =>
     esc(params.show_table_name === true ? table : e?.plural_label || e?.singular_label || table)
@@ -140,6 +208,14 @@ export async function buildRelationshipDiagram(
       ? `  ${from} ${connector}|"${esc(f.relationship_label.trim())}"| ${to}`
       : `  ${from} ${connector} ${to}`)
   }
+  for (const r of rollups) {
+    lines.push(`  ${nodeId(r.from)} --o|"${r.count > 1 ? 'rollups' : 'rollup'}"| ${nodeId(r.to)}`)
+  }
+  if (rollups.length) {
+    // linkStyle counts every edge in the order written: the rollups follow the relationships.
+    const indexes = rollups.map((_, i) => relationships.length + i)
+    lines.push(`  linkStyle ${indexes.join(',')} stroke:${ROLLUP_COLOR};`)
+  }
   lines.push(...classes, '```')
 
   return {
@@ -148,5 +224,6 @@ export async function buildRelationshipDiagram(
     referencedCount: referencedNames.length,
     relationshipCount: relationships.length,
     unlabelledCount: relationships.filter((f) => !hasLabel(f)).length,
+    rollupCount: rollups.reduce((n, r) => n + r.count, 0),
   }
 }
