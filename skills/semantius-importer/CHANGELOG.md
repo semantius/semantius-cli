@@ -2,6 +2,14 @@
 
 This file is history, not contract: it is **not** loaded into context at runtime. The body of `SKILL.md` is always the current contract. Newest entries first.
 
+## Enum entries carry a label, a color and an icon, with "none" where nothing fits
+
+2026-12-21. Asked for by Martin Amm, with the use-semantius change of the same day: `create-fields.ts` sent `enum_values` as the mapping held them, so a CSV enum could reach the platform as plain values.
+
+- `create-fields.ts` refuses, in the dry run too, an enum column with a plain value, an entry without a label, an icon or a color, a color that is neither a lowercase hex nor `"none"`, two entries with one color, or the color `"none"` on a `workflow_state`, on an enum of six or fewer entries or beside a color, and leaves each `"none"` out of the payload it sends and prints.
+- `schema-mapping.md` section 3 and `importer-essentials.md` (the example payload): the entries an import writes. `SKILL.md` Stage 4 and `importer-essentials.md`: an entity that no icon fits takes `"none"`, since `call-file.ts` refuses an entity without `icon_name`.
+- Tests: `scripts/create-fields.test.ts`.
+
 ## Typed Number keys, fields with no column, and the colon of reference_table
 
 2026-12-07. Asked for by Martin Amm, with the platform changes of Semantius core 0.5.0 that use-semantius follows from the same day.

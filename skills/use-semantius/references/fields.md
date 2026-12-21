@@ -37,7 +37,7 @@ Choose `format` deliberately on the first pass: what may change later is in "Cha
 | Numbers | `integer`, `int32`, `int64`, `number`, `float`, `double`, use `number` (stored as `NUMERIC(18, scale)`) for every amount of money. Pair with `precision` (digits after the decimal; default `2` suits money, set `4`–`6` for tax/FX rates, `0` for integer-like NUMERIC counts). `float`/`double` are binary IEEE-754 and lose cents on rounding, only use them when the user explicitly requests them or the value is inherently imprecise (scientific measurements, ML scores, GPS coordinates) |
 | Dates/Time | `date`, `time`, `date-time`, `duration` |
 | Boolean | `boolean` |
-| Choice | `enum` (also set `enum_values`: each entry is a value or a `{"value", "label"}` object that may also carry an optional `description`, `color` and `icon`, e.g. `[{"value": "draft", "label": "Draft", "color": "#64748b"}, {"value": "on_hold", "label": "On hold", "color": "#f59e0b"}]`; see "Enum values and labels" below). Never for a date, a real number or an amount, however few distinct values it has: those are `date` / `date-time` or `number` |
+| Choice | `enum` (also set `enum_values`: each entry an object with a `value`, a `label`, a `color` and an `icon`, and an optional `description`, e.g. `[{"value": "draft", "label": "Draft", "color": "#64748b", "icon": "file-pen"}, {"value": "on_hold", "label": "On hold", "color": "#f59e0b", "icon": "circle-pause"}]`; see "Enum values and labels" below). Never for a date, a real number or an amount, however few distinct values it has: those are `date` / `date-time` or `number` |
 | Display | `color` (an HTML color), `icon` (a Lucide icon name or an icon URL, see below), `rating` (an integer 0–5, `0` = not rated; use for star ratings and 5-point scores, never for general integers) |
 | Structured | `json`, `object`, `array`, `jsonlogic` |
 | Identifiers | `uuid`, `email`, `uri`, `url` |
@@ -52,7 +52,7 @@ Choose `format` deliberately on the first pass: what may change later is in "Cha
 
 > ℹ️ **The other text formats are plain `TEXT` columns.** Each one chooses the form control; the database does not check the shape of the value. `password` only masks the input: the value is not hashed and reads return it like any other field, so never describe it as secure storage.
 
-> ℹ️ **Colors are written as hex.** A `color` field, the `color` of an enum entry and a module's `logo_color` accept any HTML color; write lowercase `#rrggbb` (e.g. `#22c55e`). A value read back from the platform is kept as it is.
+> ℹ️ **Colors are written as hex.** A `color` field, the `color` of an enum entry and a module's `logo_color` accept any HTML color; write lowercase `#rrggbb` (e.g. `#22c55e`). An enum entry's `color` is `"none"` on an enum that "Enum colors" leaves without colors. A value read back from the platform is kept as it is.
 
 > ℹ️ **Icons are Lucide icons.** An `icon` field, the `icon` of an enum entry and the `icon_name` of a module or entity take a Lucide icon name in kebab-case (e.g. `circle-check`, `users`, `shopping-cart`; never the PascalCase React component name `CircleCheck`), or an icon URL. The UI always uses the latest Lucide release, so every current icon is available.
 >
@@ -62,9 +62,9 @@ Choose `format` deliberately on the first pass: what may change later is in "Cha
 >   echo '{"Vendors":["store","building"],"Contracts":["file signature","file text"]}' | bun "<skill-folder>/references/lucide-icon-finder.ts" --batch -
 >   ```
 >
-> - **Take the first icon, in query order, that fits the meaning.** A query of several words matches only icons that have them all. If every query of a label returned `(none)`, run that label once more with other single words. If none fits, an enum entry and an entity get no icon and a module icon is `box`.
+> - **Take the first icon, in query order, that fits the meaning.** A query of several words matches only icons that have them all. If every query of a label returned `(none)`, run that label once more with other single words. If none fits, the icon of an enum entry and the `icon_name` of a new entity are `"none"`, and a module icon is `box`.
 > - Plain arguments (`lucide-icon-finder.ts "user plus" user person "contact card"`) are alternatives for **one** meaning. Each icon is listed only once across them, so several labels never go in plain arguments.
-> - **Names are checked where they are written.** `call-file.ts` refuses an `icon_name` or an enum entry's `icon` that is not a Lucide icon, `writeModel` refuses it before it writes, and `module-rbac-setup.ts` refuses such an `--icon`; a URL always passes. An icon written any other way (a value in an `icon` field of a record) is confirmed with `bun "<skill-folder>/references/lucide-icon-checker.ts" <name…>` (exit 1 names the unknown ones).
+> - **Names are checked where they are written.** `call-file.ts` refuses an `icon_name` or an enum entry's `icon` that is not a Lucide icon, and a new entity or an enum entry without one; `writeModel` refuses them before it writes, and `module-rbac-setup.ts` refuses such an `--icon`. A URL always passes, and so does `"none"`, which says that no icon fits: `call-file.ts` removes it before it sends the payload, so the platform stores no icon. An icon written any other way (a value in an `icon` field of a record) is confirmed with `bun "<skill-folder>/references/lucide-icon-checker.ts" <name…>` (exit 1 names the unknown ones).
 > - From another skill the folder is `"<skill-folder>/../use-semantius/references/"`.
 >
 > Both scripts need no network: they read `lucide-icon-tags.json`, a snapshot of a Lucide release bundled next to them, so an icon added to Lucide after that release is reported unknown, as is a deprecated Lucide alias such as `building-2` (use `building-complex`); pick another name.
@@ -253,16 +253,17 @@ The platform works these out for each record a write creates. Write the word on 
 
 ## Enum values and labels
 
-An `enum_values` entry is either a plain value (`"draft"`) or a `{"value", "label"}` object (`{"value": "on_hold", "label": "On hold"}`), and the two forms can be mixed. An object may also carry an optional `description`, `color` (an HTML color) and `icon` (a Lucide icon name); these are UI hints only. **Records store the value; the label, description, color and icon are only what the UI shows.** Rules:
+An `enum_values` entry is an object: a `value`, a `label`, a `color` (an HTML color), an `icon` (a Lucide icon name) and an optional `description`. The platform also takes a plain value (`"draft"`), which the web app shows raw, with no label, color or icon; `call-file.ts` and `writeModel` refuse one. **Records store the value; the label, description, color and icon are only what the UI shows.** Rules:
 
-- Write every entry as an object with a `label` and a `color`. The label is the value in words, in sentence case (`{"value": "checked_out", "label": "Checked out"}`), or the full term for a code or an abbreviation (`{"value": "nda", "label": "Non-disclosure agreement"}`); an entry without a label shows its raw value. The color follows "Enum colors" below. An object always carries `label`.
-- **Give every entry of every enum an `icon` that fits its meaning.** Take it from "Enum icons" below; put every label that fits no row there in one `lucide-icon-finder.ts --batch -` call ("Icons are Lucide icons"). When the finder finds nothing that fits, the entry has no icon. Never write an icon name from memory: `call-file.ts` refuses one that is not a Lucide icon.
+- Write every entry as an object with a `label`, a `color` and an `icon`. The label is the value in words, in sentence case (`{"value": "checked_out", "label": "Checked out"}`), or the full term for a code or an abbreviation (`{"value": "nda", "label": "Non-disclosure agreement"}`); an entry without a label shows its raw value. The color follows "Enum colors" below.
+- **Give every entry of every enum an `icon` that fits its meaning.** Take it from "Enum icons" below; put every label that fits no row there in one `lucide-icon-finder.ts --batch -` call ("Icons are Lucide icons"). When the finder finds nothing that fits, the entry's icon is `"none"`. Never write an icon name from memory: `call-file.ts` refuses one that is not a Lucide icon.
+- **`"none"` says that nothing fits.** It is the `icon` of an entry that no icon fits and, on an enum that "Enum colors" leaves without colors, the `color` of every entry. It goes only in a payload that `call-file.ts` sends, or in a file `writeModel` writes for it: `call-file.ts` removes it before it sends the payload, so the stored entry has no icon or no color. `call-file.ts` and `writeModel` refuse an entry without a `label`, an `icon` or a `color`, a color that is neither a lowercase hex nor `"none"`, and two entries of one enum with the same color.
 - `description` is the exception: add it only when the label is not self-describing (an internal code, a term of art, two choices a user could confuse). A label like "Approved" needs none.
 - Never an object map like `{"draft": "Draft"}`: `enum_values` is always an array.
 - Writes, filters, `default_value` and JsonLogic compare against the **value**, never the label. Only the value reaches the CHECK constraint and the column default.
-- Reading `enum_values` back (or the `enum` list of a property in `get_schema`) returns the entries as defined, so an object comes back as an object with any `description`, `color` and `icon` it carries: take its `value`. `get_schema` also lists `""` for an enum that is not required.
+- Reading `enum_values` back (or the `enum` list of a property in `get_schema`) returns the entries as stored, so an object comes back as an object with any `description`, `color` and `icon` it carries, without the `"none"` values: take its `value`. `get_schema` also lists `""` for an enum that is not required.
 - Changing only a label, description, color or icon is cosmetic (records keep their values); adding, removing or renaming a value is a schema change (see `data-modeling.md` → "Safe Evolution Patterns").
-- `update_field` replaces the whole `enum_values` array, so send every entry back with all of its keys; an entry sent without its `color` loses it. Removing a value still in use is refused (`23514`).
+- `update_field` replaces the whole `enum_values` array, so send every entry back with all of its keys, through `call-file.ts`. An entry read back without an `icon` or a `color` gets one by the rules below, or `"none"` where they give none: `call-file.ts` refuses it without them. Removing a value still in use is refused (`23514`).
 
 `.tmp_deploy/contracts-fields.json`:
 
@@ -291,7 +292,7 @@ bun "<skill-folder>/references/call-file.ts" create_field .tmp_deploy/contracts-
 
 ### Enum icons
 
-Take the icon of the row whose meaning the entry's label carries. Put every label that fits no row in one `lucide-icon-finder.ts --batch -` call and take the first hit that clearly matches the meaning.
+Take the icon of the row whose meaning the entry's label carries. Put every label that fits no row in one `lucide-icon-finder.ts --batch -` call and take the first hit that clearly matches the meaning; when none does, the icon is `"none"`.
 
 | Entry meaning | `icon` | Entry meaning | `icon` |
 |---|---|---|---|
@@ -336,7 +337,7 @@ Past the listed shades, a further entry of that meaning gets another shade of th
 | 5 | cyan | `#06b6d4` |
 | 6 | purple | `#a855f7` |
 
-Purple is last because next to blue it is easy to miss; an enum with few entries never gets it. Once the set is used up, each further entry gets a new hex that is not red, amber or green in hue.
+Purple is last because next to blue it is easy to miss; an enum with few entries never gets it. An enum of more than six entries whose values are not states or levels takes no colors: the `color` of every entry is `"none"`, because past the six colors of the set a color does not tell its entries apart. `call-file.ts` refuses `"none"` on a `workflow_state`, on an enum of six or fewer entries, and beside a color in the same enum.
 
 ## `cube_type` Values
 
@@ -421,7 +422,7 @@ Three separate `create_field` calls for the three fields would be three round tr
 | `field_order` | integer | Display position in the UI. **Omit it on create**: the platform gives each new field the next position after the entity's existing fields, in array order. Set it only to put a field at a specific position (on create, or later with `update_field`), and read the entity's live `field_order` values first: the auto-created fields already hold positions (the label field sits at 20), and a tie is not an error, the UI just renders the tied fields in an unpredictable order. Choose a value strictly between the two live neighbors the field should sit between (e.g. 25 between 20 and 30), or above the highest value below 900000 to put it last. The automatic numbering ignores values from 900000 up (the audit fields sit from 999990 to 999998: `updated_at`, `updated_by`, `created_at`, `created_by`); keep every other field below 900000. |
 | `searchable` | boolean | Adds this field to the entity's full-text search index. Left out, `true` for `text` and `multiline` (a rollup excepted) and `false` otherwise; see "Choosing a text format". Refused on a filter and a multi-reference |
 | `unique_value` | boolean | Enforces uniqueness at database level through a partial unique index: for string formats, `NULL` and `''` are exempt. See `### unique_value` above. |
-| `enum_values` | array | Required when `format: "enum"`: the allowed entries, each a value or a `{"value", "label"}` object with an optional `description`, `color` and `icon`. Records and `default_value` hold the value, never the label; never an object map. See "Enum values and labels" above. |
+| `enum_values` | array | Required when `format: "enum"`: the allowed entries, each an object with a `value`, a `label`, a `color`, an `icon` and an optional `description`. Records and `default_value` hold the value, never the label; never an object map. See "Enum values and labels" above. |
 | `precision` | integer (0–18) | For `format: "number"` only, number of digits after the decimal point in the generated `NUMERIC` column. Defaults to `2` (suits money and most measured quantities). Set higher (e.g. `4`–`6`) for tax rates, FX rates, or scientific values; `0` for integer-like counts that still want NUMERIC semantics. A change on an existing field alters the column: lowering it rounds the stored values, and any change rewrites the table under an exclusive lock (see `data-modeling.md` → "Safe Evolution Patterns"). |
 | `default_value` | string | Override for the platform's auto-default. Only set when the auto-default is wrong for the domain. See `### default_value` above for the auto-default table per format, the 200-character limit and the computed defaults. Stored as text: a number or boolean is converted (`1` → `"1"`, `true` → `"true"`), a JSON array or object to its JSON (`{}` → `"{}"`). |
 | `reference_table` | string | On a `reference` / `parent` field: the target entity's `table_name`, or `<table>:<field>` to narrow its pick list to the records where a boolean or filter field of the target is true (`users:is_active`). The entity part never changes (`90289`). On a `multi-reference`: its junction, `<junction>` or `<junction>:<parent field>`, which never changes. A value read back may carry the colon: the entity is the part before it (`multi-reference-and-filters.md`) |

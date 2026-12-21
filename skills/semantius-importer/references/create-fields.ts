@@ -37,6 +37,13 @@
  *   or numbers in a column whose name says it holds an amount: a date, a real
  *   number or an amount never becomes an enum (schema-mapping.md section 3).
  *   Each such column is named with the format to set; the run exits 1.
+ * - Refuses next, in a dry run too, an enum column whose entries break
+ *   use-semantius fields.md → "Enum values and labels" and "Enum colors": a
+ *   plain value, an entry without a label, an icon or a color, a color that is
+ *   not a lowercase hex or "none", two entries with one color, and the color
+ *   "none" on a workflow_state, on an enum of six or fewer entries, or beside a
+ *   color. Each problem is named; the run exits 1. "none" says that no icon or
+ *   no color fits, and the payload leaves it out.
  * - Verified: after the batches succeed the live fields are read AGAIN and
  *   every requested name must be present (never trust the create response).
  * - Loud: every field gets a row in the final table - field, status
@@ -66,7 +73,8 @@ type ColumnSpec = {
   reason?: string;
   title?: string;
   precision?: number;
-  // An entry is a value or a {value, label} object (optional description / color / icon); records store the value.
+  // An entry is an object with a value, a label, a color and an icon, and an optional description; records store the
+  // value. "none" as the icon or the color says that none fits, and is not sent. A plain value is refused.
   enum_values?: Array<string | { value: string; label: string; description?: string; color?: string; icon?: string }>;
   input_type?: string;
   field_order?: number;
@@ -125,6 +133,49 @@ if (notEnums.length) {
   process.exit(1);
 }
 
+/** What an entry writes for its icon or its color when none fits; `rowFor` leaves it out of the payload. */
+const NONE = "none";
+const HEX = /^#[0-9a-f]{6}$/;
+/** The most entries an enum that is not about states or levels takes colors for. */
+const COLORED_ENTRIES = 6;
+const RULES = 'use-semantius fields.md, "Enum values and labels" and "Enum colors"';
+
+/** Each way the entries of an enum column break the rules of `RULES`, one line each; empty when they follow them. */
+function entryProblems(c: ColumnSpec): string[] {
+  if (c.format !== "enum" || !c.enum_values?.length) return [];
+  const all = c.enum_values;
+  const quoted = (values: unknown[]) => values.map((v) => `"${v}"`).join(", ");
+  const out: string[] = [];
+  const plain = all.filter((e) => !e || typeof e !== "object");
+  if (plain.length) out.push(`${quoted(plain)} ${plain.length === 1 ? "is a plain value" : "are plain values"}, which the web app shows raw; write each entry as {"value", "label", "color", "icon"}`);
+  const objs = all.filter((e): e is Record<string, any> & { value: string } => !!e && typeof e === "object");
+  const lacking = (key: string) => objs.filter((e) => typeof e[key] !== "string" || e[key].trim() === "").map((e) => e.value);
+  const noLabel = lacking("label"), noIcon = lacking("icon"), noColor = lacking("color");
+  if (noLabel.length) out.push(`${quoted(noLabel)} ${noLabel.length === 1 ? "has" : "have"} no label`);
+  if (noIcon.length) out.push(`${quoted(noIcon)} ${noIcon.length === 1 ? "has" : "have"} no icon; write "${NONE}" when no Lucide icon fits`);
+  if (noColor.length) out.push(`${quoted(noColor)} ${noColor.length === 1 ? "has" : "have"} no color`);
+  const bad = objs.filter((e) => typeof e.color === "string" && e.color.trim() !== "" && e.color !== NONE && !HEX.test(e.color));
+  if (bad.length) out.push(`${quoted(bad.map((e) => e.color))} ${bad.length === 1 ? "is not a color" : "are not colors"} as the rules write them: a lowercase hex of six digits, such as "#3b82f6"`);
+  const byColor = new Map<string, string[]>();
+  for (const e of objs) if (typeof e.color === "string" && HEX.test(e.color)) byColor.set(e.color, [...(byColor.get(e.color) ?? []), e.value]);
+  for (const [color, values] of byColor) if (values.length > 1) out.push(`${quoted(values)} share the color ${color}; no two entries of an enum share a color`);
+  const none = objs.filter((e) => e.color === NONE).length;
+  if (none && (c.field_name === "workflow_state" || all.length <= COLORED_ENTRIES || none < all.length)) {
+    out.push(`the color "${NONE}" goes on every entry of an enum of more than ${COLORED_ENTRIES} entries that are not states or levels, and never on a workflow_state`);
+  }
+  return out.map((line) => `refused  ${c.field_name}: ${line} (${RULES})`);
+}
+
+const badEntries = toCreate.flatMap(entryProblems);
+if (badEntries.length) {
+  for (const line of badEntries) console.error(line);
+  process.exit(1);
+}
+
+/** An enum entry as the platform stores it: an icon or a color of "none" is left out. */
+const withoutNone = (e: NonNullable<ColumnSpec["enum_values"]>[number]) =>
+  (e && typeof e === "object" ? Object.fromEntries(Object.entries(e).filter(([k, v]) => !((k === "icon" || k === "color") && v === NONE))) : e);
+
 function titleCase(name: string): string {
   return name.split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
@@ -141,7 +192,7 @@ function rowFor(c: ColumnSpec): Record<string, unknown> {
   };
   if (typeof c.field_order === "number") data.field_order = c.field_order;
   if (typeof c.precision === "number" && c.format === "number") data.precision = c.precision;
-  if (c.enum_values) data.enum_values = c.enum_values;   // values and {value, label, …} objects, verbatim
+  if (c.enum_values) data.enum_values = c.enum_values.map(withoutNone);   // the entries as the mapping has them, without "none"
   if (c.reference_table) {
     // As the mapping has it: a live field's value may carry a pick-list filter after a colon (users:is_active).
     data.reference_table = c.reference_table;

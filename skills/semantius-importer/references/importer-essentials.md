@@ -70,7 +70,7 @@ Never with `create_*` calls. `SKILL.md` → Stage 4 runs `module-rbac-setup.ts` 
 bun "<skill-folder>/../use-semantius/references/call-file.ts" create_entity <run-folder>/entity.json
 ```
 
-- `icon_name` comes from the finder call in `SKILL.md` → Stage 4, and is left out when no icon fits.
+- `icon_name` comes from the finder call in `SKILL.md` → Stage 4, or is `"none"` when no icon fits: `call-file.ts` refuses an entity without one, and leaves `"none"` out of what it sends.
 - `entity_type`, `view_permission` and `edit_permission` come from the entity's class and write tier; the rules are in `use-semantius` (`data-modeling.md` → "Classifying an entity", `rbac.md` → "Choosing an entity's permissions"). Never leave the class at `unclassified`.
 
 - `table_name` is **plural snake_case**. `module_id` is required and non-null. `singular_label`/`plural_label` are grammatically symmetric bare nouns ("Product"/"Products", never "Product Name").
@@ -85,7 +85,7 @@ All of an entity's new fields go into **one** `create_field` call — `data` is 
 ```json
 {"data": [
   {"table_name": "products", "field_name": "price", "title": "Price", "format": "number", "precision": 2, "width": "default", "input_type": "default"},
-  {"table_name": "products", "field_name": "status", "title": "Status", "format": "enum", "enum_values": ["active", "discontinued"], "width": "default", "input_type": "default"}
+  {"table_name": "products", "field_name": "status", "title": "Status", "format": "enum", "enum_values": [{"value": "active", "label": "Active", "color": "#3b82f6", "icon": "circle-play"}, {"value": "discontinued", "label": "Discontinued", "color": "#64748b", "icon": "circle-slash"}], "width": "default", "input_type": "default"}
 ]}
 ```
 

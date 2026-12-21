@@ -117,7 +117,7 @@ Settle two things first:
 | The format fits the value: `number` for money, never `float` or `double`; `precision` of 4 to 6 for tax and FX rates; `markdown` (with `searchable` set) for prose a person writes, `multiline` for plain multi-line text, `text` for one line; `rating` only for star ratings and 5-point scores; no `reference-polymorph` or `jsonlogic-*` on a model's field. A file with a fixed role is a `file` field | `fields.md` → "Field Format Quick Reference", "Choosing a text format" |
 | A filter field is named `is_`, `has_` or `filter_`, and its rule fits the filter subset | `multi-reference-and-filters.md` → "Filter fields" |
 | A required `enum` has a `default_value`, and `enum_values` are in lifecycle order | `fields.md` → "`default_value`" |
-| Every enum entry is an object with a `label`, a `color` and, where one fits, an `icon`; `description` only when the label is not self-describing | `fields.md` → "Enum values and labels" |
+| Every enum entry is an object with a `label`, a `color` (none on an enum of more than six entries that are not states or levels) and, where one fits, an `icon`; `description` only when the label is not self-describing | `fields.md` → "Enum values and labels" |
 | Enum colors and icons follow their tables: lowercase hex, no two entries of an enum share a color, red, amber and green only on entries with that meaning, and icons pass the checker | `fields.md` → "Enum colors", "Enum icons" |
 | A field that applies only to some values of an enum or boolean (`sold_date` beside a `sold` state) has an `input_type_rule` for those values and, when it is needed there, a validation rule that refuses a missing value, tested by the field's format. A field with no `input_type_rule` for them goes under To confirm | `fields.md` → "Fields that apply only to some enum or boolean values" |
 | No two fields of an entity share a `field_order`, and only the audit fields (`updated_at`, `updated_by`, `created_at`, `created_by`) are at 900000 or above | `fields.md` → "All Field Properties" |
@@ -179,7 +179,7 @@ Compare the module with its domain the way `build-module.md` → "Model it like 
 
 - fields the products agree on that it lacks
 - an enum repeated on several entities, which could be one `catalog` entity
-- a total or count on a parent that a rollup could keep current
+- a rollup the module lacks: a count or a sum that `build-module.md` → "Decide per entity", Rollups, gives one of its relationships
 - a step only some users should take that the gate test does not already name, as a gate
 - `audit_log` on an entity where change history matters (contracts, financial records, policy data)
 - `searchable` on an entity users look up by name

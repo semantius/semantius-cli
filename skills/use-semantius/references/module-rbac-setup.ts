@@ -29,7 +29,8 @@
  *          per kind, the icon, the color and the role ids. For a module that has entities, the
  *          verify report follows: a `report module` line with its access_scope, one `report entity` line per entity (class, key
  *          type and prefix, view and edit permission, the names of its validation rules and computed fields, whether it has a
- *          select_rule), one `report filters` line per entity with filter fields (each one's title and name), a
+ *          select_rule), one `report filters` line per entity with filter fields (each one's title and name), one
+ *          `report rollups` line per entity with rollups (each one's title and name, its function and the entity it reads), a
  *          `report navigation` line with the entries of the module's navigation in the order the web app
  *          shows them, each with its name_sort (`navigationOrder`), one `report hierarchy` line per row whose
  *          including permission is `<slug>:*`, and one `report role` line per role of the
@@ -569,6 +570,12 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     for (const e of entities) {
       const filters = moduleFields.filter((f) => f.table_name === e.table_name && f.format === "filter");
       if (filters.length) print(`report filters ${e.table_name}: ${filters.map((f) => `${f.title || f.field_name} (${f.field_name})`).join(", ")}`);
+    }
+    // The module's rollups, by entity: the numbers the final response names.
+    for (const e of entities) {
+      const rollups = moduleFields.filter((f) => f.table_name === e.table_name && typeof f.rollup?.link_field === "string");
+      const reads = (r: Row) => `${r.function}${r.value_field ? ` of ${r.value_field}` : ""}${hasRule(r.filter) ? ", filtered," : ""} over ${String(r.link_field).split(".")[0]}`;
+      if (rollups.length) print(`report rollups ${e.table_name}: ${rollups.map((f) => `${f.title || f.field_name} (${f.field_name}: ${reads(f.rollup)})`).join(", ")}`);
     }
     const navigation: Row[] = navigationOrder(entities);
     if (navigation.length) print(`report navigation: ${navigation.map((e) => `${e.plural_label || e.singular_label || e.table_name} (${isEmpty(e.name_sort) ? "no name_sort" : e.name_sort})`).join(", ")}`);

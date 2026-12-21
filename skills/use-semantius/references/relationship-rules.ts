@@ -8,6 +8,9 @@
  *   - `jsonlogic-kit.ts` (`writeModel`, `modelProblems`) checks the record with the model and writes it;
  *   - `call-file.ts` checks a `create_field` payload against `relationships.json` in the payload's folder.
  *
+ * An entry also holds the facts that decide the rollups of a new model, `movesParent` and `addsUp`: their shape is
+ * checked here, what they call for in `rollup-rules.ts`.
+ *
  * A `parent` field needs an entry whose facts make it one, and that answers for the everyday person and each role of
  * the access record. A `reference` needs no proof: when the facts cannot tell, a field is a reference.
  *
@@ -42,10 +45,14 @@ export type RelationshipEntry = {
   reachedBy: Record<string, string>;
   citedByNumber: boolean;
   label?: string;
+  /** The child's records move the parent's work forward, so the parent counts them (`rollup-rules.ts`). */
+  movesParent?: boolean;
+  /** The child's number fields whose total is a figure of the parent, each with the states in which it counts, or "all". */
+  addsUp?: Record<string, "all" | string[]>;
 };
 export type RelationshipRecord = Record<string, RelationshipEntry>;
 
-const KEYS = new Set(["format", "delete", "savedWithout", "createdBy", "parentWorkedBy", "reachedBy", "citedByNumber", "label"]);
+const KEYS = new Set(["format", "delete", "savedWithout", "createdBy", "parentWorkedBy", "reachedBy", "citedByNumber", "label", "movesParent", "addsUp"]);
 const SECTION = `data-modeling.md, "Choosing the Right Format"`;
 const isList = (how: string) => /^list: \S/.test(how);
 
@@ -148,6 +155,9 @@ function shapeOf(id: string, e: any): string[] {
   else for (const [p, how] of Object.entries(e.reachedBy)) {
     if (typeof how !== "string" || (how !== "parent" && how !== "never" && !isList(how))) out.push(`${id}: reachedBy.${p} is "parent", "list: <name of the list>" or "never", not ${JSON.stringify(how)}`);
   }
+  if (e.movesParent !== undefined && typeof e.movesParent !== "boolean") out.push(`${id}: "movesParent" is true or false`);
+  const counted = (when: unknown) => when === "all" || (Array.isArray(when) && when.length > 0 && when.every((s) => typeof s === "string"));
+  if (e.addsUp !== undefined && (!e.addsUp || typeof e.addsUp !== "object" || Array.isArray(e.addsUp) || !Object.values(e.addsUp).every(counted))) out.push(`${id}: "addsUp" is { "<number field>": "all" | ["<state>", …] }, {} when no total belongs on the parent`);
   return out;
 }
 

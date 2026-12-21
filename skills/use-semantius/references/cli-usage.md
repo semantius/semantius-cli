@@ -374,7 +374,10 @@ semantius call crud create_field <<'JSON'
       "field_name": "status",
       "title": "Status",
       "format": "enum",
-      "enum_values": ["active", {"value": "eol", "label": "End of life"}],
+      "enum_values": [
+        {"value": "active", "label": "Active", "color": "#3b82f6", "icon": "circle-play"},
+        {"value": "eol", "label": "End of life", "color": "#64748b", "icon": "circle-slash"}
+      ],
       "width": "default",
       "input_type": "default"
     }

@@ -18,15 +18,17 @@
  * navigation order gives), `fields.json`, `access.json` and `relationships.json` only when there is none.
  * The access record says who moves a record into each state of each `workflow_state` (`access-rules.ts`);
  * `module-rbac-setup.ts --access` writes the gates and roles from it once the entities exist. The relationship record
- * holds the facts that decide each relationship field's format (`relationship-rules.ts`). For a module that already
+ * holds the facts that decide each relationship field's format (`relationship-rules.ts`) and the rollups over it
+ * (`rollup-rules.ts`). For a module that already
  * has its entities, `writeAccess(dir, access)` writes `access.json` alone.
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecycleValueProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
-import { FIELD_FORMATS as FORMATS, attachProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
+import { FIELD_FORMATS as FORMATS, attachProblems, entityIconProblems, enumEntryProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
 import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
+import { rollupProblems } from "./rollup-rules";
 
 export type Logic = unknown;
 
@@ -272,8 +274,9 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  * Every problem of a new model's entities and fields, checked together before anything is written:
  * - the field checks of `call-file.ts` (a field `create_entity` already made, a required reference with `clear`, a
  *   parent field with `clear`, a rollup over hidden rows, a rollup whose `link_field` is not a relationship field of the child that points at the
- *   rollup's own entity), its name checks (a table or field name the platform refuses for a leading "_" or its length)
- *   and its icons;
+ *   rollup's own entity), its name checks (a table or field name the platform refuses for a leading "_" or its length),
+ *   its icons, an entity without an `icon_name`, and every enum entry without a label, an icon or a color
+ *   (`enumEntryProblems`); the "none" values stay in the files, and `call-file.ts` removes them when it sends them;
  * - a field its `input_type_rule` makes required in some states, with no validation rule of its entity that reads it
  *   (`fields.md` → "Fields that apply only to some enum or boolean values");
  * - a field its `input_type_rule` shows `readonly` while no `computed_fields` rule of its entity fills it;
@@ -287,6 +290,8 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  * - a chain of `parent` relationships with more than three entities;
  * - every other `parent` field, in one line, when one is refused as a parent;
  * - a `parent` field without `restrict` on an entity with a `workflow_state` of its own;
+ * - a relationship between two entities of the model whose entry lacks a fact that decides its rollups, and a count or
+ *   a sum those facts call for that the model lacks (`rollup-rules.ts`);
  * - when `navigation` is passed, every problem of it (`navigationSorts`); `writeModel` also refuses a model without it.
  * A field whose entity is not in `entities` is checked by `call-file.ts` alone, except against the relationship record.
  */
@@ -295,7 +300,8 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   const out = [
     ...keyProblems("create_entity", entities), ...keyProblems("create_field", fields),
     ...nameProblems(entities, fields, byTable as Map<string, EntityInfo>),
-    ...iconProblems(entities, fields), ...madeFieldProblems(fields, byTable as Map<string, EntityInfo>), ...fieldProblems(fields, byTable as Map<string, EntityInfo>),
+    ...iconProblems(entities, fields), ...entityIconProblems("create_entity", entities), ...enumEntryProblems(fields),
+    ...madeFieldProblems(fields, byTable as Map<string, EntityInfo>), ...fieldProblems(fields, byTable as Map<string, EntityInfo>),
     ...rollupRelationshipProblems(fields, [], new Set(byTable.keys())),
     ...formatProblems(orderFields(fields)), ...fileRuleProblems(entities, fields),
     ...multiReferenceProblems(fields, byTable as Map<string, EntityInfo>, [], entities.map((e) => e?.id_refentity).filter((t): t is string => typeof t === "string")),
@@ -334,6 +340,7 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   out.push(...accessProblems(entities, fields, access));
   out.push(...relationshipProblems(fields, relationships, access, "relationships (writeModel)"));
   out.push(...parentChainProblems(fields), ...otherParentProblems(fields, relationships, access), ...cascadeProblems(fields));
+  out.push(...rollupProblems(entities, fields, relationships, access, "relationships (writeModel)"));
   if (navigation !== undefined) out.push(...navigationSorts(entities, fields, navigation).problems);
   return out;
 }

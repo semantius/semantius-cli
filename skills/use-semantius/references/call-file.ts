@@ -60,7 +60,12 @@
  *     rollup's own entity is refused (90262), and so is one whose field does not exist: the field is
  *     taken from the payload, and from the host when the payload does not carry it;
  *   - an `icon_name` or an enum entry's `icon` that is not a Lucide icon is refused, checked
- *     against `lucide-icon-tags.json` next to this file;
+ *     against `lucide-icon-tags.json` next to this file; so is a `create_entity` item without an
+ *     `icon_name`, and an `update_entity` whose `icon_name` is "none" (`entityIconProblems`);
+ *   - an enum entry that is a plain value, or an object without a `label`, an `icon` (a Lucide icon,
+ *     an icon URL or "none") or a `color` (a lowercase hex or "none"), is refused, and so are two
+ *     entries of one enum with the same color, and the color "none" on a `workflow_state`, on an enum
+ *     of six or fewer entries, or beside a color in the same enum (`enumEntryProblems`);
  *   - a `workflow_state` field (a create, or an update of its values) is refused unless `access.json`
  *     in the payload's folder, the module's access record, says who moves a record into each of its
  *     states (`access-rules.ts`), and so is a lifecycle under another name (an enum named `status`,
@@ -75,6 +80,9 @@
  *     is refused: the `workflow_state` is taken from the payload, and from the host when the payload lacks it;
  *   - a `create_entity` item without a `name_sort`, or with one of another width, in a module whose navigation entries
  *     have one on the host is refused (`navigationProblems`): the module's entities are read.
+ *
+ * A payload that passes is sent without its "none" values (`withoutNone`): an enum entry's `icon` and
+ * `color`, and a new entity's `icon_name`. "none" says that nothing fits, and the platform stores no value.
  *
  * Usage:   bun call-file.ts [--check] [--raw] <tool> <file.json>
  *          --check validates the file (the permission read included) and sends nothing.
@@ -862,10 +870,12 @@ export function madeFieldProblems(fields: ReadonlyArray<any>, entities: Readonly
 
 let lucide: Record<string, unknown> | null = null;
 const lucideIcons = () => (lucide ??= JSON.parse(readFileSync(join(import.meta.dir, "lucide-icon-tags.json"), "utf8")).icons as Record<string, unknown>);
-const notAnIcon = (name: unknown): name is string => typeof name === "string" && name !== "" && !/^https?:\/\//.test(name) && !Object.hasOwn(lucideIcons(), name);
-const ICON_HINT = "find one with lucide-icon-finder.ts, or leave the icon out when none fits";
+/** What a payload writes for an icon or a color when none fits: `withoutNone` removes it before the payload is sent. */
+export const NONE = "none";
+const notAnIcon = (name: unknown): name is string => typeof name === "string" && name !== "" && name !== NONE && !/^https?:\/\//.test(name) && !Object.hasOwn(lucideIcons(), name);
+const ICON_HINT = `find one with lucide-icon-finder.ts, or write "${NONE}" when none fits`;
 
-/** Every `icon_name` of `entities` and every enum entry `icon` of `fields` that is not a Lucide icon (an icon URL passes). */
+/** Every `icon_name` of `entities` and every enum entry `icon` of `fields` that is not a Lucide icon (an icon URL and "none" pass). */
 export function iconProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>): string[] {
   const out: string[] = [];
   for (const e of entities) if (notAnIcon(e.icon_name)) out.push(`${e.table_name}: icon_name "${e.icon_name}" is not a Lucide icon; ${ICON_HINT}.`);
@@ -873,6 +883,85 @@ export function iconProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray
     for (const v of objects(f.enum_values)) if (notAnIcon(v.icon)) out.push(`${f.table_name}.${f.field_name}: the enum entry "${v.value}" has the icon "${v.icon}", which is not a Lucide icon; ${ICON_HINT}.`);
   }
   return out;
+}
+
+/**
+ * A `create_entity` item without an `icon_name`, and an `update_entity` that writes `"none"`: a new entity names its
+ * icon, or "none" when the finder finds none that fits, so a payload shows that the icon was looked for. An update
+ * leaves `icon_name` out to keep the icon, and "none" would be removed before it is sent.
+ */
+export function entityIconProblems(tool: string, entities: ReadonlyArray<any>): string[] {
+  if (tool === "create_entity") {
+    return entities.filter((e) => typeof e?.icon_name !== "string" || e.icon_name.trim() === "")
+      .map((e) => `${e?.table_name}: no icon_name; ${ICON_HINT} (build-module.md, "Order of a build", step 5.1).`);
+  }
+  if (tool !== "update_entity") return [];
+  return entities.filter((e) => e?.icon_name === NONE)
+    .map((e) => `${e.table_name}: icon_name "${NONE}" is for a new entity, where it says that no icon fits; an update_entity leaves icon_name out to keep the entity's icon.`);
+}
+
+/** The most entries an enum that is not about states or levels takes colors for (`fields.md` → "Enum colors"). */
+const COLORED_ENTRIES = 6;
+const HEX = /^#[0-9a-f]{6}$/;
+const ENTRIES = "fields.md, \"Enum values and labels\"";
+const COLORS = "fields.md, \"Enum colors\"";
+const named = (values: ReadonlyArray<unknown>) =>
+  values.slice(0, 5).map((v) => `"${v}"`).join(", ") + (values.length > 5 ? ` and ${values.length - 5} more` : "");
+const entries = (n: number, one: string, many: string) => (n === 1 ? `the enum entry ${one}` : `the enum entries ${many}`);
+
+/**
+ * Every enum of `fields` whose entries break `fields.md` → "Enum values and labels": an entry that is a plain value, or
+ * an object without a `label`, an `icon` (a Lucide icon, an icon URL or "none") or a `color` (a lowercase hex or
+ * "none"); two entries with one color; and "none" as a color on a `workflow_state`, on an enum of six or fewer entries,
+ * or beside a color in the same enum. The icon names themselves are checked by `iconProblems`.
+ */
+export function enumEntryProblems(fields: ReadonlyArray<any>): string[] {
+  const out: string[] = [];
+  for (const f of fields) {
+    if (!Array.isArray(f?.enum_values) || !f.enum_values.length) continue;
+    const where = `${f.table_name}.${f.field_name}`;
+    const all: unknown[] = f.enum_values;
+    const plain = all.filter((v) => !v || typeof v !== "object");
+    if (plain.length) {
+      const list = named(plain.map((v) => (typeof v === "string" ? v : JSON.stringify(v))));
+      out.push(`${where}: ${entries(plain.length, `${list} is a plain value`, `${list} are plain values`)}, which the web app shows raw, with no label, color or icon; write each as {"value", "label", "color", "icon"} (${ENTRIES}).`);
+    }
+    const objs = all.filter((v): v is Record<string, unknown> => !!v && typeof v === "object");
+    const lacking = (key: string) => objs.filter((v) => typeof v[key] !== "string" || (v[key] as string).trim() === "").map((v) => String(v.value));
+    const noLabel = lacking("label");
+    if (noLabel.length) out.push(`${where}: ${entries(noLabel.length, `${named(noLabel)} has`, `${named(noLabel)} have`)} no label, so the web app shows the raw value; give each its value in words, in sentence case (${ENTRIES}).`);
+    const noIcon = lacking("icon");
+    if (noIcon.length) out.push(`${where}: ${entries(noIcon.length, `${named(noIcon)} has`, `${named(noIcon)} have`)} no icon; take it from "Enum icons", put the labels no row fits in one lucide-icon-finder.ts --batch call, and write "${NONE}" when nothing fits (${ENTRIES}).`);
+    const noColor = lacking("color");
+    if (noColor.length) out.push(`${where}: ${entries(noColor.length, `${named(noColor)} has`, `${named(noColor)} have`)} no color; take it from "Enum colors" (${COLORS}).`);
+    const badColor = objs.filter((v) => typeof v.color === "string" && v.color.trim() !== "" && v.color !== NONE && !HEX.test(v.color));
+    if (badColor.length) out.push(`${where}: ${badColor.map((v) => `"${v.color}" (${v.value})`).join(", ")} ${badColor.length === 1 ? "is not a color" : "are not colors"} as "Enum colors" writes them: a lowercase hex of six digits, such as "#3b82f6" (${COLORS}).`);
+    const byColor = new Map<string, string[]>();
+    for (const v of objs) if (typeof v.color === "string" && HEX.test(v.color)) byColor.set(v.color, [...(byColor.get(v.color) ?? []), String(v.value)]);
+    const shared = [...byColor].filter(([, values]) => values.length > 1);
+    if (shared.length) out.push(`${where}: ${shared.map(([color, values]) => `${named(values)} share the color ${color}`).join("; ")}; no two entries of an enum share a color (${COLORS}).`);
+    const none = objs.filter((v) => v.color === NONE).length;
+    if (!none) continue;
+    if (f.field_name === "workflow_state") out.push(`${where}: a workflow_state takes a color on every entry, by its meaning, never "${NONE}" (${COLORS}).`);
+    else if (all.length <= COLORED_ENTRIES) out.push(`${where}: an enum of ${all.length} entries takes a color on every entry from "Enum colors"; "${NONE}" is for an enum of more than ${COLORED_ENTRIES} entries that are not states or levels (${COLORS}).`);
+    else if (none < all.length) out.push(`${where}: ${none} of its ${all.length} entries have the color "${NONE}" and the others a color; an enum of more than ${COLORED_ENTRIES} entries that are not states or levels writes "${NONE}" on every entry (${COLORS}).`);
+  }
+  return out;
+}
+
+/**
+ * The payload as the platform stores it: every `"icon": "none"` and `"color": "none"` of an enum entry in a
+ * `create_field` or `update_field`, and every `"icon_name": "none"` of a `create_entity`, removed.
+ */
+export function withoutNone(tool: string, payload: any): any {
+  const each = (fix: (item: any) => any) => (payload?.data === undefined ? payload : { ...payload, data: Array.isArray(payload.data) ? payload.data.map(fix) : fix(payload.data) });
+  if (tool === "create_field" || tool === "update_field") {
+    return each((f) => (Array.isArray(f?.enum_values)
+      ? { ...f, enum_values: f.enum_values.map((v: any) => (v && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k, x]) => !((k === "icon" || k === "color") && x === NONE))) : v)) }
+      : f));
+  }
+  if (tool === "create_entity") return each((e) => (e?.icon_name === NONE ? Object.fromEntries(Object.entries(e).filter(([k]) => k !== "icon_name")) : e));
+  return payload;
 }
 
 /** The text of a payload file; throws when it is neither UTF-8 nor UTF-16 LE with a byte order mark. */
@@ -1281,7 +1370,7 @@ export async function main(
   const keyHost = await keyInfoOf(entityList, readEntities);
   if (!keyHost) problems.push("the key types of the entities could not be read from the host, so their prefixes were not checked; check the connection and run it again.");
   problems.push(...keyProblems(tool, [...fields, ...entityList], keyHost ?? new Map()));
-  problems.push(...iconProblems(entityItems(tool, payload), fields));
+  problems.push(...iconProblems(entityItems(tool, payload), fields), ...entityIconProblems(tool, entityItems(tool, payload)), ...enumEntryProblems(fields));
   problems.push(...labelReadProblems(entityItems(tool, payload), fields), ...writeTierProblems(entityItems(tool, payload)));
   const prefixed = entityItems(tool, payload).filter((e) => typeof e.type_prefix === "string" && e.type_prefix !== "");
   if (prefixed.length) {
@@ -1474,7 +1563,7 @@ export async function main(
     print(`${file}: valid for ${tool}${checked ? `; ${checked} permission name(s) found on the host` : ""}; nothing sent`);
     return 0;
   }
-  return send(tool, JSON.stringify(payload), raw);
+  return send(tool, JSON.stringify(withoutNone(tool, payload)), raw);
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

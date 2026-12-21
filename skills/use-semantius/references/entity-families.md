@@ -82,10 +82,10 @@ Level 0, the plain entities and the family roots, one call. `.tmp_deploy/entitie
 
 ```json
 {"data": [
-  {"table_name": "business_partners", "singular_label": "Business Partner", "plural_label": "Business Partners",
+  {"table_name": "business_partners", "singular_label": "Business Partner", "plural_label": "Business Partners", "icon_name": "handshake",
    "label_column": "partner_name", "id_type": "typeid", "type_prefix": "business_partner",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"},
-  {"table_name": "activities", "singular_label": "Activity", "plural_label": "Activities",
+  {"table_name": "activities", "singular_label": "Activity", "plural_label": "Activities", "icon_name": "activity",
    "label_column": "subject", "id_type": "typeid", "type_prefix": "activity",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"}
 ]}
@@ -99,10 +99,10 @@ Level 1, entities based on level 0, one call; no `label_column`, `label_parent` 
 
 ```json
 {"data": [
-  {"table_name": "customers", "singular_label": "Customer", "plural_label": "Customers",
+  {"table_name": "customers", "singular_label": "Customer", "plural_label": "Customers", "icon_name": "users",
    "id_type": "has_a", "id_refentity": "business_partners",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"},
-  {"table_name": "emails", "singular_label": "Email", "plural_label": "Emails",
+  {"table_name": "emails", "singular_label": "Email", "plural_label": "Emails", "icon_name": "mail",
    "id_type": "is_a", "type_prefix": "email", "id_refentity": "activities",
    "module_id": 7, "entity_type": "operational_record", "view_permission": "crm:read", "edit_permission": "crm:manage"}
 ]}

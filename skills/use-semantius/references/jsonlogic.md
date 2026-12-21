@@ -572,6 +572,7 @@ bun "<skill-folder>/references/call-file.ts" postgrestRequest .tmp_deploy/test-d
     "table_name": "features",
     "singular_label": "Feature",
     "plural_label": "Features",
+    "icon_name": "sparkles",
     "label_column": "feature_title",
     "module_id": 12,
     "entity_type": "operational_record",

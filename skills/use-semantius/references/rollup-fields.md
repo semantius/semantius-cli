@@ -1,6 +1,6 @@
 # Semantius Rollup Fields (aggregates over child records)
 
-A rollup field holds a `sum`, `min`, `max`, `avg` or `count` over the records of a child entity, and the database keeps it current. Use one whenever a value depends on **other** records: `computed_fields` see only the record being written (see `jsonlogic.md`). A value summed, counted or otherwise aggregated from child records is a rollup, never a `computed_fields` rule and never a value the client maintains.
+A rollup field holds a `sum`, `min`, `max`, `avg` or `count` over the records of a child entity, and the database keeps it current. Use one whenever a value depends on **other** records: `computed_fields` see only the record being written (see `jsonlogic.md`). A value summed, counted or otherwise aggregated from child records is a rollup, never a `computed_fields` rule and never a value the client maintains. The child is the entity that holds the relationship field, a `reference` or a `parent`, and the rollup is a field of the entity it points at. Which rollups a build creates: `build-module.md` → "Decide per entity", Rollups.
 
 A rollup is not a format: the field keeps an ordinary `format`, and its `rollup` definition makes it a rollup. Its `ctype` becomes `rollup`.
 
@@ -72,7 +72,7 @@ The date operators (`date_add`, `date_diff`, `date_part`, `date_trunc`, `to_date
 
 - The value cannot be written by hand. On create it starts as the empty aggregate, and on update a changed value is recomputed, with no error. Change the child records instead.
 - With no matching child records the value is `0` for numbers, `''` for text, and NULL for `date` and `date-time`.
-- A child write that moves a total runs the parent's own `computed_fields`, `validation_rules`, queue mappings and RACI triggers, with its rules evaluated as the user who wrote the child. So a parent rule can test a rollup (a total under a credit limit) and refuse the child write, and a parent rule that tests the writer's permission blocks child writes by users who cannot edit the parent. A parent computed field can read a rollup (`total` = `subtotal` + `freight`).
+- A child write that moves a total runs the parent's own `computed_fields`, `validation_rules`, queue mappings and RACI triggers, with its rules evaluated as the user who wrote the child. So a parent rule can test a rollup (a total under a credit limit) and refuse the child write, and a parent rule that tests the writer's permission blocks child writes by users who cannot edit the parent. The rule that keeps a role's writes to its own records (`rbac.md` → "Roles that do part of the work") lets a child write through by naming the entity's rollups: after adding a rollup to an entity such a role writes, run `module-rbac-setup.ts --access` again. A parent computed field can read a rollup (`total` = `subtotal` + `freight`).
 - A child write that changes nothing but rollup columns moves no `updated_at` or `updated_by` and writes no audit row on the parent.
 - Rollups over a tree (a child that is its own parent) climb from parent to parent, and two such writers can deadlock; the database aborts one write with `40P01`, so retry it.
 

@@ -1147,9 +1147,14 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       const path = namingPath(c, role, table);
       if (!path) { plan.warnings.push(`role ${key} writes ${table}, but neither ${table} nor a table above it names the role's holders in "limitedTo": its holders could write every ${table} record`); continue; }
       const title = role.title.toLowerCase();
+      // A child write that moves a rollup of this table updates its record as the person who wrote the child, who need not
+      // be the one the record names. Only a child write changes a rollup: the platform puts a value a client writes back
+      // before the rules run.
+      const moved = allFields(table).filter((x) => x.ctype === "rollup" || x.rollup?.link_field).map((x) => CHANGED(x.field_name));
+      const ownRule = (body: L): L => IF(HAS(manage), true, moved.length ? IF(AND(MODE("update"), moved.length === 1 ? moved[0] : OR(...moved)), true, body) : body);
       if (!path.length) {
         const f = role.limitedTo![table];
-        add(table, `${key}_own_${table}`, `${cap(a(title))} can only write their own ${pluralOf(c, table)}.`, IF(HAS(manage), true, AND(NE(V(f), null), EQ(V(f), USER))));
+        add(table, `${key}_own_${table}`, `${cap(a(title))} can only write their own ${pluralOf(c, table)}.`, ownRule(AND(NE(V(f), null), EQ(V(f), USER))));
       } else {
         const top = path[path.length - 1];
         const f = role.limitedTo![top.table];
@@ -1160,7 +1165,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
           const id = i === 0 ? V(path[0].fk) : V(`${bindingOf(path[i - 1].fk)}.${path[i].fk}`);
           body = SETREC(bind, path[i].table, id, i === path.length - 1 ? body : AND(NE(V(bind), null), body));
         }
-        add(table, `${key}_own_${table}`, `${cap(a(title))} can only write the ${pluralOf(c, table)} of their own ${pluralOf(c, top.table)}.`, IF(HAS(manage), true, body));
+        add(table, `${key}_own_${table}`, `${cap(a(title))} can only write the ${pluralOf(c, table)} of their own ${pluralOf(c, top.table)}.`, ownRule(body));
       }
     }
     for (const [key, role] of partRoles) {
