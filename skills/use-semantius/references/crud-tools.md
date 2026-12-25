@@ -219,10 +219,10 @@ semantius call crud postgrestRequest '{"method":"POST","path":"/contacts","body"
 # Update matching records (bulk)
 semantius call crud postgrestRequest '{"method":"PATCH","path":"/products?category=eq.electronics","body":{"on_sale":true}}'
 
-# Delete a specific record
+# Delete a specific record (confirm with the user first when other records are deleted with it: SKILL.md Golden Rule 5)
 semantius call crud postgrestRequest '{"method":"DELETE","path":"/orders?id=eq.42"}'
 
-# Delete several records by id in ONE call
+# Delete several records by id in ONE call (the same confirmation, once for the whole set)
 semantius call crud postgrestRequest '{"method":"DELETE","path":"/orders?id=in.(42,43,44)"}'
 
 # Full-text search on a searchable entity
@@ -440,7 +440,7 @@ semantius call crud create_field '{"data": [
 # Same patch on several fields in one update_field call (string composite ids)
 semantius call crud update_field '{"id": ["services.cost", "services.description"], "data": {"width": "m"}}'
 
-# Several roles deleted in one delete_role call (integer ids); refused while a module names one as a default role or RACI events name it (23001, 23503 before PostgreSQL 18)
+# Several roles deleted in one delete_role call (integer ids), after the user confirmed it (SKILL.md Golden Rule 5); refused while a module names one as a default role or RACI events name it (23001, 23503 before PostgreSQL 18)
 semantius call crud delete_role '{"id": [4, 5, 6]}'
 
 # Duplicate check for a bulk create: ONE read over every item

@@ -94,6 +94,8 @@ The current host outranks `SEMANTIUS_HOST` / `SEMANTIUS_ORG` and every `.env`, a
 
 ### Signing the user in
 
+Sign-in uses standard OAuth. The device flow is the OAuth 2.0 device authorization grant (RFC 8628): the CLI prints a verification URL and a short-lived user code, the user signs in and approves on the identity provider's own page, and the CLI receives the tokens directly and stores the session itself. Its output holds the URL and the code, never a password, token or key, so the URL and the code are all the agent relays. Never ask the user for a password or a token, and never open the CLI's session files.
+
 `semantius login --host <host>` stores a sign-in and changes nothing else. `semantius use <host>` also makes the host the one every later command goes to, in every directory. Run `login` whenever a host needs a sign-in (for example a second host for a transfer); run `use` only for the host the user named to work against. Never run `logout`.
 
 - **Run it in the background** (in Claude Code, `run_in_background`), read its output as it arrives, and relay the sign-in URL (device grant: the URL and the code) to the user. In the foreground nothing reaches the user until the command ends, and its wait (browser 5 minutes, device grant 10) outlasts a 2-minute tool timeout. The wait is not a hang.
