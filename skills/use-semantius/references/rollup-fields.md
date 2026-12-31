@@ -82,7 +82,7 @@ A task, a file or a comment names the record it belongs to in `attached_to`. A r
   "rollup": { "link_field": "inspection_tasks.attached_to", "function": "count", "filter": { "<": [{ "var": "status" }, "50"] }, "include_hidden_rows": true } } }
 ```
 
-- **`include_hidden_rows: true` is always required** (`90269`), and the entity with the rollup switches the attachable on (`attachables_set`): otherwise the platform takes the rollup and its total stays 0. `writeModel` and `call-file.ts` refuse one without either.
+- **`include_hidden_rows: true` is always required** (`90269`), and the entity with the rollup switches the counted entity on by its own name (`attachables_set`: `"inspection_tasks"` for a count over `inspection_tasks`; for one over `tasks`, `"tasks"` or any kind of it): otherwise the platform takes the rollup and its total stays 0. `writeModel` and `call-file.ts` refuse one without either.
 - **Which entities qualify** (`90249` otherwise): the child may be an `is_a` entity, never a `has_a` one. The entity with the rollup is no `is_a` or `has_a` entity and has no `is_a` subtypes, and none can be created on it while it has such a rollup.
 - **What counts:** only records that belong to the record through `attached_to`, never those that are only shown on it as a further record. A rollup over `tasks` includes the tasks of every kind, one over a kind only its own. The value field and the filter may name the kind's own fields and those it inherits (`status`, `due_at`).
 - **The total moves once, at the end of the request** that wrote the task. A rule of the entity that refuses the new total undoes that whole request.

@@ -522,8 +522,8 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     print(`warning: ${e.table_name}: type_prefix "${e.type_prefix}" ${wrong}; ${rule} (data-modeling.md, "Choosing the key type"). ${what}`);
   }
   // Each record of a kind of tasks, files or comments, or of the module's own attachable entity, belongs to one record
-  // through attached_to, which gives it that record's access (attachments-and-files.md, "Records"): of one or more entities
-  // of the module, or of another module that the module relates to. Its records cannot be seen otherwise, so these
+  // through attached_to, which gives it that record's access (attachments-and-files.md, "Records"): of the entities, of any
+  // module, that switch that very entity on. Without one no record of it can be attached (91019), so these
   // warnings make every run unverified, with --access or without.
   const attachableRoot = (t: string, seen = new Set<string>()): string => {
     const e = keyed.get(t);
@@ -533,28 +533,29 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     return e.attachable === true ? String(e.table_name) : "";
   };
   let unseen = 0;
-  const switchesOn = (e: Row, root: string) => Array.isArray(e.attachables_get) && e.attachables_get.includes(root);
+  const switchesOn = (e: Row, name: string) => Array.isArray(e.attachables_get) && e.attachables_get.includes(name);
   const relationshipFields = moduleFields.filter((x) => (x.format === "reference" || x.format === "parent") && x.ctype !== "audit");
   const holders = entities.filter((e) => attachableRoot(String(e.table_name)));
-  // The entities of other modules the module relates to, read only for a module that holds a kind of one.
-  const relatedTables = [...new Set(relationshipFields.map((f) => tableOf(String(f.reference_table ?? ""))))].filter((t) => t && !entityTables.includes(t));
-  const related: Row[] = holders.length && relatedTables.length
-    ? await read("read_entity", { filters: `table_name=in.(${relatedTables.map(pgValue).join(",")})`, select: "table_name,attachables_get" })
-    : [];
-  const owners = [...entities, ...related];
+  // What every entity of the host switches on, read only for a module that holds a kind of one: an entity of another
+  // module may take it, with no relationship field between the two.
+  const owners: Row[] = holders.length ? [...entities, ...(await read("read_entity", { select: "table_name,attachables_get", limit: 10000 })).filter((e) => !entityTables.includes(String(e.table_name)))] : entities;
   for (const e of holders) {
     const root = attachableRoot(String(e.table_name));
     if (root === e.table_name) continue;
-    if (owners.some((x) => x.table_name !== e.table_name && switchesOn(x, root))) continue;
+    if (owners.some((x) => switchesOn(x, String(e.table_name)))) continue;
     unseen++;
-    print(`warning: ${e.table_name}: a kind of ${root}, but no entity of the module, and none of another module it relates to, switches ${root} on, so its records belong to no record and only their creator, their assignees and the holders of ${root}:view_all see them. Switch ${root} on (attachables_set) for the entity of the module whose records these belong to, set attached_to on each record, and delete a reference or parent field to that entity (attachments-and-files.md, "Records").`);
+    if (e.attachable !== true) {
+      print(`warning: ${e.table_name}: a kind of ${root} whose own attachable is off, so no entity can switch it on and none of its records can be attached. Set it with update_entity ("attachable": true), then switch ${e.table_name} on, by its own name, in the attachables_set of each entity its records belong to (attachments-and-files.md, "Switching attachments on").`);
+      continue;
+    }
+    print(`warning: ${e.table_name}: a kind of ${root}, but no entity switches it on, so none of its records can be attached (91019), and only their creator, their assignees and the holders of ${root}:view_all see them. Add "${e.table_name}", by its own name, to the attachables_set of each entity its records belong to (update_entity takes the whole list), set attached_to on each record, and delete a reference or parent field to that entity (attachments-and-files.md, "Switching attachments on").`);
   }
   for (const f of relationshipFields) {
     const root = attachableRoot(String(f.table_name));
     const target = owners.find((x) => x.table_name === tableOf(String(f.reference_table ?? "")));
-    if (!root || !target || !switchesOn(target, root)) continue;
+    if (!root || !target || !switchesOn(target, String(f.table_name))) continue;
     unseen++;
-    print(`warning: ${f.table_name}.${f.field_name}: ${f.table_name} ${root === f.table_name ? "is an attachable entity" : `is a kind of ${root}`}, and ${target.table_name} switches ${root} on, so a record belongs to a ${target.table_name} record through attached_to, which gives it that record's access; a ${f.format} field gives none. Delete the field and set attached_to ("${target.table_name}:<id>") on each record (attachments-and-files.md, "Records").`);
+    print(`warning: ${f.table_name}.${f.field_name}: ${f.table_name} ${root === f.table_name ? "is an attachable entity" : `is a kind of ${root}`}, and ${target.table_name} switches it on, so a record belongs to a ${target.table_name} record through attached_to, which gives it that record's access; a ${f.format} field gives none. Delete the field and set attached_to ("${target.table_name}:<id>") on each record (attachments-and-files.md, "Records").`);
   }
   // The verify report of a module that has entities: what a build checks, read in the same run.
   if (live && entities.length) {

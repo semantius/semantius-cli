@@ -2,6 +2,18 @@
 
 This file is history, not contract: it is **not** loaded into context at runtime. The body of `SKILL.md` is always the current contract. Newest entries first.
 
+## A kind of tasks is switched on by its own name
+
+2026-12-31. Asked for by Martin Amm, after builds made `onboarding_tasks` a kind of `tasks` and switched on `tasks`, or nothing, for the onboardings, so attaching one failed with `91019`. The platform treats an `is_a` kind of an attachable entity as an attachable entity of its own: it copies `attachable` from its base when it is created and has rows of its own in `entity_attachables`, and a row of its base does not admit its records. Decided by Martin Amm: all attachables are independent, `is_a` says nothing about what a record can be attached to, and plain `tasks` may be switched on beside a kind where that makes sense. The navigation leaves out only the platform's own `tasks`, `files` and `comments`.
+
+- `SKILL.md` → "What someone must act on is a task", `attachments-and-files.md` → "Switching attachments on": every entity the kind's records belong to lists it by its own name. `entity-families.md`, `build-module.md`, `data-modeling.md`, `review-module.md`, `rollup-fields.md`, `seed-data.md` and `crud-tools.md` said that switching the base on was enough, or that a kind is not attachable.
+- `writeModel` refuses a kind nothing switches on, writes the kind before the entity that switches it on, takes `reusedAttachables` for an entity of another module, and refuses a relationship field from a kind to an entity that switches it on.
+- `call-file.ts`: `create_entity` of a kind is sent before any entity lists it, and prints what is still to switch on. `attachables_set` is refused for a kind the same call creates and for one whose `attachable` is off. The 22-byte limit does not bind a kind. A rollup over a kind needs the kind itself.
+- `module-rbac-setup.ts`: a kind no entity of any module switches on, or whose `attachable` is off, ends the run `Not verified`.
+- `seed-lib.ts`: each entity a table switches on is seeded on its own.
+- The navigation lists a kind and a module's own attachable entity, in `call-file.ts`, `writeModel` and the verification report.
+- `docs/flows.md`: row 8.7; every other row was re-read and stays.
+
 ## What someone must act on is a task of the platform
 
 2026-12-31. Asked for by Martin Amm, after builds made entities of their own for things people have to act on, although the platform has tasks: the skill neither said to use them nor stopped a separate entity, and a name such as `site_tasks` got the question about a similar name, which does not offer a kind of tasks. Decided by Martin Amm: whether something is a task follows from what it is for, never from a list of names; the scripts refuse such an entity unless it is a kind of tasks or a reason is recorded; approvals are tasks like any other, and how approvals run stays as it is; and one kind of task may belong to records of several entities. The platform takes rollups over `attached_to` since its 0.6.0, for tasks and for an `is_a` kind of them, so progress on a record is no reason for a separate entity.

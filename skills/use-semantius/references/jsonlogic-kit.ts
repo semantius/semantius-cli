@@ -26,7 +26,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecycleValueProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
-import { ASKS_TO_ACT_FILE, FIELD_FORMATS as FORMATS, asksToActProblems, attachProblems, attachedRollupProblems, entityIconProblems, enumEntryProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, isKindOfTasks, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, taskPermissionProblems, writeTierProblems, type AsksToAct, type EntityInfo } from "./call-file";
+import { ASKS_TO_ACT_FILE, FIELD_FORMATS as FORMATS, asksToActProblems, attachProblems, attachedRelationshipProblems, attachedRollupProblems, entityIconProblems, enumEntryProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, isAttachableKind, isKindOfTasks, keyProblems, kindsNotSwitchedOn, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, taskPermissionProblems, writeTierProblems, type AsksToAct, type EntityInfo } from "./call-file";
 import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
 import { rollupProblems } from "./rollup-rules";
 
@@ -296,11 +296,17 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  *   records do not exist to get someone to act, and an entry that names no entity of the model (`asksToActProblems`);
  * - a kind of tasks with other permissions than it takes (`taskPermissionProblems`);
  * - a rollup over `attached_to` that the platform refuses or that would stay 0 (`attachedRollupProblems`);
+ * - a kind of tasks, files or comments that no entity switches on by its own name, in its `attachables_set` or in
+ *   `reusedAttachables` for an entity the module reuses (`kindsNotSwitchedOn`), and a relationship field from a kind to an
+ *   entity that does (`attachedRelationshipProblems`);
  * - when `navigation` is passed, every problem of it (`navigationSorts`); `writeModel` also refuses a model without it.
  * A field whose entity is not in `entities` is checked by `call-file.ts` alone, except against the relationship record.
  */
-export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord, navigation?: Navigation, asksToAct?: AsksToAct): string[] {
+export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord, navigation?: Navigation, asksToAct?: AsksToAct, reusedAttachables: Record<string, string[]> = {}): string[] {
   const byTable = new Map<string, any>(entities.filter((e) => typeof e?.table_name === "string").map((e) => [e.table_name, e]));
+  const platform = new Map(PLATFORM_ATTACHABLES.map((table_name): [string, EntityInfo] => [table_name, { table_name, attachable: true }]));
+  const attaching = new Map<string, EntityInfo>([...platform, ...Object.entries(reusedAttachables).map(([table_name, attachables_get]): [string, EntityInfo] => [table_name, { table_name, attachables_get }]),
+    ...[...byTable.values()].map((e): [string, EntityInfo] => [e.table_name, { ...e, attachables_get: e.attachables_set ?? [] }])]);
   const out = [
     ...keyProblems("create_entity", entities), ...keyProblems("create_field", fields),
     ...nameProblems(entities, fields, byTable as Map<string, EntityInfo>),
@@ -309,7 +315,7 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
     ...rollupRelationshipProblems(fields, [], new Set(byTable.keys())),
     ...formatProblems(orderFields(fields)), ...fileRuleProblems(entities, fields),
     ...multiReferenceProblems(fields, byTable as Map<string, EntityInfo>, [], entities.map((e) => e?.id_refentity).filter((t): t is string => typeof t === "string")),
-    ...attachProblems(entities, [...PLATFORM_ATTACHABLES, ...entities.filter((e) => e?.attachable === true).map((e) => e.table_name)].map((table_name) => ({ table_name, attachable: true }))),
+    ...attachProblems(entities, [...PLATFORM_ATTACHABLES, ...[...byTable.values()].filter((e) => e.attachable === true || (e.attachable !== false && isAttachableKind(e.table_name, attaching))).map((e) => e.table_name)].map((table_name) => ({ table_name, attachable: true }))),
   ];
   const fieldsOf = new Map<string, Set<string>>();
   for (const f of fields) {
@@ -345,12 +351,18 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   out.push(...relationshipProblems(fields, relationships, access, "relationships (writeModel)"));
   out.push(...parentChainProblems(fields), ...otherParentProblems(fields, relationships, access), ...cascadeProblems(fields));
   out.push(...rollupProblems(entities, fields, relationships, access, "relationships (writeModel)"));
-  const platform = new Map(PLATFORM_ATTACHABLES.map((table_name): [string, EntityInfo] => [table_name, { table_name, attachable: true }]));
   const record = "asksToAct (writeModel)";
   out.push(...asksToActProblems(entities, asksToAct, platform, record), ...taskPermissionProblems(entities, platform));
   const unknown = Object.keys(asksToAct ?? {}).filter((t) => !byTable.has(t));
   if (unknown.length) out.push(`${record} names ${unknown.join(", ")}, which ${unknown.length === 1 ? "is no entity" : "are no entities"} of this model`);
-  out.push(...attachedRollupProblems(fields, new Map([...platform, ...entities.map((e): [string, EntityInfo] => [e.table_name, { ...e, attachables_get: e.attachables_set ?? [] }])])));
+  out.push(...attachedRollupProblems(fields, attaching), ...attachedRelationshipProblems(fields, attaching));
+  for (const t of Object.keys(reusedAttachables)) {
+    if (byTable.has(t)) out.push(`reusedAttachables (writeModel) names ${t}, which is an entity of this model; it carries its own attachables_set`);
+    else if (!Array.isArray(reusedAttachables[t]) || !reusedAttachables[t].length) out.push(`reusedAttachables (writeModel): ${t} takes the whole list it ends up with, what it has (attachables_get) and the new kind: ["comments", "files", "<kind>"]`);
+  }
+  for (const kind of kindsNotSwitchedOn(entities, platform, [...attaching.values()].filter((e) => e.table_name in reusedAttachables))) {
+    out.push(`${kind}: no entity switches it on, so none of its records can be attached (91019). Add "${kind}", by its own name, to the attachables_set of each entity its records belong to; its base's name does not admit it. For an entity the module reuses, pass reusedAttachables: { "<table>": [<what it has, and "${kind}">] } (attachments-and-files.md, "Switching attachments on")`);
+  }
   if (navigation !== undefined) out.push(...navigationSorts(entities, fields, navigation).problems);
   return out;
 }
@@ -404,8 +416,7 @@ function accessProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>
 export type Navigation = "default" | "alphabetical" | ReadonlyArray<string>;
 
 /**
- * The entities of a new model that the navigation lists: no `parent` field of their own or of a base in the model, and
- * not attachable.
+ * The entities of a new model that the navigation lists: no `parent` field of their own or of a base in the model.
  */
 export function navigationEntries(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>): any[] {
   const byTable = new Map<string, any>(entities.filter((e) => typeof e?.table_name === "string").map((e) => [e.table_name, e]));
@@ -415,7 +426,7 @@ export function navigationEntries(entities: ReadonlyArray<any>, fields: Readonly
     seen.add(e.table_name);
     return parents.has(e.table_name) || (typeof e.id_refentity === "string" && isChild(byTable.get(e.id_refentity), seen));
   };
-  return [...byTable.values()].filter((e) => e.attachable !== true && !isChild(e));
+  return [...byTable.values()].filter((e) => !isChild(e));
 }
 
 /**
@@ -441,7 +452,7 @@ export function navigationSorts(entities: ReadonlyArray<any>, fields: ReadonlyAr
   const tables = new Set(entities.map((e) => e?.table_name));
   for (const t of navigation) {
     if (!tables.has(t)) problems.push(`navigation names ${t}, which is not an entity of this model; name the steps by their table names.`);
-    else if (!listed.has(t)) problems.push(`navigation names ${t}, which the navigation does not list (it has a parent field or is attachable, so it is opened from another record); leave it out of navigation.`);
+    else if (!listed.has(t)) problems.push(`navigation names ${t}, which the navigation does not list (it has a parent field, so it is opened from its parent); leave it out of navigation.`);
   }
   const repeated = navigation.filter((t, i) => navigation.indexOf(t) !== i);
   if (repeated.length) problems.push(`navigation names ${[...new Set(repeated)].join(", ")} more than once; each step comes once.`);
@@ -499,25 +510,26 @@ export function junctionLabels(entities: ReadonlyArray<any>, fields: ReadonlyArr
 
 /**
  * Writes a new model's payloads into `dir` once `modelProblems` finds nothing: `entities.json` (or `entities-1.json`,
- * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), with each entity's `name_sort`
+ * `entities-2.json`, … one file per level, when an entity needs another of the model first: its base, or a kind of
+ * tasks, files or comments it switches on), with each entity's `name_sort`
  * from `navigation`, `labels.json` when a multi-reference reads through a junction of the model (its label field made
  * optional), `fields.json` in the order `orderFields` gives, `access.json` when the model has an access record,
  * `relationships.json` when it has a relationship record, and always `asks-to-act.json`, so none of an earlier model stays. `navigation` is required: the steps of a process or a cycle,
  * `"default"` or `"alphabetical"` (`navigationSorts`). Throws, naming every problem, and writes nothing otherwise.
  */
-export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord; asksToAct?: AsksToAct; navigation: Navigation }): void {
+export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord; asksToAct?: AsksToAct; reusedAttachables?: Record<string, string[]>; navigation: Navigation }): void {
   const { sorts, problems: navigationProblems } = navigationSorts(model.entities, model.fields, model.navigation);
-  const problems = [...modelProblems(model.entities, model.fields, model.access, model.relationships, undefined, model.asksToAct), ...navigationProblems];
+  const problems = [...modelProblems(model.entities, model.fields, model.access, model.relationships, undefined, model.asksToAct, model.reusedAttachables), ...navigationProblems];
   if (problems.length) throw new Error(`writeModel ${dir}: nothing written, ${problems.length} problem(s):\n  - ${problems.join("\n  - ")}`);
   model = { ...model, entities: model.entities.map((e) => (sorts.has(e.table_name) ? { ...e, name_sort: sorts.get(e.table_name) } : e)) };
   const tables = new Set(model.entities.map((e) => e.table_name));
   const level = new Map<string, number>();
   const levelOf = (e: any, seen = new Set<string>()): number => {
     if (level.has(e.table_name)) return level.get(e.table_name)!;
-    if (seen.has(e.table_name)) throw new Error(`writeModel ${dir}: ${e.table_name} is based on itself through id_refentity`);
-    seen.add(e.table_name);
-    const base = typeof e.id_refentity === "string" && tables.has(e.id_refentity) ? model.entities.find((x) => x.table_name === e.id_refentity) : undefined;
-    const n = base ? levelOf(base, seen) + 1 : 1;
+    if (seen.has(e.table_name)) throw new Error(`writeModel ${dir}: ${e.table_name} needs itself first, through id_refentity or attachables_set`);
+    // Its base, and each entity of the model it switches on, exist before it does.
+    const needs = [e.id_refentity, ...(Array.isArray(e.attachables_set) ? e.attachables_set : [])].filter((t) => typeof t === "string" && tables.has(t));
+    const n = 1 + Math.max(0, ...needs.map((t) => levelOf(model.entities.find((x) => x.table_name === t), new Set([...seen, e.table_name]))));
     level.set(e.table_name, n);
     return n;
   };
@@ -527,6 +539,11 @@ export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; f
     const path = join(dir, levels === 1 ? "entities.json" : `entities-${n}.json`);
     writePayload(path, { data: model.entities.filter((e) => level.get(e.table_name) === n) });
     written.push(`${path} with create_entity`);
+  }
+  for (const [table_name, attachables_set] of Object.entries(model.reusedAttachables ?? {})) {
+    const path = join(dir, `attachables-${table_name}.json`);
+    writePayload(path, { table_name, data: { attachables_set } });
+    written.push(`${path} with update_entity`);
   }
   const labels = junctionLabels(model.entities, model.fields);
   if (labels) {

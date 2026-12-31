@@ -40,12 +40,11 @@
  *   - an `update_field` that changes a format into or out of reference / parent, the entity of a reference, a
  *     multi-reference's `reference_table`, or the format of a filter, multi-reference or file field (90289, 90290);
  *   - `attachables_set` naming an entity that is not attachable on the host or in the payload, or set on a junction,
- *     catalog, computed or `has_a` entity; an attachable entity named longer than 22 bytes (91004);
+ *     catalog, computed or `has_a` entity; a kind of one that this very call creates, or whose `attachable` is off on the
+ *     host; an attachable entity named longer than 22 bytes, unless it is a kind of one (91004);
  *   - a `create_field` row with `format: reference` or `parent` on an attachable entity, or on a kind of one (an
- *     `is_a` subtype of tasks, files or comments), that points at an entity switching that attachable on: its records
+ *     `is_a` subtype of tasks, files or comments), that points at an entity switching that very entity on: its records
  *     belong to such a record through `attached_to`, which gives them its access (`attachedRelationshipProblems`);
- *   - a `create_entity` of a kind of tasks, files or comments when no entity, in the payload or on the host, switches
- *     that attachable on: its records could belong to none (`attachedOwnerProblems`);
  *   - a `create_entity` of an operational entity that is no kind of the platform's tasks, unless `asks-to-act.json` in the
  *     payload's folder says in one line why its records do not exist to get someone to act (`asksToActProblems`);
  *   - a kind of tasks whose permissions would keep an assignee from completing one, or let every user read its own
@@ -65,7 +64,7 @@
  *     taken from the payload, and from the host when the payload does not carry it;
  *   - a rollup over `<child>.attached_to` is refused when the child has no `attached_to` (90262), when either side is an
  *     entity the platform does not take there (90249), without `include_hidden_rows` (90269), and when the rollup's own
- *     entity does not switch the child's attachable on, which would leave the total at 0 (`attachedRollupProblems`);
+ *     entity does not switch the child on, which would leave the total at 0 (`attachedRollupProblems`);
  *   - an `icon_name` or an enum entry's `icon` that is not a Lucide icon is refused, checked
  *     against `lucide-icon-tags.json` next to this file; so is a `create_entity` item without an
  *     `icon_name`, and an `update_entity` whose `icon_name` is "none" (`entityIconProblems`);
@@ -118,8 +117,6 @@ export type EntityInfo = {
 };
 /** The entities on the host named in `tables`; null when the read failed. */
 export type ReadEntities = (tables: ReadonlyArray<string>) => Promise<EntityInfo[] | null>;
-/** The entities on the host, of any module, that switch on one of `attachables`, with `attachables_get`; null when the read failed. */
-export type ReadAttachingEntities = (attachables: ReadonlyArray<string>) => Promise<EntityInfo[] | null>;
 /** The ids (`<table_name>.<field_name>`) among `ids` of the fields that exist on the host; null when the read failed. */
 export type ReadFields = (ids: ReadonlyArray<string>) => Promise<string[] | null>;
 /** The fields among `ids` (`<table_name>.<field_name>`) that exist on the host, with the relationship each holds; null when the read failed. */
@@ -130,13 +127,14 @@ export type ReadBases = (tables: ReadonlyArray<string>) => Promise<string[] | nu
 /** The entities on the host whose `type_prefix` is one of `prefixes`; null when the read failed. */
 export type ReadPrefixes = (prefixes: ReadonlyArray<string>) => Promise<Array<{ table_name: string; type_prefix: string }> | null>;
 /** What the navigation order needs of an entity of a module. */
-export type NavigationInfo = { table_name: string; module_id?: number | string; name_sort?: string; is_child?: boolean; attachable?: boolean };
+export type NavigationInfo = { table_name: string; module_id?: number | string; name_sort?: string; is_child?: boolean };
 /** The entities on the host of the modules among `moduleIds`; null when the read failed. */
 export type ReadModuleEntities = (moduleIds: ReadonlyArray<string>) => Promise<NavigationInfo[] | null>;
 
 /**
  * The entries of a module's navigation in the order the web app shows them: its entities with no parent field
- * (`is_child`) that are not attachable, sorted as text by `name_sort` followed by the plural label. An empty
+ * (`is_child`), an attachable one or a kind of tasks included, sorted as text by `name_sort` followed by the plural
+ * label. Only the platform's own tasks, files and comments have no entry. An empty
  * `name_sort` takes a rank of the entity's class in its place: `10` operational, `80` catalog, `90` any other
  * (data-modeling.md, "Navigation order").
  */
@@ -144,21 +142,21 @@ export function navigationOrder<T extends Record<string, any>>(entities: Readonl
   const label = (e: T) => String(e.plural_label || e.singular_label || e.table_name);
   const rank = (e: T) => (String(e.entity_type ?? "").startsWith("operational_") ? "10" : e.entity_type === "catalog" ? "80" : "90");
   const key = (e: T) => (typeof e.name_sort === "string" && e.name_sort !== "" ? e.name_sort : rank(e)) + label(e);
-  return entities.filter((e) => e.is_child !== true && e.attachable !== true).sort((a, b) => key(a).localeCompare(key(b), "en-US"));
+  return entities.filter((e) => e.is_child !== true).sort((a, b) => key(a).localeCompare(key(b), "en-US"));
 }
 
 /**
  * The new entities of a `create_entity` payload in a module whose navigation entries have a `name_sort` on the host
  * (data-modeling.md, "Navigation order"): one without a value sorts by its class rank among theirs, a place nobody
- * chose, and one whose value has another width sorts as text among them (`100` before `90`). An attachable entity or a
- * junction is not listed and is not checked; one that will get a parent field cannot be told apart yet, so it takes a value too.
+ * chose, and one whose value has another width sorts as text among them (`100` before `90`). A junction
+ * is not listed and is not checked; one that will get a parent field cannot be told apart yet, so it takes a value too.
  */
 export function navigationProblems(items: ReadonlyArray<any>, host: ReadonlyArray<NavigationInfo>): string[] {
   const out: string[] = [];
   for (const e of items) {
-    if (e?.module_id === undefined || e?.module_id === null || e?.module_id === "" || e?.attachable === true) continue;
+    if (e?.module_id === undefined || e?.module_id === null || e?.module_id === "") continue;
     const entries = host.filter((x) => String(x.module_id) === String(e.module_id) && x.table_name !== e.table_name
-      && x.is_child !== true && x.attachable !== true && typeof x.name_sort === "string" && x.name_sort !== "");
+      && x.is_child !== true && typeof x.name_sort === "string" && x.name_sort !== "");
     if (!entries.length) continue;
     const values = entries.map((x) => `${x.table_name} ${x.name_sort}`).join(", ");
     const widths = [...new Set(entries.map((x) => String(x.name_sort).length))];
@@ -689,15 +687,16 @@ export type AttachInfo = { table_name: string; attachable?: boolean; entity_type
 /**
  * `attachables_set` on entity items (attachments-and-files.md, "Which entities get tasks, files and comments"): each name
  * is an attachable entity of the host or of the payload (91019), the entity is not a junction, a catalog or a computed
- * entity, and not a `has_a` entity, which takes attachments at its base (91011). An attachable entity's own name has at
- * most 22 bytes (91004). `host` holds the entities read from the host: the listed attachables, and an updated entity's class.
+ * entity, and not a `has_a` entity, which takes attachments at its base (91011). An `is_a` kind of tasks, files or
+ * comments is attachable itself and named like any other; the list names it, since its base's name does not admit it.
+ * An attachable entity's own name has at most 22 bytes (91004), a kind of one excepted. `host` holds the entities read from the host: the listed attachables, and an updated entity's class.
  */
 export function attachProblems(entities: ReadonlyArray<any>, host: ReadonlyArray<AttachInfo>): string[] {
   const out: string[] = [];
   const hostOf = (t: unknown) => host.find((h) => h.table_name === t);
   for (const e of entities) {
     const where = String(e?.table_name);
-    if (e?.attachable === true && bytesOf(where) > 22) out.push(`${where}: an attachable entity's table_name has at most 22 bytes (91004); this one has ${bytesOf(where)}`);
+    if (e?.attachable === true && e.id_type !== "is_a" && bytesOf(where) > 22) out.push(`${where}: an attachable entity's table_name has at most 22 bytes (91004); this one has ${bytesOf(where)}`);
     const list = e?.attachables_set;
     if (list === undefined || list === null) continue;
     if (!Array.isArray(list) || list.some((x: unknown) => typeof x !== "string")) { out.push(`${where}: attachables_set is a list of attachable entities, such as ["tasks", "files", "comments"]`); continue; }
@@ -707,7 +706,12 @@ export function attachProblems(entities: ReadonlyArray<any>, host: ReadonlyArray
     if (["junction", "catalog", "computed"].includes(cls)) out.push(`${where}: a ${cls} entity takes no tasks, files or comments; they go on the records people work on (attachments-and-files.md, "Which entities get tasks, files and comments")`);
     if (idType === "has_a") out.push(`${where}: a has_a entity takes its attachments from its base; switch them on there (91011)`);
     const notAttachable = list.filter((x: string) => hostOf(x)?.attachable !== true && !entities.some((y) => y?.table_name === x && y?.attachable === true));
-    if (notAttachable.length) out.push(`${where}: ${notAttachable.join(", ")} ${notAttachable.length === 1 ? "is" : "are"} no attachable entity on this host (91019); the platform's are tasks, files and comments`);
+    const sameCall = notAttachable.filter((x: string) => !hostOf(x) && entities.some((y) => y?.table_name === x && y?.id_type === "is_a"));
+    const off = notAttachable.filter((x: string) => hostOf(x)?.id_type === "is_a");
+    const none = notAttachable.filter((x: string) => !sameCall.includes(x) && !off.includes(x));
+    if (sameCall.length) out.push(`${where}: attachables_set names ${sameCall.join(", ")}, which this same call creates; create it in an earlier call, then the entity that switches it on (attachments-and-files.md, "Switching attachments on")`);
+    if (off.length) out.push(`${where}: attachables_set names ${off.join(", ")}, whose own attachable is off, so it cannot be switched on (91009); if it is a kind of tasks, files or comments, set it first: update_entity with "attachable": true (attachments-and-files.md, "Switching attachments on")`);
+    if (none.length) out.push(`${where}: ${none.join(", ")} ${none.length === 1 ? "is" : "are"} no attachable entity on this host (91009); the platform's are tasks, files and comments, and a kind of one is named by its own table name`);
   }
   return out;
 }
@@ -734,6 +738,16 @@ function attachableRootOf(table: string, entities: ReadonlyMap<string, EntityInf
     e = entities.get(e.id_refentity);
   }
   return e;
+}
+
+/**
+ * True for an `is_a` kind of an attachable entity (of the platform's tasks, files or comments, or of a module's own). It
+ * copies `attachable` from its base when it is created, so a new one is attachable without saying so.
+ */
+export function isAttachableKind(table: string, entities: ReadonlyMap<string, EntityInfo>): boolean {
+  if (entities.get(table)?.id_type !== "is_a") return false;
+  const root = attachableRootOf(table, entities);
+  return root !== undefined && root.table_name !== table && root.attachable === true;
 }
 
 /** The items as the family checks read them, over what is `known` of the host. */
@@ -772,13 +786,13 @@ export function asksToActProblems(items: ReadonlyArray<any>, record: unknown, kn
     if (kind === true) {
       if (typeof answer === "string") out.push(`${e.table_name}: it is a kind of tasks, but ${where} says its records do not ask someone to act ("${answer}"). Take the entry out, or give the entity a base of its own (SKILL.md, "What someone must act on is a task")`);
     } else if (answer === true) {
-      if (kind === false) out.push(`${e.table_name}: ${where} says its records exist to get someone to act, so they are tasks: make it a kind of the platform's (id_type "is_a", id_refentity "tasks", a type_prefix of 2 to 5 uppercase letters, edit_permission "public:write"), or leave the entity out and switch tasks on for the records they are about (SKILL.md, "What someone must act on is a task")`);
+      if (kind === false) out.push(`${e.table_name}: ${where} says its records exist to get someone to act, so they are tasks: make it a kind of the platform's (id_type "is_a", id_refentity "tasks", a type_prefix of 2 to 5 uppercase letters, edit_permission "public:write") and list it by its own name in the attachables_set of each entity its records belong to, or leave the entity out and switch tasks on for the records they are about (SKILL.md, "What someone must act on is a task")`);
     } else if (typeof answer !== "string" || answer.trim().length < 12) unanswered.push(e.table_name);
   }
   if (unanswered.length) {
     out.push(
       `${unanswered.join(", ")}: do ${unanswered.length === 1 ? "its records" : "the records of each"} exist to get someone to act, a person or a role that has to do or decide something about another record, and are they finished once that is done? ` +
-      `Then ${unanswered.length === 1 ? "it is" : "that entity is"} a kind of the platform's tasks (id_type "is_a", id_refentity "tasks"), whatever its name. If not, say why in one line in ${where}: { "${unanswered[0]}": "<what people act on, or why nobody is asked to act>" }. ` +
+      `Then ${unanswered.length === 1 ? "it is" : "that entity is"} a kind of the platform's tasks (id_type "is_a", id_refentity "tasks"), whatever its name, listed by that name in the attachables_set of each entity its records belong to. If not, say why in one line in ${where}: { "${unanswered[0]}": "<what people act on, or why nobody is asked to act>" }. ` +
       `Never write a reason only to get past this (SKILL.md, "What someone must act on is a task")`,
     );
   }
@@ -810,7 +824,7 @@ export function taskPermissionProblems(items: ReadonlyArray<any>, known: Readonl
  * The rollups over `<child>.attached_to`: totals over the tasks, files or comments attached to the rollup's own entity, or
  * over a kind of one (rollup-fields.md, "Attached records"). `entities` holds the children, their bases up to the root, and
  * the rollups' own entities with the attachables each switches on (`attachables_get`); an entity that is not in it is not
- * checked. An `is_a` subtype of a rollup's own entity is found only among `entities`; the platform finds any other.
+ * checked. The rollup's own entity switches on the child itself, or, for a child that has kinds, one of its kinds. An `is_a` subtype of a rollup's own entity is found only among `entities`; the platform finds any other.
  */
 export function attachedRollupProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<string, EntityInfo>): string[] {
   const out: string[] = [];
@@ -843,56 +857,33 @@ export function attachedRollupProblems(fields: ReadonlyArray<any>, entities: Rea
       out.push(`${where}: ${child} is no attachable entity and no kind of one, so it has no attached_to (90262). Name a reference or parent field of ${child} that points at ${f.table_name} (rollup-fields.md, "The definition")`);
       continue;
     }
-    if (parent && !(parent.attachables_get ?? []).includes(root.table_name)) {
-      out.push(`${where}: ${f.table_name} does not switch ${root.table_name} on, so no ${child} record can belong to one of its records and the total would stay 0. Add "${root.table_name}" to its attachables_set ${section}`);
+    const kindOf = (x: string): boolean => {
+      const seen = new Set<string>();
+      for (let t: string | undefined = x; t && !seen.has(t); t = entities.get(t)?.id_type === "is_a" ? entities.get(t)!.id_refentity : undefined) { if (t === child) return true; seen.add(t); }
+      return false;
+    };
+    if (parent && !(parent.attachables_get ?? []).some(kindOf)) {
+      out.push(`${where}: ${f.table_name} does not switch ${child} on, so no ${child} record can belong to one of its records and the total would stay 0. Add "${child}" to its attachables_set ${section}`);
     }
   }
   return out;
 }
 
 /**
- * A kind of an attachable entity (an `is_a` subtype of tasks, files or comments) on `create_entity`: each of its records
- * belongs to one record through `attached_to`, which gives it that record's access, so at least one entity switches the
- * attachable on (attachments-and-files.md, "Records"): one of its module, in the payload or on the host, or one of
- * another module that the module reuses. The module's relationships are not written yet, so any entity on the host
- * counts here; the module's verification (`module-rbac-setup.ts`) checks the entities the module relates to. Without
- * one its records could belong to none, and a record without a parent is seen only by its creator, its assignees and
- * the holders of `<attachable>:view_all`. `known` holds the bases up to their roots, `attaching` the host's entities
- * that switch an attachable on.
+ * The kinds of an attachable entity (`is_a` subtypes of tasks, files or comments) among new entities that nothing
+ * switches on. A kind is switched on by its own name, in the `attachables_set` of each entity its records belong to: the
+ * name of its base does not admit it, so without that every attach is refused (91019). `owners` holds the entities
+ * outside the items that switch something on.
  */
-export function attachedOwnerProblems(items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>, attaching: ReadonlyArray<EntityInfo>): string[] {
-  const out: string[] = [];
-  const all = new Map<string, EntityInfo>(known);
-  for (const e of items) {
-    if (typeof e?.table_name !== "string") continue;
-    all.set(e.table_name, { table_name: e.table_name, id_type: e.id_type, id_refentity: e.id_refentity, attachable: e.attachable, attachables_get: Array.isArray(e.attachables_set) ? e.attachables_set : [], module_id: e.module_id });
-  }
-  const rootOf = (table: string): EntityInfo | undefined => {
-    let e = all.get(table);
-    const seen = new Set<string>();
-    while (e?.id_type === "is_a" && e.id_refentity && !seen.has(e.table_name)) {
-      seen.add(e.table_name);
-      e = all.get(e.id_refentity);
-    }
-    return e;
-  };
-  for (const e of items) {
-    if (e?.id_type !== "is_a" || typeof e.id_refentity !== "string" || !e.id_refentity) continue;
-    const root = rootOf(String(e.table_name));
-    if (!root || root.table_name === e.table_name || root.attachable !== true) continue;
-    const owners = [
-      ...items.filter((x) => Array.isArray(x?.attachables_set) && x.attachables_set.includes(root.table_name)).map((x) => all.get(String(x.table_name))!),
-      ...attaching.filter((x) => Array.isArray(x.attachables_get) && x.attachables_get.includes(root.table_name)),
-    ].filter((x) => x && x.table_name !== e.table_name);
-    if (owners.length) continue;
-    out.push(`${e.table_name}: a kind of ${root.table_name}, so each record belongs to a record through attached_to, which gives it that record's access; no entity switches ${root.table_name} on, so its records could belong to none, and a record without a parent is seen only by its creator, its assignees and the holders of ${root.table_name}:view_all. Switch ${root.table_name} on (attachables_set) for the entity of this module whose records these belong to, in this call or an earlier one, and give ${e.table_name} no reference or parent field to that entity; fields to other entities stay (attachments-and-files.md, "Records")`);
-  }
-  return out;
+export function kindsNotSwitchedOn(items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>, owners: ReadonlyArray<EntityInfo> = []): string[] {
+  const all = withItems(items, known);
+  const on = new Set<string>([...items.flatMap((e) => (Array.isArray(e?.attachables_set) ? e.attachables_set : [])), ...owners.flatMap((o) => o.attachables_get ?? [])]);
+  return items.map((e) => String(e?.table_name)).filter((t) => isAttachableKind(t, all) && !on.has(t));
 }
 
 /**
  * A `reference` or `parent` field on an attachable entity, or on a kind of one (an `is_a` subtype of tasks, files or
- * comments), that points at an entity switching that attachable on (attachments-and-files.md, "Records"): a record of it
+ * comments), that points at an entity switching that very entity on (attachments-and-files.md, "Records"): a record of it
  * belongs to such a record through `attached_to`, which gives it that record's access, and a relationship field grants
  * none. `entities` holds the fields' entities, their bases up to the root, and the entities the fields point at, with
  * the attachables each switches on (`attachables_get`, its base's included).
@@ -913,9 +904,9 @@ export function attachedRelationshipProblems(fields: ReadonlyArray<any>, entitie
     const root = rootOf(String(f.table_name));
     if (root?.attachable !== true) continue;
     const target = tableOf(f.reference_table);
-    if (!entities.get(target)?.attachables_get?.includes(root.table_name)) continue;
+    if (!entities.get(target)?.attachables_get?.includes(String(f.table_name))) continue;
     const kind = root.table_name === f.table_name ? `${f.table_name} is an attachable entity` : `${f.table_name} is a kind of ${root.table_name}`;
-    out.push(`${f.table_name}.${f.field_name}: ${kind}, and ${target} switches ${root.table_name} on, so a ${f.table_name} record belongs to a ${target} record through attached_to, which gives it that record's access; a ${f.format} field grants none. Leave the field out, and set attached_to ("${target}:<id>") when a record is inserted (attachments-and-files.md, "Records")`);
+    out.push(`${f.table_name}.${f.field_name}: ${kind}, and ${target} switches it on, so a ${f.table_name} record belongs to a ${target} record through attached_to, which gives it that record's access; a ${f.format} field grants none. Leave the field out, and set attached_to ("${target}:<id>") when a record is inserted (attachments-and-files.md, "Records")`);
   }
   return out;
 }
@@ -1287,23 +1278,13 @@ const spawnReadEntities: ReadEntities = async (tables) => {
 };
 
 const spawnReadModuleEntities: ReadModuleEntities = async (moduleIds) => {
-  const args = JSON.stringify({ filters: `module_id=in.(${moduleIds.map(pgValue).join(",")})`, select: "table_name,module_id,name_sort,is_child,attachable", limit: 10000 });
+  const args = JSON.stringify({ filters: `module_id=in.(${moduleIds.map(pgValue).join(",")})`, select: "table_name,module_id,name_sort,is_child", limit: 10000 });
   const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   proc.stdin.write(args);
   proc.stdin.end();
   const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
   if (code !== 0) return null;
   try { return JSON.parse(out) as NavigationInfo[]; } catch { return null; }
-};
-
-const spawnReadAttachingEntities: ReadAttachingEntities = async (attachables) => {
-  const args = JSON.stringify({ select: "table_name,module_id,attachables_get", limit: 10000 });
-  const proc = Bun.spawn(["semantius", "call", "crud", "read_entity"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  proc.stdin.write(args);
-  proc.stdin.end();
-  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  if (code !== 0) return null;
-  try { return (JSON.parse(out) as EntityInfo[]).filter((e) => Array.isArray(e.attachables_get) && e.attachables_get.some((a) => attachables.includes(a))); } catch { return null; }
 };
 
 const spawnReadFields: ReadFields = async (ids) => {
@@ -1496,7 +1477,7 @@ export async function main(
   readPermissions: ReadPermissions = spawnRead, print: (line: string) => void = console.log,
   readEntities: ReadEntities = spawnReadEntities, readFields: ReadFields = spawnReadFields, readPrefixes: ReadPrefixes = spawnReadPrefixes,
   readFieldRefs: ReadFieldRefs = spawnReadFieldRefs, readParentFields: ReadParentFields = spawnReadParentFields,
-  readBases: ReadBases = spawnReadBases, readAttachingEntities: ReadAttachingEntities = spawnReadAttachingEntities,
+  readBases: ReadBases = spawnReadBases,
   readModuleEntities: ReadModuleEntities = spawnReadModuleEntities,
 ): Promise<number> {
   // --check and --raw come first, in either order; the tool and the file follow.
@@ -1586,8 +1567,7 @@ export async function main(
     if (unread) problems.push("the entities its reference and parent fields point at could not be read from the host, so the fields were not checked against attached_to; check the connection and run it again.");
     else problems.push(...attachedRelationshipProblems(attachedCandidates, known));
   }
-  // A kind of tasks, files or comments needs an entity that switches it on: the bases up to their roots are read, then,
-  // only when a root is attachable, the entities of the host that switch it on.
+  // The bases of the is_a entities up to their roots, which say whether an entity is a kind of tasks, files or comments.
   const kinds = tool === "create_entity" ? entityList.filter((e) => e.id_type === "is_a" && typeof e.id_refentity === "string" && e.id_refentity) : [];
   const known = new Map<string, EntityInfo>();
   if (kinds.length) {
@@ -1600,13 +1580,7 @@ export async function main(
       for (const e of read) known.set(e.table_name, e);
       ask = [...new Set(read.map((e) => e.id_type === "is_a" ? e.id_refentity : undefined).filter((t): t is string => !!t))].filter((t) => !known.has(t) && !inPayload.has(t));
     }
-    const roots = [...known.values(), ...entityList].filter((e: any) => e?.attachable === true).map((e: any) => String(e.table_name));
-    if (unread) problems.push("the bases of the is_a entities could not be read from the host, so a kind of tasks, files or comments was not checked for an entity that switches it on; check the connection and run it again.");
-    else if (roots.length) {
-      const attaching = await readAttachingEntities(roots);
-      if (!attaching) problems.push("the entities that switch tasks, files or comments on could not be read from the host, so a kind of one was not checked for an entity that switches it on; check the connection and run it again.");
-      else problems.push(...attachedOwnerProblems(entityList, known, attaching));
-    }
+    if (unread) problems.push("the bases of the is_a entities could not be read from the host, so a kind of tasks, files or comments was not checked; check the connection and run it again.");
   }
   if (tool === "create_entity") problems.push(...asksToActFileProblems(file, entityList, known), ...taskPermissionProblems(entityList, known));
   // A multi-reference writes rows of its junction, whose label field must not be required.
@@ -1673,7 +1647,10 @@ export async function main(
   const written = new Set(fields.filter((f) => typeof f.format === "string").map((f) => `${f.table_name}.${f.field_name}`));
   const attachedRollups = fields.filter((f) => rollupRelationshipOf(f)?.[1] === ATTACHED_TO);
   if (attachedRollups.length) {
-    const read = await readFamilies(attachedRollups.flatMap((f) => [String(f.table_name), rollupRelationshipOf(f)![0]]), readEntities);
+    let read = await readFamilies(attachedRollups.flatMap((f) => [String(f.table_name), rollupRelationshipOf(f)![0]]), readEntities);
+    // A child its rollup's entity does not name itself may have kinds that it names: those are read too.
+    const others = read ? [...new Set(attachedRollups.flatMap((f) => { const list = read!.get(String(f.table_name))?.attachables_get ?? []; return list.includes(rollupRelationshipOf(f)![0]) ? [] : list; }))].filter((t) => !read!.has(t)) : [];
+    if (read && others.length) { const more = await readFamilies(others, readEntities); read = more && new Map([...more, ...read]); }
     if (!read) problems.push("the entities of its rollups over attached_to could not be read from the host, so those rollups were not checked; check the connection and run it again.");
     else problems.push(...attachedRollupProblems(attachedRollups, read));
   }
@@ -1739,11 +1716,17 @@ export async function main(
     if (problems.length > 1) printError(`${file}: ${problems.length} problems, nothing sent; fix them all, then run it again.`);
     return 1;
   }
+  // A kind is created before the entity that switches it on, so what is still to do is said, not refused.
+  const waiting = tool === "create_entity" ? kindsNotSwitchedOn(entityList, known) : [];
+  const next = waiting.length ? `next: switch ${waiting.join(", ")} on, by ${waiting.length === 1 ? "its" : "their"} own name, in the attachables_set of each entity the records belong to; until then no record can be attached (91019) (attachments-and-files.md, "Switching attachments on")` : "";
   if (check) {
+    if (next) print(next);
     print(`${file}: valid for ${tool}${checked ? `; ${checked} permission name(s) found on the host` : ""}; nothing sent`);
     return 0;
   }
-  return send(tool, JSON.stringify(withoutNone(tool, payload)), raw);
+  const code = await send(tool, JSON.stringify(withoutNone(tool, payload)), raw);
+  if (code === 0 && next && !raw) print(next);
+  return code;
 }
 
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

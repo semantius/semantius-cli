@@ -23,7 +23,7 @@ Sample data is one file of records. You write the records; the CLI checks the fi
 bun "<skill-folder>/references/seed-lib.ts" --describe <table>,<table>
 ```
 
-- `--describe` adds the platform's `tasks`, `comments` and `files` that the tables switch on ("Tasks, comments and files"), then prints the file's skeleton and, for each table:
+- `--describe` adds the `tasks`, `comments`, `files` and kinds of them that the tables switch on ("Tasks, comments and files"), then prints the file's skeleton and, for each table:
   - how a record names itself, and on the platform's `tasks`, `comments` and `files` where its ids start;
   - every column with its format, whether it is required, its default, and the empty value it takes when the record's state leaves it empty;
   - the values of each enum;
@@ -80,9 +80,9 @@ Write it as `.tmp_deploy/seed_<module_slug>.json`, with your file-write tool:
 
 ## Tasks, comments and files
 
-The records of a table that switches on tasks, comments or files get some, as people would have left them. `--describe` adds the platform's `tasks`, `comments` and `files` to the file for the tables that switch them on. A kind of one that the build created (project tasks, an `is_a` subtype of `tasks`) stands for it: the file seeds the kind, and `--describe` does not add the platform's entity.
+The records of a table that switches on tasks, comments or files get some, as people would have left them. `--describe` adds each entity the tables switch on to the file: the platform's `tasks`, `comments` and `files`, and a kind of one that the build created (project tasks, an `is_a` subtype of `tasks`), each on its own. A table that lists only the kind gets records of the kind and no plain tasks; one that lists both gets both.
 
-- **Each belongs to a record of the file.** `attached_to` names it as `<table>:<id>`, with the id as that record writes it: `"attached_to": "contracts:contract_sr1"`. The record it names gives it its access (`attachments-and-files.md` → "Records"). Never `""`, and never a record the file does not seed. The platform lets a record have no parent, so a person may add one without, but a sample record always has one: the seed command refuses the file otherwise, and refuses any record of one of them, or of a kind of one, when no table of the file switches that entity on ("Run", step 1).
+- **Each belongs to a record of the file.** `attached_to` names it as `<table>:<id>`, with the id as that record writes it: `"attached_to": "contracts:contract_sr1"`. The record it names gives it its access (`attachments-and-files.md` → "Records"). Never `""`, and never a record the file does not seed. The platform lets a record have no parent, so a person may add one without, but a sample record always has one: the seed command refuses the file otherwise, and refuses any record of one of them, or of a kind of one, when no table of the file switches that very entity on ("Run", step 1).
 - **How many.** About half the records of each such table get some: 1 to 3 tasks or comments, 1 or 2 files, at most 20 records per table.
 - **They agree with their record.** A record in a final state (expired, closed, canceled) has only done or canceled tasks. An open record has open or in-progress tasks with due dates ahead, and perhaps one that is done. A comment reads as a remark on its record and names what that record names. Dates fall within the record's life.
 - **A task is the seeding user's or nobody's.** `assigned_user` names the user who seeds (marked in the `--describe` list) or is `null`, and `assigned_role` is `null`, so a sample task never lands in another person's task list or in a role's queue.

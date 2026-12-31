@@ -404,7 +404,7 @@ const isRelationship = (f: FieldMeta): boolean => (f.format === "reference" || f
  */
 const recordColumns = (m: TableMeta): FieldMeta[] =>
   [...writtenFields(m).values()].filter((f) => f.field_name !== "id" && f.format !== "binary" && !notInRecord(f) && !platformFills(m, f.field_name) && !["id", "audit", "core"].includes(f.ctype));
-/** The attachable entities (tasks, comments, files) an entity switches on, its base's included. */
+/** The attachable entities (tasks, comments, files, and kinds of them, each by its own name) an entity switches on, its base's included. */
 const attachablesOf = (m: TableMeta): string[] => (Array.isArray(m.entity.attachables_get) ? m.entity.attachables_get.map(String) : []);
 /** A record reference `<table>:<key>` with a sample key padded as the import stores it; "" for none. */
 const padRef = (value: unknown): string => {
@@ -498,9 +498,8 @@ export async function describeTables(names: ReadonlyArray<string>): Promise<stri
   // Each round trip to the host costs seconds: the tables are read together, then the tables they relate to and the
   // users, roles and modules they name.
   const askedMetas = await Promise.all(asked.map((t) => metaOf(t)));
-  // The tasks, comments and files the tables switch on are seeded with them, unless the file seeds a kind of one.
-  const added = [...new Set(askedMetas.flatMap(attachablesOf))]
-    .filter((a) => !asked.includes(a) && !askedMetas.some((m) => rootOf(m).table === a));
+  // What the tables switch on is seeded with them: tasks, comments and files, and each kind of one, on its own.
+  const added = [...new Set(askedMetas.flatMap(attachablesOf))].filter((a) => !asked.includes(a));
   const tables = [...asked, ...added];
   const metas = [...askedMetas, ...(await Promise.all(added.map((t) => metaOf(t))))];
   // The module of the file: the one most of the tables asked for belong to. A table of another module that holds the
@@ -551,11 +550,11 @@ export async function describeTables(names: ReadonlyArray<string>): Promise<stri
       if (platformFills(m, f.field_name) || ["id", "audit", "core"].includes(f.ctype)) { never.push(f.field_name); continue; }
       const notes: string[] = [f.format];
       if (isAttachedTo(f)) {
-        // The family's root is the attachable entity; a table admits it when it switches it on, its base's included.
-        const owners = metas.filter((t) => attachablesOf(t).includes(String(f.table_name)));
+        // The field is the root's; a table admits a record when it switches the record's own entity on.
+        const owners = metas.filter((t) => attachablesOf(t).includes(m.table));
         notes.push(owners.length
           ? `the record of the file it belongs to, "<table>:<id>", such as "${owners[0].table}:${idExample(owners[0]).replace(/^"|"$/g, "")}", of ${owners.map((t) => t.table).join(", ")}; never empty. A record on one in a final state is finished itself`
-          : `no table of the file switches ${f.table_name} on: seed no records of ${m.table}`);
+          : `no table of the file switches ${m.table} on: seed no records of it`);
         columns.push(`${f.field_name} (${notes.join(", ")})`);
         continue;
       }
@@ -759,7 +758,7 @@ export function prepareSeed(path: string): string {
 /**
  * Before the import: each record of tasks, comments or files, or of a kind of one (an `is_a` subtype such as project
  * tasks), names the record of the file it belongs to in `attached_to`, `<table>:<id>`, of a table of the file that
- * switches that entity on. The platform lets a record have no parent, so a person may make one without, but a sample
+ * switches that very entity on. The platform lets a record have no parent, so a person may make one without, but a sample
  * record always has one (seed-data.md → "Tasks, comments and files"). The file names only tables, so this reads their
  * entities from the host. Throws with every record that has no such parent.
  */
@@ -777,9 +776,9 @@ export async function checkAttached(path: string): Promise<string> {
   for (const t of tables) {
     const root = rootOf(metas.get(t.table)!);
     if (root.entity.attachable !== true || !t.records.length) continue;
-    const owners = tables.filter((o) => attachablesOf(metas.get(o.table)!).includes(root.table)).map((o) => o.table);
+    const owners = tables.filter((o) => attachablesOf(metas.get(o.table)!).includes(t.table)).map((o) => o.table);
     if (!owners.length) {
-      wrong.push(`${t.table}: no table of the file switches ${root.table} on, so none of its ${t.records.length} record(s) can belong to one: seed none of them`);
+      wrong.push(`${t.table}: no table of the file switches it on, so none of its ${t.records.length} record(s) can belong to one: seed none of them`);
       continue;
     }
     for (const r of t.records) {
@@ -793,7 +792,7 @@ export async function checkAttached(path: string): Promise<string> {
       }
       const [table, id] = [ref.slice(0, at), ref.slice(at + 1)];
       if (!owners.includes(table)) {
-        wrong.push(`${where}: attached_to "${ref}" names ${table}, which ${ids.has(table) ? `does not switch ${root.table} on` : "the file does not seed"}; it names a record of ${owners.join(" or ")}`);
+        wrong.push(`${where}: attached_to "${ref}" names ${table}, which ${ids.has(table) ? `does not switch ${t.table} on` : "the file does not seed"}; it names a record of ${owners.join(" or ")}`);
       } else if (!ids.get(table)!.has(id)) {
         wrong.push(`${where}: attached_to "${ref}" names no record of ${table} in the file`);
       }
