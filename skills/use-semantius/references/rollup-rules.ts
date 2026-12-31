@@ -10,7 +10,8 @@
  *     counts, or "all". Asked for a child with a number field; each field takes a `sum`.
  *
  * No fact is asked, and no rollup expected, for a junction, an entity's relationship to itself, an `is_a` or `has_a`
- * entity on either side (the platform refuses it, 90249), or a relationship field with `unique_value`, whose parent has
+ * entity on either side (the platform refuses it over a relationship field, 90249; a count of attached tasks is a rollup
+ * over `attached_to`, which `attachedRollupProblems` in `call-file.ts` checks), or a relationship field with `unique_value`, whose parent has
  * at most one child. A catalog takes no count. A rollup the facts do not ask for is not refused: the request may call
  * for it.
  *

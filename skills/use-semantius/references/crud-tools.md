@@ -44,7 +44,7 @@ A new module, with its permissions and roles, is created by `references/module-r
 | `create_permission` | `permission_name`, `module_id` | `description`; `included_permissions_set` names the narrower permissions it includes, in the same call |
 | `create_role` | `role_name` | `slug`, `module_id`; `permission_names_set` grants permissions in the same call (needs `admin`) |
 | `create_entity` | `table_name`, `module_id` | `singular_label` (pass it), `entity_type`, `view_permission`, `edit_permission`; `id_type` and `type_prefix` when the key is not `auto_increment` (`data-modeling.md` → "Choosing the key type"); `attachables_set` for the platform's tasks, files and comments; `label_column_label` only when the label field's default title does not fit |
-| `create_field` | `table_name`, `field_name` | `title`, `format`; `reference_table` for a `reference`, `parent` or `multi-reference` field; `filter` for a `filter` field; `rollup` for an aggregate over a child entity |
+| `create_field` | `table_name`, `field_name` | `title`, `format`; `reference_table` for a `reference`, `parent` or `multi-reference` field; `filter` for a `filter` field; `rollup` for an aggregate over a child entity or over attached tasks, files or comments |
 | `create_permission_hierarchy` | `including_permission_name`, `included_permission_name` | |
 | `create_role_permission` | `role_id`, `permission_name` | |
 | `create_user` | `external_id` | `email`; `roles_set`, the role ids, which always include role 1. Only a holder of admin sets external_id (90107); an agent gets one |

@@ -2,6 +2,13 @@
 
 This file is history, not contract: it is **not** loaded into context at runtime. The body of `SKILL.md` is always the current contract. Newest entries first.
 
+## An import says what its records are, and that imported tasks get a table of their own
+
+2026-12-31. Asked for by Martin Amm, with the use-semantius change of the same day: `call-file.ts` refuses a new operational entity until `asks-to-act.json` beside the payload says why its records do not exist to get someone to act.
+
+- `SKILL.md` Stage 4 and `importer-essentials.md`: the import writes that file. When the rows are tasks, the plan before the first write says that they become a table of their own, since the import never loads into the platform's tasks, and the user's yes is the recorded reason.
+- `SKILL.md` Stage 3: a `platform entity` line of the matcher is no table to load into.
+
 ## Enum entries carry a label, a color and an icon, with "none" where nothing fits
 
 2026-12-21. Asked for by Martin Amm, with the use-semantius change of the same day: `create-fields.ts` sent `enum_values` as the mapping held them, so a CSV enum could reach the platform as plain values.

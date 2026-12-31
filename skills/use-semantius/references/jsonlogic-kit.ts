@@ -15,7 +15,7 @@
  * A build writes its model with `writeModel(".tmp_deploy", { entities, fields, access, relationships, navigation })`: it
  * checks the entities, the fields, the access record, the relationship record and the navigation order together
  * (`modelProblems`, `navigationSorts`), names every problem, and writes `entities.json` (with each `name_sort` the
- * navigation order gives), `fields.json`, `access.json` and `relationships.json` only when there is none.
+ * navigation order gives), `fields.json`, `access.json`, `relationships.json` and `asks-to-act.json` only when there is none.
  * The access record says who moves a record into each state of each `workflow_state` (`access-rules.ts`);
  * `module-rbac-setup.ts --access` writes the gates and roles from it once the entities exist. The relationship record
  * holds the facts that decide each relationship field's format (`relationship-rules.ts`) and the rollups over it
@@ -26,7 +26,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { coverageProblems, labelColumnProblems, lifecycleNameProblems, lifecycleValueProblems, lifecyclesOf, planAccess, shapeProblems, type AccessRecord } from "./access-rules";
-import { FIELD_FORMATS as FORMATS, attachProblems, entityIconProblems, enumEntryProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, writeTierProblems, type EntityInfo } from "./call-file";
+import { ASKS_TO_ACT_FILE, FIELD_FORMATS as FORMATS, asksToActProblems, attachProblems, attachedRollupProblems, entityIconProblems, enumEntryProblems, fieldProblems, fileRuleProblems, formatProblems, iconProblems, isKindOfTasks, keyProblems, labelReadProblems, madeFieldProblems, multiReferenceProblems, nameProblems, navigationOrder, rollupRelationshipProblems, taskPermissionProblems, writeTierProblems, type AsksToAct, type EntityInfo } from "./call-file";
 import { cascadeProblems, otherParentProblems, parentChainProblems, relationshipProblems, splitReferenceTable, type RelationshipRecord } from "./relationship-rules";
 import { rollupProblems } from "./rollup-rules";
 
@@ -292,10 +292,14 @@ const NO_EMPTY_VALUE = new Set(["boolean", "integer", "int32", "int64", "number"
  * - a `parent` field without `restrict` on an entity with a `workflow_state` of its own;
  * - a relationship between two entities of the model whose entry lacks a fact that decides its rollups, and a count or
  *   a sum those facts call for that the model lacks (`rollup-rules.ts`);
+ * - an operational entity that is no kind of the platform's tasks and whose entry in `asksToAct` does not say why its
+ *   records do not exist to get someone to act, and an entry that names no entity of the model (`asksToActProblems`);
+ * - a kind of tasks with other permissions than it takes (`taskPermissionProblems`);
+ * - a rollup over `attached_to` that the platform refuses or that would stay 0 (`attachedRollupProblems`);
  * - when `navigation` is passed, every problem of it (`navigationSorts`); `writeModel` also refuses a model without it.
  * A field whose entity is not in `entities` is checked by `call-file.ts` alone, except against the relationship record.
  */
-export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord, navigation?: Navigation): string[] {
+export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArray<any>, access?: AccessRecord, relationships?: RelationshipRecord, navigation?: Navigation, asksToAct?: AsksToAct): string[] {
   const byTable = new Map<string, any>(entities.filter((e) => typeof e?.table_name === "string").map((e) => [e.table_name, e]));
   const out = [
     ...keyProblems("create_entity", entities), ...keyProblems("create_field", fields),
@@ -341,6 +345,12 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
   out.push(...relationshipProblems(fields, relationships, access, "relationships (writeModel)"));
   out.push(...parentChainProblems(fields), ...otherParentProblems(fields, relationships, access), ...cascadeProblems(fields));
   out.push(...rollupProblems(entities, fields, relationships, access, "relationships (writeModel)"));
+  const platform = new Map(PLATFORM_ATTACHABLES.map((table_name): [string, EntityInfo] => [table_name, { table_name, attachable: true }]));
+  const record = "asksToAct (writeModel)";
+  out.push(...asksToActProblems(entities, asksToAct, platform, record), ...taskPermissionProblems(entities, platform));
+  const unknown = Object.keys(asksToAct ?? {}).filter((t) => !byTable.has(t));
+  if (unknown.length) out.push(`${record} names ${unknown.join(", ")}, which ${unknown.length === 1 ? "is no entity" : "are no entities"} of this model`);
+  out.push(...attachedRollupProblems(fields, new Map([...platform, ...entities.map((e): [string, EntityInfo] => [e.table_name, { ...e, attachables_get: e.attachables_set ?? [] }])])));
   if (navigation !== undefined) out.push(...navigationSorts(entities, fields, navigation).problems);
   return out;
 }
@@ -349,9 +359,11 @@ export function modelProblems(entities: ReadonlyArray<any>, fields: ReadonlyArra
  * A new entity is created with its module's tier permissions, which `module-rbac-setup.ts` made with the module:
  * read with `<slug>:read`, written with `<slug>:manage` or `<slug>:admin`. Any other, such as `<slug>:write_<entity>`,
  * does not exist yet; `module-rbac-setup.ts --access` creates it and switches the entity (rbac.md, "Choosing an entity's permissions").
+ * A kind of the platform's tasks is written with `public:write` instead (`taskPermissionProblems`).
  */
 function entityPermissionProblems(entities: ReadonlyArray<any>): string[] {
-  const prefixOf = (p: unknown) => (typeof p === "string" && p.includes(":") ? p.split(":")[0] : "");
+  const prefixOf = (p: unknown) => (typeof p === "string" && p.includes(":") && !p.startsWith("public:") ? p.split(":")[0] : "");
+  const byTable = new Map<string, EntityInfo>(entities.map((e) => [e?.table_name, e]));
   const tally = new Map<string, number>();
   for (const e of entities) for (const p of [e?.edit_permission, e?.view_permission]) if (prefixOf(p)) tally.set(prefixOf(p), (tally.get(prefixOf(p)) ?? 0) + 1);
   const slug = [...tally.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
@@ -362,6 +374,7 @@ function entityPermissionProblems(entities: ReadonlyArray<any>): string[] {
     if (typeof e?.view_permission === "string" && e.view_permission !== `${slug}:read`) {
       out.push(`${e.table_name}: view_permission is ${e.view_permission}, but a new entity of the module is created with ${slug}:read; ${later}.`);
     }
+    if (isKindOfTasks(e?.table_name, byTable) === true) continue;
     if (typeof e?.edit_permission === "string" && ![`${slug}:manage`, `${slug}:admin`].includes(e.edit_permission)) {
       out.push(`${e.table_name}: edit_permission is ${e.edit_permission}, which does not exist when create_entity runs. Create the entity with ${slug}:manage (${slug}:admin for a catalog entity); ${later}.`);
     }
@@ -488,13 +501,13 @@ export function junctionLabels(entities: ReadonlyArray<any>, fields: ReadonlyArr
  * Writes a new model's payloads into `dir` once `modelProblems` finds nothing: `entities.json` (or `entities-1.json`,
  * `entities-2.json`, … for an `is_a` / `has_a` family, one file per level, bases first), with each entity's `name_sort`
  * from `navigation`, `labels.json` when a multi-reference reads through a junction of the model (its label field made
- * optional), `fields.json` in the order `orderFields` gives, `access.json` when the model has an access record, and
- * `relationships.json` when it has a relationship record. `navigation` is required: the steps of a process or a cycle,
+ * optional), `fields.json` in the order `orderFields` gives, `access.json` when the model has an access record,
+ * `relationships.json` when it has a relationship record, and always `asks-to-act.json`, so none of an earlier model stays. `navigation` is required: the steps of a process or a cycle,
  * `"default"` or `"alphabetical"` (`navigationSorts`). Throws, naming every problem, and writes nothing otherwise.
  */
-export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord; navigation: Navigation }): void {
+export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; fields: ReadonlyArray<any>; access?: AccessRecord; relationships?: RelationshipRecord; asksToAct?: AsksToAct; navigation: Navigation }): void {
   const { sorts, problems: navigationProblems } = navigationSorts(model.entities, model.fields, model.navigation);
-  const problems = [...modelProblems(model.entities, model.fields, model.access, model.relationships), ...navigationProblems];
+  const problems = [...modelProblems(model.entities, model.fields, model.access, model.relationships, undefined, model.asksToAct), ...navigationProblems];
   if (problems.length) throw new Error(`writeModel ${dir}: nothing written, ${problems.length} problem(s):\n  - ${problems.join("\n  - ")}`);
   model = { ...model, entities: model.entities.map((e) => (sorts.has(e.table_name) ? { ...e, name_sort: sorts.get(e.table_name) } : e)) };
   const tables = new Set(model.entities.map((e) => e.table_name));
@@ -534,6 +547,9 @@ export function writeModel(dir: string, model: { entities: ReadonlyArray<any>; f
     writeFileSync(relationshipsPath, `${JSON.stringify(model.relationships, null, 2)}\n`);
     console.log(`wrote ${relationshipsPath}`);
   }
+  const asksToActPath = join(dir, ASKS_TO_ACT_FILE);
+  writeFileSync(asksToActPath, `${JSON.stringify(model.asksToAct ?? {}, null, 2)}\n`);
+  console.log(`wrote ${asksToActPath}`);
   const order = navigationOrder(model.entities.filter((e) => sorts.has(e.table_name)));
   console.log(sorts.size
     ? `navigation: ${order.map((e) => `${e.plural_label || e.singular_label || e.table_name} ${e.name_sort}`).join(", ")}`

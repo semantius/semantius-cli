@@ -2,6 +2,31 @@
 
 This file is history, not contract: it is **not** loaded into context at runtime. The body of `SKILL.md` is always the current contract. Newest entries first.
 
+## What someone must act on is a task of the platform
+
+2026-12-31. Asked for by Martin Amm, after builds made entities of their own for things people have to act on, although the platform has tasks: the skill neither said to use them nor stopped a separate entity, and a name such as `site_tasks` got the question about a similar name, which does not offer a kind of tasks. Decided by Martin Amm: whether something is a task follows from what it is for, never from a list of names; the scripts refuse such an entity unless it is a kind of tasks or a reason is recorded; approvals are tasks like any other, and how approvals run stays as it is; and one kind of task may belong to records of several entities. The platform takes rollups over `attached_to` since its 0.6.0, for tasks and for an `is_a` kind of them, so progress on a record is no reason for a separate entity.
+
+- `SKILL.md`: the new section "What someone must act on is a task", with pointers from Golden Rule 1 and the Quick Decision Guide. "Before any new entity": a match on `tasks` is rated by what the records are for, and its question recommends what the rule gives.
+- `call-file.ts` (`asksToActProblems`) and `writeModel` (`asksToAct`, written as `asks-to-act.json`): every new operational entity that is no kind of `tasks` says in one line why its records do not exist to get someone to act.
+- One kind of tasks, files or comments may serve several entities, each of which switches the platform's on (`build-module.md`, `attachments-and-files.md`); each record still belongs to one.
+- A kind of `tasks` is read with `<slug>:read` and written with `public:write` (`taskPermissionProblems`; `rbac.md` → "Choosing an entity's permissions"): with a permission of the module, the person a task is assigned to could not complete it. `module-rbac-setup.ts --access` makes no `write_<entity>` permission for such an entity.
+- `rollup-fields.md` → "Attached records", `entity-families.md` → "Limits" and "Error codes", and `attachedRollupProblems` in `call-file.ts` and `writeModel`: rollups over `attached_to`. Both scripts refused one over a kind of tasks.
+- `build-module.md`: the question in step 1, the row on when an entity gets tasks, the counts of a record's tasks, the line of a kind in the entity list. `attachments-and-files.md`, `review-module.md`, `data-modeling.md` and `crud-tools.md` follow.
+- `entity-match-checker.ts`: a name that ends in a word for tasks is a platform-entity match. Files and comments match by their whole names, as before.
+- `docs/flows.md`: rows 8.3, 8.5, 8.6 and 8.7; every other row was re-read and stays.
+- Tests: `call-file.test.ts`, `jsonlogic-kit.test.ts`, `entity-match-checker.test.ts`, `access-rules.test.ts`.
+
+## A same name for a different thing gets a separate entity
+
+2026-12-26. Asked for by Martin Amm, when the playbooks stopped putting a word in front of entity names that mean something else in another domain (Offer in hiring and in sales): telling them apart is the work of the build, which compares each new entity with the instance. A same-name match always recommended the existing entity and used it with no answer, also when it held something else. Decided by Martin Amm: when the existing entity is plainly a different thing, a separate entity with a name that states its concept in full is recommended.
+
+- `SKILL.md` → "Before any new entity", step 3: a same-name match is rated too, by the existing entity's label, module and description; in doubt it is the same thing.
+- Step 4: "Same name" is two rows. For the same thing nothing changes. For a different thing the question offers the new entity under its name in full (recommended), renaming the existing one, or using the existing one; with no answer the new one is created under its name in full.
+- Step 5: `--separate` also names that entity, because its name in full can match the existing one as a similar name (`job_offers` and `offers`), and it is not asked about twice.
+- `build-module.md`: the final response names an entity that got its name in full with no answer.
+- `docs/flows.md`: rows 8.2, 8.3 and 8.8; every other row was re-read and stays.
+- `entity-match-checker.ts`: only its usage text follows; its matching is unchanged.
+
 ## The skill answers its Snyk findings
 
 2026-12-25. Asked for by Martin Amm, after the Snyk audit on skills.sh rated the skill critical with four findings. Decided by Martin Amm: the token in the description goes, because the domain skills that counted it are not in use; the sign-in text names the OAuth device flow; the rule on record content and the wider delete confirmation are added.

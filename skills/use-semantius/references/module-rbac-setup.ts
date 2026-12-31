@@ -521,9 +521,9 @@ async function setup(o: Options, transport: Transport, out: (line: string) => vo
     const rule = kind === "typeid" ? `a Typed Id prefix is ${PREFIX_RULE}, here "${singulars[0]}"` : `a Typed Number prefix is ${NUMBER_PREFIX_RULE}`;
     print(`warning: ${e.table_name}: type_prefix "${e.type_prefix}" ${wrong}; ${rule} (data-modeling.md, "Choosing the key type"). ${what}`);
   }
-  // A kind of tasks, files or comments, or the module's own attachable entity, belongs to records of one entity through
-  // attached_to, which gives a record that record's access (attachments-and-files.md, "Records"): an entity of the
-  // module, or one of another module that the module relates to. Its records cannot be seen otherwise, so these
+  // Each record of a kind of tasks, files or comments, or of the module's own attachable entity, belongs to one record
+  // through attached_to, which gives it that record's access (attachments-and-files.md, "Records"): of one or more entities
+  // of the module, or of another module that the module relates to. Its records cannot be seen otherwise, so these
   // warnings make every run unverified, with --access or without.
   const attachableRoot = (t: string, seen = new Set<string>()): string => {
     const e = keyed.get(t);

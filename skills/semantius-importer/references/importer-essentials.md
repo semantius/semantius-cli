@@ -66,6 +66,12 @@ Never with `create_*` calls. `SKILL.md` → Stage 4 runs `module-rbac-setup.ts` 
 {"data": {"table_name": "products", "singular_label": "Product", "plural_label": "Products", "description": "...", "icon_name": "package", "label_column": "product_name", "module_id": 3, "entity_type": "operational_record", "view_permission": "catalog:read", "edit_permission": "catalog:manage"}}
 ```
 
+`<run-folder>/asks-to-act.json`, for an operational entity, one line that says why its records do not exist to get someone to act, or that the user chose a table of its own for imported tasks (`SKILL.md` → Stage 4):
+
+```json
+{ "products": "what the company sells" }
+```
+
 ```bash
 bun "<skill-folder>/../use-semantius/references/call-file.ts" create_entity <run-folder>/entity.json
 ```

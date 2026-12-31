@@ -32,7 +32,7 @@ The platform's three attachable entities are switched on per entity of the build
 |---|---|---|
 | `files` | Are records people collect documents, emails or photos for | Its files each have a fixed role: those are file fields |
 | `comments` | Are discussed by people over the record's life: a case, a contract under negotiation, a request, a candidate | Nobody discusses a record: it is set once and read |
-| `tasks` | Lead to work that someone does and that is not the record itself: a contract to renew, a customer to call back, an asset to service | The records are units of work themselves, with their own status and assignee (tickets, incidents, work orders): their work is the record |
+| `tasks` | Lead to something a person or a role has to do or decide: a contract to renew, a customer to call back, an asset to service, a request that waits for its approval. Always on an entity whose records a kind of `tasks` belongs to | One person works the record itself from start to end, and no part of that work is handed to anyone else |
 
 **None of the three goes on:**
 
@@ -44,7 +44,7 @@ The platform's three attachable entities are switched on per entity of the build
 |---|---|
 | `contracts` | `["tasks", "files", "comments"]` |
 | `customers` | `["tasks", "files", "comments"]` |
-| `complaints` (a unit of work with its own status) | `["files", "comments"]` |
+| `complaints` (each worked by one person) | `["files", "comments"]` |
 | `assets` | `["tasks", "files"]` |
 | `order_lines` (shown on the order's page) | none |
 | `currencies` (catalog) | none |
@@ -61,11 +61,13 @@ They belong to the platform's `_core` module and are switched on, never recreate
 | `files` | Typed Id `file_…` | `name` (label), `content` (a file field) | `size` is set by the database |
 | `comments` | Typed Id `comment_…` | `body` (`markdown`) | The label is the start of the body. A comment's author edits it with only the view permission on its parent; a comment without a parent is a personal note |
 
-**A new entity that means one of them is a match.** `entity-match-checker.ts` flags a new entity that the words for tasks, files or comments name (a to-do, an action item, a document, a note) as a "platform entity" match, settled like any match (`SKILL.md` → "Before any new entity"):
+**Whether a new entity is a task** is decided by what its records are for, not by its name: `SKILL.md` → "What someone must act on is a task".
 
-1. **Use the platform's (recommended, and the choice when the user does not answer):** no new entity; switch the platform's on for the entities whose records they belong to.
-2. **A kind of it, with fields of its own:** an `is_a` subtype of the platform's entity (`entity-families.md`), such as a contract document with a signed date and its signer under `files`. A subtype of `tasks` takes a Typed Number prefix of its own (`BUG`; `data-modeling.md` → "Choosing the key type"). Its records belong to records of one entity, the one they are made for (a contract document to its contract): an entity of the module, which switches the platform's entity on, or an entity the build reuses that has it switched on already. Each record names its record in `attached_to`, as the platform's do, and the subtype takes no `reference` or `parent` field to that entity. A relationship field to another entity stays, as on any entity: it relates a record and gives it no access ("Records").
-3. **A separate entity,** only when the user chooses it, with a name that states its concept in full (`project_tasks`).
+**A new entity that means one of them is a match.** `entity-match-checker.ts` flags a new entity that the words for tasks, files or comments name (a to-do, an action item, a document, a note), or whose name ends in a word for tasks, as a "platform entity" match, settled like any match (`SKILL.md` → "Before any new entity"):
+
+1. **Use the platform's (recommended for files and comments, and for tasks that need nothing of their own):** no new entity; switch the platform's on for the entities whose records they belong to.
+2. **A kind of it, with a list and fields of its own (recommended for tasks that need something of their own):** an `is_a` subtype of the platform's entity (`entity-families.md`), such as a contract document with a signed date and its signer under `files`. The records of a kind of `tasks` are tasks: they are assigned, claimed and completed as tasks are, and stand in the assignee's `my_tasks`. The kind is read with the module's `<slug>:read` and written with `public:write` (`rbac.md` → "Choosing an entity's permissions"). Its `status` says whether a task is open or done; a result (approved, rejected) or a stage of its own is a field of the kind. A subtype of `tasks` takes a Typed Number prefix of its own (`BUG`; `data-modeling.md` → "Choosing the key type"). Its records belong to the records they are made for (a contract document to its contract), of an entity of the module, which switches the platform's entity on, or of one the build reuses that has it switched on already. One kind may serve several entities (an inspection of a vehicle or of a building): each of them switches the platform's on. Each record names one record in `attached_to`, as the platform's do, and the subtype takes no `reference` or `parent` field to those entities. A relationship field to another entity stays, as on any entity: it relates a record and gives it no access ("Records").
+3. **A separate entity,** only when the user chooses it, with a name that states its concept in full. Its records are no tasks, files or comments of the platform: those of a separate entity for tasks stand in nobody's `my_tasks`.
 
 ## Switching attachments on
 

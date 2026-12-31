@@ -52,7 +52,7 @@ Kinds that differ by only a few fields stay one entity with a type enum even whe
 
 - **`is_a`, a subtype.** `activities` > `emails` > `classified_emails`, and `calls` is_a `activities`; `persons` and `organizations` is_a `business_partners`. Every record is exactly one type, fixed when it is created: an email has an `email_…` id, and `activities` lists it with every other activity. The base must be a managed `typeid`, `typenumber` or `is_a` entity (`90240`). The subtype needs its own `type_prefix`, by its root's rule: its singular under a Typed Id root, 2 to 5 uppercase letters under a Typed Number root (`90288`; `data-modeling.md` → "Choosing the key type"). Chains may go several levels deep.
 - **`has_a`, an optional extension.** `customers` and `suppliers` has_a `business_partners`: a partner has at most one customer record and at most one supplier record, and both use the partner's `business_partner_…` key. The base must be a managed `typeid` or `typenumber` entity (`90240`). One level only: nothing can be based on a `has_a` entity.
-- **A platform built-in is never a base,** except the platform's `tasks`, `files` and `comments`, which a module extends with an `is_a` subtype when it needs fields of its own (`attachments-and-files.md` → "The platform's tasks, files and comments"). Reference `users` with a `reference` field instead.
+- **A platform built-in is never a base,** except the platform's `tasks`, `files` and `comments`, which a module extends with an `is_a` subtype when it needs something of its own (`attachments-and-files.md` → "The platform's tasks, files and comments"; for `tasks`, `SKILL.md` → "What someone must act on is a task"). Reference `users` with a `reference` field instead.
 - **Attachments are switched on at the base** (`attachables_set`), and admit the records of its subtypes; a `has_a` extension takes none of its own (`91011`), and an `is_a` subtype takes its own only when its kind alone needs them. A multi-reference goes on no entity of a family (`91104`).
 
 Choosing either type is high-risk: `id_type`, `id_refentity` and an `is_a` prefix are fixed at creation, and a record's type never changes. Confirm with the user before creating.
@@ -65,7 +65,7 @@ Choosing either type is high-risk: `id_type`, `id_refentity` and an `is_a` prefi
 2. **Create each based entity** with `create_entity`:
    - `id_type: "is_a"` plus its own `type_prefix`, or `id_type: "has_a"` (no prefix);
    - `id_refentity: "<base table_name>"`;
-   - its own `entity_type`, `view_permission` and `edit_permission`: the class and the write tier belong to each entity, never to the family, and the key type says nothing about them (`data-modeling.md` → "Classifying an entity"; a family base is never `catalog`);
+   - its own `entity_type`, `view_permission` and `edit_permission`: the class and the write tier belong to each entity, never to the family, and the key type says nothing about them (`data-modeling.md` → "Classifying an entity"; a family base is never `catalog`). A kind of the platform's `tasks` takes `edit_permission: "public:write"` (`rbac.md` → "Choosing an entity's permissions");
    - **no** `label_column` or `label_parent`: they come from the base (overwritten on create, refused on update with `90242`);
    - **no** `order_column` (`90249`).
 
@@ -158,7 +158,9 @@ Never send `id_refentity` on `update_entity` (`90241`). The one change it takes 
 | Not available | Error | Instead |
 |---|---|---|
 | `cascade` on a `reference` / `parent` field of an `is_a` entity | `90249` | `restrict` (or `clear` on a `reference`), set explicitly |
-| Either side of a rollup on an `is_a` / `has_a` entity | `90249` | none (see `rollup-fields.md`) |
+| A rollup field on an `is_a` / `has_a` entity | `90249` | none |
+| A rollup that reads an `is_a` entity through a `reference` or `parent` field, or a `has_a` entity in any way | `90249` | a rollup over `attached_to` reads an `is_a` kind of tasks, files or comments (`rollup-fields.md` → "Attached records") |
+| A rollup over `attached_to` on an entity that has `is_a` subtypes, or a new `is_a` subtype of an entity that has one | `90249` | none |
 | `order_column` on an `is_a` / `has_a` entity | `90249` | none |
 | Queue mappings (`queue_table_events`) on an `is_a` / `has_a` entity | `90249` | none |
 | RACI process gates (`process_gates`) on an `is_a` / `has_a` entity | `90249` | none |
@@ -205,7 +207,7 @@ semantius call crud read_entity '{"filters": "id_refentity=eq.<table_name>", "se
 | `90246` | Attaching a `has_a` record with a base value that differs from the stored one | Send only the extension's fields; change the base through the base |
 | `90247` | The entity (or its module) still has records | Delete the records through the entity first |
 | `90248` | Entities are still based on this one | Delete the dependents first |
-| `90249` | Feature not available on a based entity (`order_column`, `queue_table_events`, `process_gates`, `cascade` on an `is_a` FK) | See [Limits](#limits) |
+| `90249` | Feature not available on a based entity (`order_column`, `queue_table_events`, `process_gates`, `cascade` on an `is_a` FK, a rollup), or an `is_a` subtype of an entity with a rollup over `attached_to` | See [Limits](#limits) |
 | `90250` | `<table_name>` or `<table_name>_ext` is already in use | Pick another name |
 | `90251` | A base record still has an extension | Delete the extension record first |
 | `90252` | A base cannot become unmanaged while entities are based on it | none |

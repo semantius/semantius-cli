@@ -46,6 +46,10 @@
  *     belong to such a record through `attached_to`, which gives them its access (`attachedRelationshipProblems`);
  *   - a `create_entity` of a kind of tasks, files or comments when no entity, in the payload or on the host, switches
  *     that attachable on: its records could belong to none (`attachedOwnerProblems`);
+ *   - a `create_entity` of an operational entity that is no kind of the platform's tasks, unless `asks-to-act.json` in the
+ *     payload's folder says in one line why its records do not exist to get someone to act (`asksToActProblems`);
+ *   - a kind of tasks whose permissions would keep an assignee from completing one, or let every user read its own
+ *     fields (`taskPermissionProblems`);
  *   - a multi-reference whose junction's label field is required (90258 on every write), or on an is_a / has_a entity
  *     or the base of one (91104);
  *   - a `computed_fields` rule that writes a file field (90293);
@@ -59,6 +63,9 @@
  *   - a rollup whose `link_field` is not a `reference` or `parent` field of the child that points at the
  *     rollup's own entity is refused (90262), and so is one whose field does not exist: the field is
  *     taken from the payload, and from the host when the payload does not carry it;
+ *   - a rollup over `<child>.attached_to` is refused when the child has no `attached_to` (90262), when either side is an
+ *     entity the platform does not take there (90249), without `include_hidden_rows` (90269), and when the rollup's own
+ *     entity does not switch the child's attachable on, which would leave the total at 0 (`attachedRollupProblems`);
  *   - an `icon_name` or an enum entry's `icon` that is not a Lucide icon is refused, checked
  *     against `lucide-icon-tags.json` next to this file; so is a `create_entity` item without an
  *     `icon_name`, and an `update_entity` whose `icon_name` is "none" (`entityIconProblems`);
@@ -587,6 +594,7 @@ export function fieldProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<
     }
     const rollup = f.rollup;
     if (!rollup || typeof rollup !== "object" || typeof rollup.link_field !== "string" || rollup.include_hidden_rows === true) continue;
+    if (rollupRelationshipOf(f)?.[1] === ATTACHED_TO) continue;   // attachedRollupProblems asks for the flag there
     const childTable = rollup.link_field.split(".")[0];
     const child = entities.get(childTable), parent = entities.get(f.table_name);
     if (!child || !parent) continue;
@@ -704,9 +712,147 @@ export function attachProblems(entities: ReadonlyArray<any>, host: ReadonlyArray
   return out;
 }
 
+/** The field that names the record a task, a file or a comment belongs to. */
+const ATTACHED_TO = "attached_to";
+/** The platform's entity for what someone must act on. */
+const TASKS = "tasks";
+/** The file beside a `create_entity` payload that holds its `AsksToAct` record. */
+export const ASKS_TO_ACT_FILE = "asks-to-act.json";
 /**
- * A kind of an attachable entity (an `is_a` subtype of tasks, files or comments) on `create_entity`: its records belong
- * to records of one entity through `attached_to`, which gives them that record's access, so some entity switches the
+ * Whether the records of each new operational entity exist to get someone to act (SKILL.md, "What someone must act on is a
+ * task"): `true`, and then the entity is a kind of the platform's tasks, or one line that says why they do not. A kind of
+ * tasks needs no entry.
+ */
+export type AsksToAct = Record<string, true | string>;
+
+/** The root an entity shares its records with, up its `is_a` bases; undefined when a base is not in `entities`. */
+function attachableRootOf(table: string, entities: ReadonlyMap<string, EntityInfo>): EntityInfo | undefined {
+  let e = entities.get(table);
+  const seen = new Set<string>();
+  while (e?.id_type === "is_a" && e.id_refentity && !seen.has(e.table_name)) {
+    seen.add(e.table_name);
+    e = entities.get(e.id_refentity);
+  }
+  return e;
+}
+
+/** The items as the family checks read them, over what is `known` of the host. */
+const withItems = (items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>): Map<string, EntityInfo> =>
+  new Map<string, EntityInfo>([...known, ...items.filter((e) => typeof e?.table_name === "string").map((e): [string, EntityInfo] => [e.table_name, e])]);
+
+/** True for a kind of the platform's tasks, false for any other entity, undefined when one of its bases is not in `entities`. */
+export function isKindOfTasks(table: string, entities: ReadonlyMap<string, EntityInfo>): boolean | undefined {
+  let e = entities.get(table);
+  const seen = new Set<string>();
+  while (e?.id_type === "is_a" && e.id_refentity && !seen.has(e.table_name)) {
+    if (e.id_refentity === TASKS) return true;
+    seen.add(e.table_name);
+    const base = entities.get(e.id_refentity);
+    if (!base) return undefined;
+    e = base;
+  }
+  return false;
+}
+
+/**
+ * The new operational entities (`create_entity` items) against the `AsksToAct` record: what someone must act on is a
+ * task, so an entity whose records exist for that is a kind of the platform's tasks, and any other says in one line why
+ * they do not. The entity's name decides nothing. `known` holds the bases read from the host; `where` names the record
+ * in the messages.
+ */
+export function asksToActProblems(items: ReadonlyArray<any>, record: unknown, known: ReadonlyMap<string, EntityInfo>, where: string): string[] {
+  const answers = record && typeof record === "object" && !Array.isArray(record) ? (record as Record<string, unknown>) : {};
+  const all = withItems(items, known);
+  const out: string[] = [];
+  const unanswered: string[] = [];
+  for (const e of items) {
+    if (typeof e?.table_name !== "string" || !["operational_record", "operational_workflow"].includes(String(e.entity_type))) continue;
+    const answer = answers[e.table_name];
+    const kind = isKindOfTasks(e.table_name, all);
+    if (kind === true) {
+      if (typeof answer === "string") out.push(`${e.table_name}: it is a kind of tasks, but ${where} says its records do not ask someone to act ("${answer}"). Take the entry out, or give the entity a base of its own (SKILL.md, "What someone must act on is a task")`);
+    } else if (answer === true) {
+      if (kind === false) out.push(`${e.table_name}: ${where} says its records exist to get someone to act, so they are tasks: make it a kind of the platform's (id_type "is_a", id_refentity "tasks", a type_prefix of 2 to 5 uppercase letters, edit_permission "public:write"), or leave the entity out and switch tasks on for the records they are about (SKILL.md, "What someone must act on is a task")`);
+    } else if (typeof answer !== "string" || answer.trim().length < 12) unanswered.push(e.table_name);
+  }
+  if (unanswered.length) {
+    out.push(
+      `${unanswered.join(", ")}: do ${unanswered.length === 1 ? "its records" : "the records of each"} exist to get someone to act, a person or a role that has to do or decide something about another record, and are they finished once that is done? ` +
+      `Then ${unanswered.length === 1 ? "it is" : "that entity is"} a kind of the platform's tasks (id_type "is_a", id_refentity "tasks"), whatever its name. If not, say why in one line in ${where}: { "${unanswered[0]}": "<what people act on, or why nobody is asked to act>" }. ` +
+      `Never write a reason only to get past this (SKILL.md, "What someone must act on is a task")`,
+    );
+  }
+  return out;
+}
+
+/**
+ * The permissions of a new kind of the platform's tasks (rbac.md, "Choosing an entity's permissions"). A write of a record
+ * needs the edit permission of every level, so with a permission of the module the person a task is assigned to could not
+ * complete it: `public:write`, as on tasks. Its own fields are guarded by its own view permission alone, so with
+ * `public:read` every user could read them. An item without the permission is not checked for it.
+ */
+export function taskPermissionProblems(items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>): string[] {
+  const all = withItems(items, known);
+  const out: string[] = [];
+  for (const e of items) {
+    if (typeof e?.table_name !== "string" || isKindOfTasks(e.table_name, all) !== true) continue;
+    if (typeof e.edit_permission === "string" && e.edit_permission !== "public:write") {
+      out.push(`${e.table_name}: a kind of tasks is created with edit_permission "public:write", as tasks are, not ${e.edit_permission}: who may change a task comes from the task and the record it belongs to, and with a permission of the module the person it is assigned to could not complete it (rbac.md, "Choosing an entity's permissions")`);
+    }
+    if (e.view_permission === "public:read") {
+      out.push(`${e.table_name}: a kind of tasks is created with the module's read permission as view_permission (<slug>:read), not public:read, with which every user could read its own fields, also of a record they may not see (rbac.md, "Choosing an entity's permissions")`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The rollups over `<child>.attached_to`: totals over the tasks, files or comments attached to the rollup's own entity, or
+ * over a kind of one (rollup-fields.md, "Attached records"). `entities` holds the children, their bases up to the root, and
+ * the rollups' own entities with the attachables each switches on (`attachables_get`); an entity that is not in it is not
+ * checked. An `is_a` subtype of a rollup's own entity is found only among `entities`; the platform finds any other.
+ */
+export function attachedRollupProblems(fields: ReadonlyArray<any>, entities: ReadonlyMap<string, EntityInfo>): string[] {
+  const out: string[] = [];
+  const section = '(rollup-fields.md, "Attached records")';
+  for (const f of fields) {
+    const pair = rollupRelationshipOf(f);
+    if (!pair || pair[1] !== ATTACHED_TO) continue;
+    const child = pair[0];
+    const where = `${f.table_name}.${f.field_name}`;
+    if (f.rollup.include_hidden_rows !== true) {
+      out.push(`${where}: a rollup over ${child}.attached_to needs "include_hidden_rows": true (90269), because readers of ${f.table_name} may not see every ${child} record. Set it in its rollup, without asking, and name it in the final response ${section}`);
+    }
+    const parent = entities.get(f.table_name);
+    if (parent && (parent.id_type === "is_a" || parent.id_type === "has_a")) {
+      out.push(`${where}: ${f.table_name} is an ${parent.id_type} entity, which carries no rollup (90249) ${section}`);
+      continue;
+    }
+    const subtype = [...entities.values()].find((e) => e.id_type === "is_a" && e.id_refentity === f.table_name);
+    if (subtype) {
+      out.push(`${where}: ${f.table_name} has the is_a subtype ${subtype.table_name}, and an entity with subtypes carries no rollup over attached_to (90249) ${section}`);
+      continue;
+    }
+    if (entities.get(child)?.id_type === "has_a") {
+      out.push(`${where}: ${child} is a has_a entity, which no rollup reads (90249) ${section}`);
+      continue;
+    }
+    const root = attachableRootOf(child, entities);
+    if (!root) continue;
+    if (root.attachable !== true) {
+      out.push(`${where}: ${child} is no attachable entity and no kind of one, so it has no attached_to (90262). Name a reference or parent field of ${child} that points at ${f.table_name} (rollup-fields.md, "The definition")`);
+      continue;
+    }
+    if (parent && !(parent.attachables_get ?? []).includes(root.table_name)) {
+      out.push(`${where}: ${f.table_name} does not switch ${root.table_name} on, so no ${child} record can belong to one of its records and the total would stay 0. Add "${root.table_name}" to its attachables_set ${section}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * A kind of an attachable entity (an `is_a` subtype of tasks, files or comments) on `create_entity`: each of its records
+ * belongs to one record through `attached_to`, which gives it that record's access, so at least one entity switches the
  * attachable on (attachments-and-files.md, "Records"): one of its module, in the payload or on the host, or one of
  * another module that the module reuses. The module's relationships are not written yet, so any entity on the host
  * counts here; the module's verification (`module-rbac-setup.ts`) checks the entities the module relates to. Without
@@ -809,7 +955,7 @@ export function rollupRelationshipOf(f: any): [string, string] | null {
 
 /**
  * A rollup's `link_field` names a `reference` or `parent` field of the child that points straight at the rollup's own
- * entity (the platform's 90262, also when the field does not exist). `fields` are the items being written: a field
+ * entity (the platform's 90262, also when the field does not exist); one over `attached_to` is left to `attachedRollupProblems`. `fields` are the items being written: a field
  * among them that carries its `format` is the relationship field. `host` holds the relationship fields read from the host
  * for the rest. `modelTables`, when given, are the entities of a new model: a field absent from the model is then named
  * only when its table is one of them, because a table of the host cannot be looked into without the host.
@@ -823,6 +969,7 @@ export function rollupRelationshipProblems(fields: ReadonlyArray<any>, host: Rea
     const pair = rollupRelationshipOf(f);
     if (!pair) continue;
     const [child, name] = pair;
+    if (name === ATTACHED_TO) continue;   // attachedRollupProblems
     const where = `${f.table_name}.${f.field_name}`;
     const target = find(child, name);
     if (!target) {
@@ -1317,6 +1464,32 @@ export function fileRuleProblems(entities: ReadonlyArray<any>, fields: ReadonlyA
   return out;
 }
 
+/** The `create_entity` items checked against the `AsksToAct` record in the payload's folder (`writeModel` writes it). */
+function asksToActFileProblems(file: string, items: ReadonlyArray<any>, known: ReadonlyMap<string, EntityInfo>): string[] {
+  const path = join(dirname(file), ASKS_TO_ACT_FILE);
+  let record: unknown;
+  try {
+    record = JSON.parse(readFileSync(path, "utf8").replace(/^﻿/, ""));
+  } catch (e) {
+    if ((e as { code?: string })?.code !== "ENOENT") return [`${path} could not be read as JSON: ${e instanceof Error ? e.message : e}`];
+  }
+  return asksToActProblems(items, record, known, path);
+}
+
+/** The entities named in `tables` with their bases up to the roots; null when a read failed. */
+async function readFamilies(tables: ReadonlyArray<string>, readEntities: ReadEntities): Promise<Map<string, EntityInfo> | null> {
+  const found = new Map<string, EntityInfo>();
+  const asked = new Set<string>();
+  for (let ask = [...new Set(tables)]; ask.length;) {
+    ask.forEach((t) => asked.add(t));
+    const read = await readEntities(ask);
+    if (!read) return null;
+    for (const e of read) found.set(e.table_name, e);
+    ask = [...new Set(read.map((e) => e.id_refentity).filter((t): t is string => typeof t === "string" && t !== "" && !asked.has(t)))];
+  }
+  return found;
+}
+
 /** Runs the script and returns its exit code. */
 export async function main(
   argv: string[], send: Send = spawnSend, printError: (line: string) => void = console.error,
@@ -1416,8 +1589,8 @@ export async function main(
   // A kind of tasks, files or comments needs an entity that switches it on: the bases up to their roots are read, then,
   // only when a root is attachable, the entities of the host that switch it on.
   const kinds = tool === "create_entity" ? entityList.filter((e) => e.id_type === "is_a" && typeof e.id_refentity === "string" && e.id_refentity) : [];
+  const known = new Map<string, EntityInfo>();
   if (kinds.length) {
-    const known = new Map<string, EntityInfo>();
     const inPayload = new Set(entityList.map((e) => String(e.table_name)));
     let ask = [...new Set(kinds.map((e) => String(e.id_refentity)))].filter((t) => !inPayload.has(t));
     let unread = false;
@@ -1435,6 +1608,7 @@ export async function main(
       else problems.push(...attachedOwnerProblems(entityList, known, attaching));
     }
   }
+  if (tool === "create_entity") problems.push(...asksToActFileProblems(file, entityList, known), ...taskPermissionProblems(entityList, known));
   // A multi-reference writes rows of its junction, whose label field must not be required.
   if (junctions.length) {
     const labelIds = [...new Set(junctions.map((j) => `${j}.${entities.get(j)?.label_column || "label"}`))];
@@ -1497,7 +1671,13 @@ export async function main(
   }), entities));
   // A rollup reads a relationship field of its child: one among the items being written is read as they have it, the rest from the host.
   const written = new Set(fields.filter((f) => typeof f.format === "string").map((f) => `${f.table_name}.${f.field_name}`));
-  const unread = [...new Set(fields.map(rollupRelationshipOf).filter((l): l is [string, string] => !!l).map(([child, name]) => `${child}.${name}`).filter((id) => !written.has(id)))];
+  const attachedRollups = fields.filter((f) => rollupRelationshipOf(f)?.[1] === ATTACHED_TO);
+  if (attachedRollups.length) {
+    const read = await readFamilies(attachedRollups.flatMap((f) => [String(f.table_name), rollupRelationshipOf(f)![0]]), readEntities);
+    if (!read) problems.push("the entities of its rollups over attached_to could not be read from the host, so those rollups were not checked; check the connection and run it again.");
+    else problems.push(...attachedRollupProblems(attachedRollups, read));
+  }
+  const unread = [...new Set(fields.map(rollupRelationshipOf).filter((l): l is [string, string] => !!l && l[1] !== ATTACHED_TO).map(([child, name]) => `${child}.${name}`).filter((id) => !written.has(id)))];
   const refs = unread.length ? await readFieldRefs(unread) : [];
   if (!refs) problems.push("the relationship fields its rollups read could not be read from the host, so their link_field was not checked; check the connection and run it again.");
   else problems.push(...rollupRelationshipProblems(fields, refs));

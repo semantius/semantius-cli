@@ -1,6 +1,17 @@
 # Semantius Rollup Fields (aggregates over child records)
 
-A rollup field holds a `sum`, `min`, `max`, `avg` or `count` over the records of a child entity, and the database keeps it current. Use one whenever a value depends on **other** records: `computed_fields` see only the record being written (see `jsonlogic.md`). A value summed, counted or otherwise aggregated from child records is a rollup, never a `computed_fields` rule and never a value the client maintains. The child is the entity that holds the relationship field, a `reference` or a `parent`, and the rollup is a field of the entity it points at. Which rollups a build creates: `build-module.md` → "Decide per entity", Rollups.
+## Contents
+
+- [What a rollup is](#what-a-rollup-is)
+- [The definition](#the-definition)
+- [Creating one](#creating-one)
+- [Attached records](#attached-records)
+- [The filter](#the-filter)
+- [How it behaves](#how-it-behaves), [Hidden child rows](#hidden-child-rows-90269), [Changing and removing](#changing-and-removing)
+
+## What a rollup is
+
+A rollup field holds a `sum`, `min`, `max`, `avg` or `count` over the records of a child entity, and the database keeps it current. Use one whenever a value depends on **other** records: `computed_fields` see only the record being written (see `jsonlogic.md`). A value summed, counted or otherwise aggregated from child records is a rollup, never a `computed_fields` rule and never a value the client maintains. The child is the entity that holds the relationship field, a `reference` or a `parent`, and the rollup is a field of the entity it points at. The child may also be the platform's `tasks`, `files` or `comments`, or a kind of one, which name their record in `attached_to` ("Attached records"). Which rollups a build creates: `build-module.md` → "Decide per entity", Rollups.
 
 A rollup is not a format: the field keeps an ordinary `format`, and its `rollup` definition makes it a rollup. Its `ctype` becomes `rollup`.
 
@@ -10,11 +21,11 @@ A rollup is not a format: the field keeps an ordinary `format`, and its `rollup`
 
 | Key | Required | Purpose |
 |-----|----------|---------|
-| `link_field` | yes | `<child table_name>.<field_name>`: a `reference` or `parent` field of the child that points at this entity (`90262`). The child may be this entity itself (a tree). |
+| `link_field` | yes | `<child table_name>.<field_name>`: a `reference` or `parent` field of the child that points at this entity (`90262`), or `<attachable entity>.attached_to` ("Attached records"). The child may be this entity itself (a tree). |
 | `function` | yes | `sum`, `min`, `max`, `avg` or `count` (`90263`). |
 | `value_field` | except with `count` | The field of the child to aggregate; not allowed with `count` (`90264`). It may itself be a rollup, unless the chain comes back to this field (`90267`). |
 | `filter` | no | JsonLogic over the child record, limited to the subset below (`90265`). |
-| `include_hidden_rows` | no | `true` accepts aggregating child records that readers of this entity may not see. See *Hidden child rows*. |
+| `include_hidden_rows` | over `attached_to` | `true` accepts aggregating child records that readers of this entity may not see. See *Hidden child rows*. |
 
 A `sum` or `avg` value field is one of `number`, `integer`, `int32`, `int64`, `float`, `double` or `rating`; `min` and `max` also take any text-typed format, `date` and `date-time`. Anything else (booleans, times, durations, UUIDs, binaries, JSON) is refused (`90264`).
 
@@ -59,8 +70,26 @@ bun "<skill-folder>/references/call-file.ts" create_field .tmp_deploy/orders-rol
 - Omit `ctype`: it becomes `rollup` by itself. Omit `precision` too: it is copied from a `number` value field.
 - `input_type` stays as you set it: a client shows a visible rollup field disabled because of its `ctype`.
 - `required`, `searchable` and `unique_value` are refused (`90261`), and so is a definition on a key, a core field, a `reference` or `parent` field, or a field a `computed_fields` rule names.
-- Neither side can be an `is_a` or `has_a` entity (`90249`). On an unmanaged entity the definition is kept as metadata and takes effect once both sides are managed.
+- Over a `reference` or `parent` field, neither side can be an `is_a` or `has_a` entity (`90249`); over `attached_to`, see "Attached records". On an unmanaged entity the definition is kept as metadata and takes effect once both sides are managed.
 - The database keeps a rollup current with a maintenance function named for its child entity and its `link_field`, `common.rollup_<child>_<field>`. When `rollup_<child>_<field>` is longer than 59 characters, the name keeps 42 characters of `<child>_<field>` and 8 hex digits of an md5, so two long names can come out the same. A rollup whose function would carry the name a rollup over another `link_field` already uses is refused (`90281`, naming that rollup): rename the child entity or its relationship field. Rollups over the same `link_field` share one function.
+
+## Attached records
+
+A task, a file or a comment names the record it belongs to in `attached_to`. A rollup over that field aggregates the ones that belong to a record: `<entity>.attached_to`, where the entity is `tasks`, `files` or `comments`, a module's own attachable entity, or an `is_a` kind of one at any depth. The open inspection tasks of a site, where `inspection_tasks` is a kind of `tasks`:
+
+```json
+{ "data": { "table_name": "sites", "field_name": "open_inspection_task_count", "title": "Open Inspection Tasks", "format": "int64",
+  "rollup": { "link_field": "inspection_tasks.attached_to", "function": "count", "filter": { "<": [{ "var": "status" }, "50"] }, "include_hidden_rows": true } } }
+```
+
+- **`include_hidden_rows: true` is always required** (`90269`), and the entity with the rollup switches the attachable on (`attachables_set`): otherwise the platform takes the rollup and its total stays 0. `writeModel` and `call-file.ts` refuse one without either.
+- **Which entities qualify** (`90249` otherwise): the child may be an `is_a` entity, never a `has_a` one. The entity with the rollup is no `is_a` or `has_a` entity and has no `is_a` subtypes, and none can be created on it while it has such a rollup.
+- **What counts:** only records that belong to the record through `attached_to`, never those that are only shown on it as a further record. A rollup over `tasks` includes the tasks of every kind, one over a kind only its own. The value field and the filter may name the kind's own fields and those it inherits (`status`, `due_at`).
+- **The total moves once, at the end of the request** that wrote the task. A rule of the entity that refuses the new total undoes that whole request.
+- **A rule that reads such a total tests the state, not the change into it:** "a closed site has no open inspection task" is checked again when someone adds a task to a closed site; a rule that tests only the move to `closed` lets that task through.
+- **Done does not say how it went.** A task with a result of its own (approved, rejected) is done with either one, so a record that waits for a certain result counts the tasks without it, not the open ones: `{"or": [{"!=": [{"var": "status"}, "50"]}, {"!=": [{"var": "decision"}, "approved"]}]}`, with canceled tasks (`90`) left out. A record with no task at all has a count of 0 too, so a rule that needs one also tests the count of all.
+- **Whoever may see the record may add a task to it,** and so moves its totals and runs its rules, also without the right to edit the record.
+- A chain of rollups and rollup filters that comes back to the field is refused (`90267`).
 
 ## The filter
 
@@ -78,7 +107,7 @@ The date operators (`date_add`, `date_diff`, `date_part`, `date_trunc`, `to_date
 
 ## Hidden child rows (`90269`)
 
-The aggregate covers every child record, and every reader of the parent sees it. When the child has a `select_rule`, or a `view_permission` other than the parent's, the rollup is refused unless its definition sets `include_hidden_rows: true`. That setting shows those readers a sum, count, minimum or maximum over rows they cannot open: the value is stored once per parent record, so no reader gets a total over only the rows they can see. Set it without asking, and name each such rollup in the final response. `module-rbac-setup.ts --access` sets it on every rollup over an entity whose `select_rule` it writes (`rbac.md` → "The access record"), a reused entity that gets its own view permission gets it the same way (`rbac.md` → "Viewing an entity of another module"), and a rollup created over such a child carries it in its definition. The refusal also applies later: adding a `select_rule` to the child, or changing a `view_permission` on either side, fails while it would affect a rollup without the flag.
+The aggregate covers every child record, and every reader of the parent sees it. When the child has a `select_rule`, or a `view_permission` other than the parent's, or the rollup reads `attached_to`, the rollup is refused unless its definition sets `include_hidden_rows: true`. That setting shows those readers a sum, count, minimum or maximum over rows they cannot open: the value is stored once per parent record, so no reader gets a total over only the rows they can see. Set it without asking, and name each such rollup in the final response. `module-rbac-setup.ts --access` sets it on every rollup over an entity whose `select_rule` it writes (`rbac.md` → "The access record"), a reused entity that gets its own view permission gets it the same way (`rbac.md` → "Viewing an entity of another module"), and a rollup created over such a child carries it in its definition. The refusal also applies later: adding a `select_rule` to the child, or changing a `view_permission` on either side, fails while it would affect a rollup without the flag.
 
 ## Changing and removing
 

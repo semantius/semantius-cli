@@ -167,6 +167,8 @@ export function gateKind(spec: { approval?: unknown } | null | undefined): "appr
 const ROLE_KEY = /^[a-z][a-z0-9_]*$/;
 const RESERVED = new Set(["viewer", "manager", "admin", "read", "manage"]);
 const GATE_KEYS = new Set(["by", "takenBy", "because", "verb", "after", "notAfter", "waiting", "namedPerson", "filledLater", "covers", "approval", "notBy"]);
+/** The edit permission of the platform's tasks, files and comments, and of a kind of tasks; every user holds it. */
+const PUBLIC_WRITE = "public:write";
 const ROLE_KEYS = new Set(["title", "seesOnlyNamed", "writes", "limitedTo", "hidden", "leaves", "sees", "fills"]);
 const RECORD_KEYS = new Set(["products", "people", "everyday", "roles", "entities", "userFields", "onlyEveryday", "nobodyDoesPart"]);
 const ENTITY_KEYS = ["states", "create", "open", "mine", "dates", "titles"];
@@ -1256,7 +1258,8 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
     if (hasGate) update.entity_type = "operational_workflow";
     else if (fieldOf(c, table, WS) && e.entity_type === "operational_workflow") update.entity_type = "operational_record";
     const writers = partRoles.filter(([, r]) => (r.writes ?? []).includes(table));
-    if (writers.length) {
+    // A kind of the platform's tasks is written with public:write, which every user holds: it needs no permission of its own.
+    if (writers.length && e.edit_permission !== PUBLIC_WRITE) {
       const write = P(`write_${table}`);
       // An UPDATE or DELETE needs the entity's view permission besides its edit permission, so the write permission has to
       // include it: it includes the module's read permission, and every user holds public:read and user:read through the
@@ -1341,7 +1344,7 @@ export function planAccess(input: { slug: string; moduleName: string; record: un
       description = `Write your own ${listOf((role.writes ?? []).map((t) => pluralOf(c, t)), "and")}${steps.length ? `, and ${listOf(steps, "and")}` : ""}`;
       perm(bundle(key), description);
       rel(bundle(key), read);
-      for (const t of role.writes ?? []) { perm(P(`write_${t}`), `Write ${pluralOf(c, t)}`); rel(manage, P(`write_${t}`)); rel(P(`write_${t}`), read); rel(bundle(key), P(`write_${t}`)); }
+      for (const t of (role.writes ?? []).filter((x) => byTable.get(x)?.edit_permission !== PUBLIC_WRITE)) { perm(P(`write_${t}`), `Write ${pluralOf(c, t)}`); rel(manage, P(`write_${t}`)); rel(P(`write_${t}`), read); rel(bundle(key), P(`write_${t}`)); }
     } else {
       description = `Manage ${c.moduleName} data and ${listOf(steps, "and")}`;
       perm(bundle(key), description);

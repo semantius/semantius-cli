@@ -13,7 +13,9 @@
  *
  * PLATFORM ENTITY: the new `table_name`, or one of the other words given for it, is the
  * whole name of `tasks`, `files` or `comments` or one of their built-in other words
- * (`notes` is, `credit_notes` is not). `--separate` sets it aside like a similar name.
+ * (`notes` is, `credit_notes` is not), or the `table_name` ends in one of the words for tasks (`site_tasks`,
+ * `safety_action_items`). A name only points at the question; what the records are for decides it (SKILL.md, "What
+ * someone must act on is a task"). `--separate` sets it aside like a similar name.
  * RESERVED NAME: the new `table_name` equals a `_core` table that is not compared, or
  * ends in `_links` or `_blobs`.
  * SAME NAME: the new `table_name` equals an existing one. SIMILAR NAME: the new
@@ -30,7 +32,8 @@
  *          (`-` reads the JSON from stdin.) The JSON maps each new `table_name` to
  *          the other words people use for that thing, or `[]` when no word means the
  *          same thing: `{"vendors": ["suppliers", "providers"]}`. `--separate` names the new
- *          entities the user said are different from their similar-name matches;
+ *          entities that are different from their similar-name matches, as the user said or
+ *          because they got a name in full in place of one a different thing has;
  *          a same-name match cannot be set aside.
  * Output:  one line per match, `platform entity: <new> ~ <Plural Label> (the platform's <table_name>), matched "<word>"`,
  *          `reserved name: <new> is a platform table, give the new entity another name`,
@@ -108,12 +111,14 @@ export function findMatches(batch: Record<string, string[]>, existing: Existing[
     // A reserved name is refused whether or not the caller sees its entity in the catalog.
     if ((reserved.has(table) || PLATFORM_SUFFIX.test(table)) && !existing.some((e) => e.table_name === table)) matches.push({ table, kind: "reserved", entity: { table_name: table } });
     // The platform's tasks, files and comments are compared by name and by their other words, seen in the catalog or not.
-    // A whole name only: a domain entity whose name ends in one of these words (credit_notes) is not one of them.
+    // A whole name only: a domain entity whose name ends in one of these words (credit_notes) is not one of them. Tasks are
+    // the exception: whatever they are for, a name that ends in one of their words asks about the platform's.
     const platform = new Set<string>();
     for (const [name, { label, words }] of Object.entries(PLATFORM_WORDS)) {
       if (separate.has(table)) break;
       const targets = [name, label, ...words].map((x) => nameWords(x).join(" "));
-      const word = [table, ...others].find((w) => targets.includes(nameWords(w).join(" ")));
+      const word = [table, ...others].find((w) => targets.includes(nameWords(w).join(" ")))
+        ?? (name === "tasks" && targets.some((t) => nameWords(table).join(" ").endsWith(` ${t}`)) ? table : undefined);
       if (word) {
         matches.push({ table, kind: "platform", entity: { table_name: name, plural_label: label, module_id: null }, word });
         platform.add(name);
