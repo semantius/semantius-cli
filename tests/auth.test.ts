@@ -23,6 +23,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TokenSet } from 'cli-auth';
+import { acquireLock, setLockWaitForTests } from '../src/auth/lock';
 import {
   clearPlatformMemoForTests,
   getPlatformConfig,
@@ -1466,6 +1467,132 @@ describe('oauth login', () => {
           `Error [SESSION_REFRESH_FAILED]: the session stored for ${probe.host} could not be refreshed right now (could not reach http://127.0.0.1:1/token: `,
         );
         expect(await hasStoredSession(probe)).toBe(true);
+      });
+    });
+
+    describe('one command at a time refreshes', () => {
+      /** What belongs to this host's session, by the end of its path. */
+      const sessionFile = (end: string) =>
+        join(
+          getUserSecretsDir(),
+          'sessions',
+          `SEMANTIUS_${host.host.replace(':', '_')}${end}`,
+        );
+
+      afterEach(() => setLockWaitForTests());
+
+      // The hang this lock replaced: the file a killed command left behind
+      // made every later command wait for it forever.
+      for (const signal of ['SIGINT', 'SIGKILL'] as const) {
+        test(`a command ended by ${signal} in the middle of a refresh does not block the next`, async () => {
+          await login(host, { openUrl });
+          await makeDueForRefresh(host.host);
+          // In the clear, as on a machine without a keyring: the spawned CLI
+          // has no access to this process's fake one.
+          const session = await storedSession(host.host);
+          writeFileSync(
+            sessionFile('/credentials.json'),
+            JSON.stringify(session),
+          );
+          provider.paths.length = 0;
+          provider.cfg.hold['/token'] = 'gate';
+          const proc = Bun.spawn(
+            ['bun', 'run', join(import.meta.dir, '../src/index.ts'), 'whoami'],
+            {
+              env: {
+                ...process.env,
+                SEMANTIUS_HOST: host.host,
+                SEMANTIUS_API_KEY: '',
+                SEMANTIUS_JWT: '',
+              },
+              stdin: null,
+              stdout: 'ignore',
+              stderr: 'ignore',
+            },
+          );
+          while (!provider.paths.includes('/token')) {
+            expect(proc.exitCode).toBeNull();
+            await Bun.sleep(10);
+          }
+          // It holds the lock: nobody else gets it while it runs.
+          setLockWaitForTests(50);
+          await expect(getAccessToken(host)).rejects.toThrow(
+            'another semantius command is still renewing it after 50 ms',
+          );
+
+          proc.kill(signal);
+          await proc.exited;
+          provider.cfg.hold = {};
+
+          expect(await getAccessToken(host)).toMatch(/^access-/);
+        }, 15_000);
+      }
+
+      test('a refresh still running elsewhere ends the wait with exit 3', async () => {
+        await login(host, { openUrl });
+        await makeDueForRefresh(host.host);
+        const release = await acquireLock(sessionFile('.lock.db'));
+        setLockWaitForTests(50);
+
+        const error = await getAccessToken(host).catch((e: Error) => e);
+        await release();
+
+        expect(authLayerExitCode(error)).toBe(ErrorCode.NETWORK_ERROR);
+        expect((error as Error).message).toBe(
+          `Error [SESSION_REFRESH_FAILED]: the session stored for ${host.host} could not be refreshed right now (another semantius command is still renewing it after 50 ms)\n  Suggestion: Let that command finish, or end it, then try again.`,
+        );
+        expect(await getAccessToken(host)).toBe('access-2');
+      });
+
+      test('two at once spend the refresh token once', async () => {
+        await login(host, { openUrl });
+        await makeDueForRefresh(host.host);
+        provider.tokenGrants.length = 0;
+        provider.cfg.hold['/token'] = 100;
+
+        const tokens = await Promise.all([
+          getSessionToken(host),
+          getSessionToken(host),
+        ]);
+
+        expect(tokens).toEqual(['access-2', 'access-2']);
+        expect(provider.tokenGrants).toEqual(['refresh_token']);
+      });
+
+      test('a refresh that is never answered ends, and frees the lock', async () => {
+        await login(host, { openUrl });
+        await makeDueForRefresh(host.host);
+        await configForTests({ env: { SEMANTIUS_CONNECT_TIMEOUT: '1' } });
+
+        for (const stuck of [
+          () => (provider.cfg.hold['/token'] = 'gate'),
+          () => provider.cfg.stallBody.push('/token'),
+        ]) {
+          stuck();
+          await expect(getAccessToken(host)).rejects.toThrow(
+            SessionRefreshFailedError,
+          );
+          provider.cfg.hold = {};
+          provider.cfg.stallBody = [];
+        }
+
+        expect(await getAccessToken(host)).toMatch(/^access-/);
+      });
+
+      test('the lock file an older version left behind is ignored', async () => {
+        await login(host, { openUrl });
+        await makeDueForRefresh(host.host);
+        writeFileSync(sessionFile('.lock'), '');
+
+        expect(await getAccessToken(host)).toBe('access-2');
+      });
+
+      test('a file that cannot be locked does not stop a refresh', async () => {
+        await login(host, { openUrl });
+        await makeDueForRefresh(host.host);
+        writeFileSync(sessionFile('.lock.db'), 'not a database, but a file');
+
+        expect(await getAccessToken(host)).toBe('access-2');
       });
     });
 

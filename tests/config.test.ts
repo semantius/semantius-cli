@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
+  featureIsEnabled,
   getServerConfig,
   listServerNames,
   isHttpServer,
@@ -67,7 +68,11 @@ describe('config', () => {
       // default config is returned instead of throwing.
       await configForTests({
         cwd: tempDir,
-        env: { SEMANTIUS_API_KEY: 'test-key', SEMANTIUS_ORG: 'test-org' },
+        env: {
+          SEMANTIUS_API_KEY: 'test-key',
+          SEMANTIUS_ORG: 'test-org',
+          SEMANTIUS_FEATURES: 'analytics_server',
+        },
       });
 
       const config = await serversForTests();
@@ -378,6 +383,39 @@ describe('config', () => {
       const cube = config.mcpServers.cube as any;
       expect(cube.url).toContain('${PROD_ORG}');
       expect(cube.headers['x-api-key']).toBe('${PROD_API_KEY}');
+    });
+  });
+
+  describe('features', () => {
+    test('off unless SEMANTIUS_FEATURES lists them', async () => {
+      expect(featureIsEnabled('analytics_server')).toBe(false);
+      for (const [list, enabled] of [
+        ['', false],
+        ['other', false],
+        ['analytics_server', true],
+        ['other, Analytics_Server ,', true],
+      ] as const) {
+        await configForTests({ env: { SEMANTIUS_FEATURES: list } });
+        expect(featureIsEnabled('analytics_server')).toBe(enabled);
+      }
+    });
+
+    test('analytics_server off: cube is in no loaded configuration', async () => {
+      await configForTests({ env: { SEMANTIUS_ORG: 'test-org' } });
+      expect(listServerNames(await serversForTests())).toEqual(['crud', 'utils']);
+
+      const configPath = join(tempDir, 'mcp_servers.json');
+      await writeFile(
+        configPath,
+        JSON.stringify({
+          mcpServers: {
+            cube: { url: 'https://example.com/mcp' },
+            other: { url: 'https://example.com/mcp' },
+          },
+        })
+      );
+      await configForTests({ configPath });
+      expect(listServerNames(await serversForTests())).toEqual(['other', 'utils']);
     });
   });
 
@@ -770,7 +808,10 @@ describe('config', () => {
     test('the default config resolves in JWT-only mode', async () => {
       await configForTests({
         cwd: tempDir,
-        env: { SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig' },
+        env: {
+          SEMANTIUS_JWT: 'jwt-org:eyJ.e30.sig',
+          SEMANTIUS_FEATURES: 'analytics_server',
+        },
       });
 
       const config = await serversForTests();

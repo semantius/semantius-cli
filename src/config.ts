@@ -336,6 +336,8 @@ export interface Config {
   retryDelayMs: number;
   /** ${PREFIX}_LOG_FILE / ${PREFIX}_LOG_LEVELS, as set (see logger.ts). */
   log: { file?: string; levels?: string };
+  /** ${PREFIX}_FEATURES: every name listed, known or not (see featureIsEnabled). */
+  features: ReadonlySet<string>;
 }
 
 let _config: Config | undefined;
@@ -359,6 +361,14 @@ export function getConfig(): Config {
     throw new Error('Configuration read before resolveConfig() set it');
   }
   return _config;
+}
+
+/** The features ${PREFIX}_FEATURES can switch on. */
+export type Feature = 'analytics_server';
+
+/** Whether ${PREFIX}_FEATURES names this feature: every one is off by default. */
+export function featureIsEnabled(feature: Feature): boolean {
+  return getConfig().features.has(feature);
 }
 
 /** "<PREFIX>_<name>": the variable the active --env prefix reads, for messages. */
@@ -796,6 +806,12 @@ export function resolveConfig(input: ConfigInput): Config {
     retryDelayMs:
       intSetting(setting('RETRY_DELAY'), 1) ?? DEFAULT_RETRY_DELAY_MS,
     log: { file: setting('LOG_FILE'), levels: setting('LOG_LEVELS') },
+    features: new Set(
+      (setting('FEATURES') ?? '')
+        .split(',')
+        .map((feature) => feature.trim().toLowerCase())
+        .filter(Boolean),
+    ),
   };
 }
 
@@ -1242,12 +1258,19 @@ const _servers = new WeakMap<Config, Promise<McpServersConfig>>();
  * ${VAR} references substituted, or the built-in default when there is none.
  * Read when a command first needs them, so a broken file fails only the
  * commands that use servers.
+ *
+ * `cube` is left out while its feature is off, so nothing lists or contacts
+ * it; a command that names it is refused in main().
  */
 export function loadServers(): Promise<McpServersConfig> {
   const config = getConfig();
   let servers = _servers.get(config);
   if (!servers) {
-    servers = readServers(config);
+    const analytics = featureIsEnabled('analytics_server');
+    servers = readServers(config).then((loaded) => {
+      if (!analytics) Reflect.deleteProperty(loaded.mcpServers, 'cube');
+      return loaded;
+    });
     _servers.set(config, servers);
   }
   return servers;

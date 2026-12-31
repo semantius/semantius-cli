@@ -6,8 +6,8 @@
  *
  * Both halves are per (env prefix, host), under one name, so a session
  * obtained for one host is never offered to another. Refreshes are serialized
- * across processes with cli-auth's file lock: two concurrent CLI invocations
- * must not both spend the refresh token.
+ * across processes (lock.ts): two concurrent CLI invocations must not both
+ * spend the refresh token.
  *
  * One name, one meaning, one place. The previous design stored the token set
  * *in* the keyring and kept the file as a fallback for machines without one —
@@ -23,9 +23,9 @@
  * it says.
  */
 
-import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
+import { existsSync, rmdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { type Storage, type TokenSet, fileLock, fileStorage } from 'cli-auth';
+import { type Storage, type TokenSet, fileStorage } from 'cli-auth';
 import {
   debug,
   getConfig,
@@ -42,6 +42,7 @@ import {
   open,
   seal,
 } from './envelope.js';
+import { acquireLock } from './lock.js';
 
 /** Service name under which every session key is stored in the OS keyring. */
 const SERVICE = 'semantius';
@@ -300,10 +301,9 @@ export function createSecretStorage(
 
     // Created lazily: nothing should touch the secrets dir until a refresh
     // actually needs the lock.
-    lock: async () => {
-      mkdirSync(dir, { recursive: true });
-      return fileLock({ lockPath: join(dir, `${safeName(name)}.lock`) })();
-    },
+    // Not "<name>.lock": to an older version that file existing means it is
+    // locked, so it must not find ours, and one it left behind is ignored.
+    lock: () => acquireLock(join(dir, `${safeName(name)}.lock.db`)),
   };
 }
 

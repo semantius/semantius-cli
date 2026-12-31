@@ -963,6 +963,7 @@ describe('host CLI surface', () => {
         SEMANTIUS_JWT: '',
         SEMANTIUS_HOST: '',
         SEMANTIUS_CRUD_MCP: '',
+        SEMANTIUS_FEATURES: '',
         SEMANTIUS_NO_DAEMON: '1',
         SEMANTIUS_MAX_RETRIES: '0',
         APPDATA: configDir,
@@ -1058,7 +1059,10 @@ describe('host CLI surface', () => {
     const expected =
       'Error [NOT_AVAILABLE]: the cube (analytics) server is not available on self-hosted instances';
     // No config file → the built-in default config, which has no cube on self-hosted.
-    const env = { SEMANTIUS_CONFIG_PATH: '' };
+    const env = {
+      SEMANTIUS_CONFIG_PATH: '',
+      SEMANTIUS_FEATURES: 'analytics_server',
+    };
     const call = await runCli(
       ['--host', 'https://x.example.com', 'call', 'cube', 'discover', '{}'],
       env,
@@ -1072,6 +1076,47 @@ describe('host CLI surface', () => {
     );
     expect(info.exitCode).toBe(1);
     expect(info.stderr).toContain(expected);
+  });
+
+  // No host and no credentials: the refusal comes before every other error.
+  test('analytics_server off: every command that names cube is refused', async () => {
+    for (const args of [
+      ['info', 'cube'],
+      ['info', 'cube', 'discover'],
+      ['tools', 'cube'],
+      ['call', 'cube'],
+      ['call', 'cube', 'load', '{bad'],
+      ['cube'],
+      ['cube', 'discover'],
+      ['cube/discover'],
+    ]) {
+      const result = await runCli(args);
+      expect(result.stderr.trim()).toBe(
+        'Error [NOT_AVAILABLE]: Analytics server is not available. Do not try to use it in this session at all.',
+      );
+      expect(result.stdout).toBe('');
+      expect(result.exitCode).toBe(1);
+    }
+  }, 30_000);
+
+  test('analytics_server off: the listing and grep --all leave cube out', async () => {
+    const config = join(configDir, 'mcp_servers.json');
+    await writeFile(
+      config,
+      '{"mcpServers":{"cube":{"url":"http://127.0.0.1:9/mcp"}}}',
+    );
+    for (const args of [['info'], ['grep', '--all', '*']]) {
+      const result = await runCli([
+        '--host',
+        'https://x.example.com',
+        '-c',
+        config,
+        ...args,
+      ]);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain('get_csvschema');
+      expect(result.stdout + result.stderr).not.toContain('cube');
+    }
   });
 
   test('--reset-cache and --reset-jwt-cache also reset the host cache', async () => {
@@ -1102,5 +1147,7 @@ describe('host CLI surface', () => {
     ]) {
       expect(result.stdout).toContain(text);
     }
+    // Left out on purpose (AGENTS.md, "Configuration is read in one place").
+    expect(result.stdout).not.toContain('SEMANTIUS_FEATURES');
   });
 });

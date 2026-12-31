@@ -9,6 +9,7 @@
 
 import { type TokenSet, createCliAuth } from 'cli-auth';
 import {
+  DEFAULT_CONNECT_TIMEOUT_MS,
   debug,
   getConfig,
   isSessionOnlyHost,
@@ -46,6 +47,7 @@ import {
   LoginReachError,
   approvalMsForTests,
   blockedHint,
+  bufferResponse,
   describeDuration,
   hostOf,
   refusedHint,
@@ -416,7 +418,13 @@ async function tokenUnderLock(
   resolved: ResolvedHost,
   forced: boolean,
 ): Promise<string> {
-  const release = await storage.lock?.();
+  const release = await storage.lock?.().catch((error: Error) => {
+    throw new SessionRefreshFailedError(
+      host.host,
+      error.message,
+      'Let that command finish, or end it, then try again.',
+    );
+  });
   // The status of the token endpoint's answer, for withTokenStatus below.
   let tokenStatus: number | undefined;
   try {
@@ -1412,6 +1420,10 @@ function effectiveClientId(
  * `device`, during a device login, routes the device code request through the
  * login's LoginReach: announced, nudged and limited, and when it fails, its
  * error says that no sign-in code was issued.
+ *
+ * A refresh has a time limit, its body included: it holds the session's lock,
+ * so one that never ends would hold up every other command as well. A login's
+ * token requests are limited by the login itself.
  */
 function tokenLoggingFetch(
   tokenEndpoint: string,
@@ -1454,10 +1466,17 @@ function tokenLoggingFetch(
     }
 
     const grant = grantType(init?.body);
+    const limitMs =
+      grant === 'refresh_token'
+        ? (getConfig().connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+        : 0;
+    const signal = limitMs > 0 ? AbortSignal.timeout(limitMs) : init?.signal;
     const started = Date.now();
     debug(`Token request: POST ${url} (grant_type=${grant})`);
     try {
-      const response = await globalThis.fetch(input, init);
+      const response = await bufferResponse(
+        await globalThis.fetch(input, { ...init, signal }),
+      );
       const durationMs = Date.now() - started;
       logTokenEvent({
         grant,

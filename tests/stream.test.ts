@@ -10,6 +10,8 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isolateVendoredCall } from '../src/local-tools/crud/isolate';
 import {
@@ -102,8 +104,11 @@ describe('call crud postgrestRequest --stream (end to end)', () => {
   let reply: (seen: Seen) => Response = () => new Response('[]');
   let server: ReturnType<typeof Bun.serve>;
   let host: string;
+  // The CLI's profile: a developer's own current host would win over the stub.
+  let profileDir: string;
 
   beforeAll(() => {
+    profileDir = mkdtempSync(join(tmpdir(), 'semantius-stream-'));
     server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
@@ -128,6 +133,7 @@ describe('call crud postgrestRequest --stream (end to end)', () => {
 
   afterAll(() => {
     server.stop(true);
+    rmSync(profileDir, { recursive: true, force: true });
   });
 
   afterEach(() => {
@@ -153,6 +159,9 @@ describe('call crud postgrestRequest --stream (end to end)', () => {
         SEMANTIUS_STREAM: '',
         SEMANTIUS_NO_DAEMON: '1',
         SEMANTIUS_MAX_RETRIES: '0',
+        APPDATA: profileDir,
+        LOCALAPPDATA: profileDir,
+        HOME: profileDir,
         // Must never reach PostgREST as `apikey`.
         API_KEY: 'leak',
         ...opts.env,

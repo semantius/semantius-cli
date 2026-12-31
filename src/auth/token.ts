@@ -125,14 +125,17 @@ export class ApiKeyRejectedError extends Error {
  */
 export class SessionRefreshFailedError extends Error {
   readonly exitCode = ErrorCode.NETWORK_ERROR;
-  constructor(host: string, detail: string) {
+  constructor(
+    host: string,
+    detail: string,
+    suggestion = 'The token endpoint could not be reached or reported trouble of its own; it did not refuse the session. Try again shortly.',
+  ) {
     super(
       formatCliError({
         code: ErrorCode.NETWORK_ERROR,
         type: 'SESSION_REFRESH_FAILED',
         message: `the session stored for ${host} could not be refreshed right now (${detail})`,
-        suggestion:
-          'The token endpoint could not be reached or reported trouble of its own; it did not refuse the session. Try again shortly.',
+        suggestion,
       }),
     );
     this.name = 'SessionRefreshFailedError';

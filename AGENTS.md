@@ -246,6 +246,11 @@ setting. Everything else reads `getConfig()`.
   prefix stripped (or `''` where they do not apply) and `<PREFIX>_ORG` set to a
   cloud host's org. `main()` writes it into `process.env` once. Nothing in the
   CLI reads a setting back from it.
+- **A feature is off until `<PREFIX>_FEATURES` names it:** add its name to
+  `Feature` and check it with `featureIsEnabled()` (`src/config.ts`). Feature
+  names stay out of `--help`, the README and error messages on purpose: agents
+  read all three, and one told that a feature is off must not learn how to
+  switch it on.
 - **A host that cannot be decided is kept, not thrown** (`Config.host`):
   help, version, `hosts` and `use` still run, and `getHost()` raises it for
   everything else.

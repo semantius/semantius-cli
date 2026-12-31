@@ -628,6 +628,7 @@ configurations side by side in the same `.env`.
 | `SEMANTIUS_LOGIN_FLOW` | `auto`, `browser` or `device`: same as `--login-flow`. Set it to `device` in the global `.env` (or the one next to the executable) of a machine nobody sits at | `auto` |
 | `SEMANTIUS_CRUD_MCP` | `1` = same as `--crud-mcp` | `false` |
 | `SEMANTIUS_STREAM` | `1` = `--stream` for every `call crud postgrestRequest` where it is valid (no `--single`/`--diag`/`--crud-mcp`); ignored for other calls | `false` |
+| `SEMANTIUS_FEATURES` | Comma-separated list of optional features to enable | (none) |
 | `SEMANTIUS_SIDE_EFFECT_TIMEOUT` | On the managed cloud, creating/updating/deleting entities or fields asks the cloud MCP server to refresh the PostgREST schema cache; the CLI waits up to this many seconds for that before exiting | `10` |
 | `SEMANTIUS_CONFIG_PATH` | Path to config file, same as `-c` / `--config` | (none) |
 | `SEMANTIUS_DEBUG` | Enable debug output | `false` |

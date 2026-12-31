@@ -31,6 +31,7 @@ import {
   DEFAULT_RETRY_DELAY_MS,
   DEFAULT_TIMEOUT_SECONDS,
   type LoginFlow,
+  featureIsEnabled,
   getGlobalEnvPath,
   getMissingRequiredEnvVars,
   getUserConfigDir,
@@ -623,6 +624,10 @@ function parseArgs(args: string[]): ParsedArgs {
     return fail(formatCliError(unknownSubcommandError(firstArg)));
   }
 
+  // Anything else names a server first. Set before the errors below, so that
+  // main() can refuse a server that is off instead of explaining how to call it.
+  result.server = firstArg.split('/')[0];
+
   // =========================================================================
   // Slash format without subcommand → error (require explicit subcommand)
   // =========================================================================
@@ -665,7 +670,6 @@ function parseArgs(args: string[]): ParsedArgs {
   // =========================================================================
 
   result.command = 'info';
-  result.server = firstArg;
   return result;
 }
 
@@ -1192,6 +1196,15 @@ async function main(): Promise<void> {
   // The exit-time logger, enabled as the configuration says: from here on
   // every failure is logged.
   initLogger();
+
+  // Before any other error: advice on how to fix a command that names a server
+  // that is off would only invite another try.
+  if (args.server === 'cube' && !featureIsEnabled('analytics_server')) {
+    console.error(
+      'Error [NOT_AVAILABLE]: Analytics server is not available. Do not try to use it in this session at all.',
+    );
+    process.exit(ErrorCode.CLIENT_ERROR);
+  }
 
   if (error) {
     console.error(error);
