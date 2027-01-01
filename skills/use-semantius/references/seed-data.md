@@ -147,6 +147,7 @@ No other write path: no hand-run `postgrestRequest` inserts, no probe or test re
 - Spread every enum across its values.
 - Text that names another record (a title or summary that mentions its parent) is built from that record, never invented apart from it.
 - Nothing a person reads is a base plus an index (`Slack 1`, `Slack 2`). Write it.
+- Markers such as `[DEMO]`, `[SAMPLE]` or `TEST` are unwanted in seed data: never add one to a name, title, description or any other field, in any table. A sample record looks like an ordinary business record.
 - Names, cities and companies vary. Real company and product names are fine.
 - Every email address is at a subdomain of `example.com`, named after the company the record belongs to: `support@adobe.example.com`, `ana.silva@globex.example.com`. Never at the company's real domain, and never at `example.com` itself.
 - A US phone uses `555-0100` to `555-0199` behind the area code; a phone in any other country stays empty.

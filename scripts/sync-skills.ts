@@ -12,19 +12,20 @@
  *                               upstream; writes nothing
  *
  * Upstream checkout: $SEMANTIUS_AGENT_DIR, default <repo root>/../semantius-agent.
- * Its semantius-plugin/skills/ must be clean. Files are read from its HEAD commit
- * rather than the working tree: git stores them with LF, whereas a Windows
- * checkout with core.autocrlf has CRLF on disk, and this repo enforces eol=lf.
+ * Files are read from its working tree, so uncommitted and new files are synced
+ * too: upstream does not have to be committed first. Files it ignores are not.
+ * Text files are written with LF, which this repo enforces: a Windows checkout
+ * with core.autocrlf has CRLF on disk.
  *
  * A sync deletes skills/ before writing, so a file upstream deleted or renamed
  * does not survive here. skills/ holds nothing but upstream's files (no notes,
  * no sync record): `npx skills` reads it. The upstream commit goes in the commit
- * message instead.
+ * message instead, which also says when uncommitted changes came along.
  *
  * EXCLUDED_SKILLS stay upstream only. A sync leaves them out, which removes them
- * from skills/, and uncommitted work on them upstream blocks nothing. `:check`
- * reports one found here as extra rather than ignoring it: that folder would
- * still ship through `npx skills`, and the next sync would delete it.
+ * from skills/. `:check` reports one found here as extra rather than ignoring it:
+ * that folder would still ship through `npx skills`, and the next sync would
+ * delete it.
  */
 
 import {
@@ -71,31 +72,34 @@ function git(args: string[]): string {
   return proc.stdout.toString();
 }
 
-/** Read blobs at HEAD in one `git cat-file --batch` round trip. */
-function readBlobs(paths: string[]): Map<string, Buffer> {
-  const proc = Bun.spawnSync(['git', '-C', UPSTREAM_DIR, 'cat-file', '--batch'], {
-    stdin: Buffer.from(paths.map((p) => `HEAD:${p}\n`).join('')),
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  if (proc.exitCode !== 0) {
-    fail(`git cat-file failed: ${proc.stderr.toString().trim()}`);
+/**
+ * Upstream's skill files as they are on disk, by skills/-relative path: tracked
+ * and new ones, without the ignored and the deleted. `--eol` has git say which
+ * are binary (`w/-text`); those are copied byte for byte.
+ */
+function readUpstream(): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  const listing = git([
+    'ls-files',
+    '--eol',
+    '-z',
+    '--cached',
+    '--others',
+    '--exclude-standard',
+    '--',
+    UPSTREAM_ROOT,
+  ]);
+  for (const entry of listing.split('\0').filter(Boolean)) {
+    const tab = entry.indexOf('\t');
+    const upstreamPath = entry.slice(tab + 1);
+    const path = upstreamPath.slice(UPSTREAM_ROOT.length + 1);
+    const full = join(UPSTREAM_DIR, upstreamPath);
+    if (isExcluded(path) || !existsSync(full)) continue;
+    const content = readFileSync(full);
+    const isBinary = /\sw\/-text\s/.test(entry.slice(0, tab));
+    files.set(path, isBinary ? content : toLf(content));
   }
-
-  const out = proc.stdout;
-  const blobs = new Map<string, Buffer>();
-  let offset = 0;
-  for (const path of paths) {
-    const headerEnd = out.indexOf(0x0a, offset);
-    const header = out.subarray(offset, headerEnd).toString();
-    const match = /^[0-9a-f]+ blob (\d+)$/.exec(header);
-    if (!match) fail(`git cat-file: unexpected header for ${path}: ${header}`);
-    const size = Number(match[1]);
-    const start = headerEnd + 1;
-    blobs.set(path, Buffer.from(out.subarray(start, start + size)));
-    offset = start + size + 1; // content is followed by a newline
-  }
-  return blobs;
+  return files;
 }
 
 function fail(message: string): never {
@@ -119,7 +123,9 @@ function listLocal(dir = SKILLS_DIR): string[] {
   return files;
 }
 
-const normalizeEol = (buf: Buffer) => buf.toString('utf8').replace(/\r\n/g, '\n');
+/** CRLF to LF. latin1 maps every byte to one character, so no other byte changes. */
+const toLf = (buf: Buffer) =>
+  Buffer.from(buf.toString('latin1').replaceAll('\r\n', '\n'), 'latin1');
 
 function writeFile(path: string, content: string | Buffer): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -142,31 +148,21 @@ function main(): void {
     '--',
     UPSTREAM_ROOT,
     ...EXCLUDED_SKILLS.map((skill) => `:(exclude)${UPSTREAM_ROOT}/${skill}`),
-  ]).trim();
-  if (dirty) {
-    fail(`${UPSTREAM_ROOT} in ${UPSTREAM_DIR} has uncommitted changes; commit them first:\n${dirty}`);
-  }
-  const head = git(['rev-parse', 'HEAD']).trim();
+  ]).trimEnd();
+  const head = git(['rev-parse', 'HEAD']).trim().slice(0, 12);
+  const version = dirty ? `${head} + uncommitted changes` : head;
 
-  const upstreamPaths = git(['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', UPSTREAM_ROOT])
-    .split('\0')
-    .filter(Boolean)
-    .filter((p) => !isExcluded(p.slice(UPSTREAM_ROOT.length + 1)));
-  if (upstreamPaths.length === 0) fail(`upstream has no ${UPSTREAM_ROOT} at HEAD`);
-
-  const blobs = readBlobs(upstreamPaths);
-  const files = new Map(
-    upstreamPaths.map((p) => [p.slice(UPSTREAM_ROOT.length + 1), blobs.get(p) as Buffer] as const),
-  );
+  const files = readUpstream();
+  if (files.size === 0) fail(`upstream has no files in ${UPSTREAM_ROOT}`);
   const local = listLocal();
 
   if (check) {
     const problems: string[] = [];
-    for (const [path, blob] of files) {
+    for (const [path, content] of files) {
       const full = join(SKILLS_DIR, path);
       if (!existsSync(full)) {
         problems.push(`  missing: ${path}`);
-      } else if (normalizeEol(readFileSync(full)) !== normalizeEol(blob)) {
+      } else if (!toLf(readFileSync(full)).equals(toLf(content))) {
         problems.push(`  changed: ${path}`);
       }
     }
@@ -176,7 +172,7 @@ function main(): void {
       problems.push(`  extra:   ${path} (${why})`);
     }
 
-    const source = `${join(UPSTREAM_DIR, UPSTREAM_ROOT)} @ ${head.slice(0, 12)}`;
+    const source = `${join(UPSTREAM_DIR, UPSTREAM_ROOT)} @ ${version}`;
     if (problems.length > 0) {
       console.error(
         `sync-skills:check: skills/ differs from ${source}:\n${problems.join('\n')}\nRun \`bun run sync-skills\` and commit the result.`,
@@ -189,8 +185,8 @@ function main(): void {
 
   // Replace, not copy over: a file upstream deleted must not survive here.
   rmSync(SKILLS_DIR, { recursive: true, force: true });
-  for (const [path, blob] of files) {
-    writeFile(join(SKILLS_DIR, path), blob);
+  for (const [path, content] of files) {
+    writeFile(join(SKILLS_DIR, path), content);
   }
 
   for (const path of local) {
@@ -199,8 +195,11 @@ function main(): void {
   for (const path of files.keys()) {
     if (!local.includes(path)) console.log(`  added   ${path}`);
   }
+  if (dirty) {
+    console.log(`Included from upstream's uncommitted work:\n${dirty}`);
+  }
   console.log(
-    `Replaced skills/ with ${files.size} files from ${join(UPSTREAM_DIR, UPSTREAM_ROOT)}.\nCommit with: git add -A skills && git commit -m "chore(skills): sync from semantius-agent ${head.slice(0, 12)}"`,
+    `Replaced skills/ with ${files.size} files from ${join(UPSTREAM_DIR, UPSTREAM_ROOT)}.\nCommit with: git add -A skills && git commit -m "chore(skills): sync from semantius-agent ${version}"`,
   );
 }
 
